@@ -252,8 +252,8 @@ Use your own private X display when reproducing these checks. The 3D tests use a
 
 ## RF-FIELDWORK
 
-- Lab home (all tools, narrated films and progress): https://rf-fieldwork.pages.dev/?lang=en
-- This tool's page (with a narrated film): https://rf-fieldwork.pages.dev/flux/?lang=en
+- Lab home (all tools, narrated films and progress): https://rf-fieldwork.com/?lang=en
+- This tool's page (with a narrated film): https://rf-fieldwork.com/flux/?lang=en
 
 Other open-source tools:
 
