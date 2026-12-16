@@ -17,7 +17,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import emx_adapter as emx
+from native_access import native_tmp_base, require_reachable
 
 
 def record(kind, datatype, data=b''):
@@ -48,8 +50,8 @@ def gds(port_contract, top='Fixture', wrong_layer=False, omit_last=False):
             a, b = region['bbox']
             points = [(a[0], a[1]), (b[0], a[1]), (b[0], b[1]), (a[0], b[1]), (a[0], a[1])]
             xy = [round(v * 1000) for point in points for v in point]
-            data += record(8, 0) + record(13, 2, struct.pack('>h', 99 if wrong_layer else region.get('gds_layer', 39)))
-            data += record(14, 2, struct.pack('>h', region.get('gds_datatype', 60)))
+            data += record(8, 0) + record(13, 2, struct.pack('>h', 99 if wrong_layer else region.get('gds_layer', 256)))
+            data += record(14, 2, struct.pack('>h', region.get('gds_datatype', 20)))
             data += record(16, 3, struct.pack('>' + 'i' * len(xy), *xy))
             direction = emx._DIRECTIONS.get(region.get('access_direction'), 'TBLR')
             prop = '{} {} {} inputOutput'.format(direction, index, terminal['name']).encode('ascii')
@@ -69,7 +71,9 @@ def geometry():
 
 class EMXAdapterTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="emx handoff's ")
+        # Under a base the native account can traverse (tests/native_access.py).
+        base = native_tmp_base()
+        self.temp = tempfile.TemporaryDirectory(prefix="emx handoff's ", dir=base)
         self.root = Path(self.temp.name)
         self.workspace = self.root / 'workspace'; self.workspace.mkdir()
         self.library = self.workspace / 'Design'; self.library.mkdir()
@@ -79,8 +83,8 @@ class EMXAdapterTests(unittest.TestCase):
         self.install = self.root / 'software prefix'; self.install.mkdir()
         self.binary = self.install / 'emx'; self.binary.write_text('#!/bin/sh\nexit 0\n'); self.binary.chmod(0o755)
         self.strmout = self.install / 'strmout'; shutil.copy2(str(self.binary), str(self.strmout))
-        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L39T60\nconductor 1 1e7 m9\n')
-        self.layer_map = self.install / 'layer_map.txt'; self.layer_map.write_text('M9 drawing 39 60\n')
+        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L256T20\nconductor 1 1e7 m9\n')
+        self.layer_map = self.install / 'layer_map.txt'; self.layer_map.write_text('M9 drawing 256 20\n')
         self.config_file = self.install / 'emxconfig.il'
         self.config_file.write_text('EMX_path="."\nEMX_layer_table=\'(("ActualTech" "layer_map.txt"))\n'
                                    'EMX_process_path=\'(("ActualTech" "."))\n'
@@ -100,6 +104,42 @@ class EMXAdapterTests(unittest.TestCase):
 
     def job(self, **updates):
         return emx.prepare_job(self.source, geometry(), self.config(**updates), self.root / 'private job')
+
+    def test_bottom_contact_pins_get_bottom_internal_ports(self):
+        data = geometry()
+        data['ports'][0].update(access_direction='internal', emx_contact='bottom')
+        job = emx.prepare_job(self.source, data, self.config(), self.root / 'bottom job')
+        self.assertIn('--bottom=L1', job['emx_argv'])
+        # Internal ports always get --uniform-sources (tap_lead none: R +28 % without it, reference-stack tank inductor).
+        self.assertEqual(job['emx_argv'].count('--uniform-sources'), 1)
+        plain = emx.prepare_job(self.source, geometry(), self.config(), self.root / 'plain job')
+        self.assertNotIn('--uniform-sources', plain['emx_argv'])
+        given = emx.prepare_job(self.source, data, self.config(options_text='--uniform-sources'), self.root / 'given job')
+        self.assertEqual(given['emx_argv'].count('--uniform-sources'), 1)
+        # A terminal with one internal and one edge region.
+        mixed = geometry()
+        mixed['ports'].append(dict(mixed['ports'][2], bbox=[[-0.5, 0], [0.5, 1]], access_direction='internal'))
+        mixed_job = emx.prepare_job(self.source, mixed, self.config(), self.root / 'mixed job')
+        self.assertIn('--uniform-sources', mixed_job['emx_argv'])
+        self.assertFalse(any(arg.startswith('--internal') for arg in job['emx_argv']))
+        self.assertEqual(sum(arg.startswith('--bottom') for arg in job['emx_argv']), 1)
+        data['ports'][1].update(emx_contact='bottom')            # a one-direction pin cannot be a bottom landing
+        with self.assertRaises(ValueError):
+            emx.port_contract(data)
+
+    def test_uniform_source_override_is_effective_and_recorded(self):
+        data = geometry()
+        data['ports'][0].update(access_direction='internal', emx_contact='bottom')
+        config = self.config(uniform_sources=False, options_text='--uniform-sources --print-double',
+                             edge_um=0.5, edge_width={'m9': 0.25}, parallel=1)
+        job = emx.prepare_job(self.source, data, config, self.root / 'source-override')
+        self.assertNotIn('--uniform-sources', job['emx_argv'])
+        self.assertIn('--edge-width=m9,0.25', job['emx_argv'])
+        self.assertIn('--parallel=1', job['emx_argv'])
+        settings = job['effective_settings']
+        self.assertFalse(settings['uniform_sources'])
+        self.assertEqual(settings['frequencies_hz'], job['frequencies_hz'])
+        self.assertEqual(settings['edge_um'], 0.5)
 
     def test_exact_native_technology_and_relative_prefix_configuration(self):
         config = self.config()
@@ -147,8 +187,21 @@ class EMXAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'No named EMX process association'):
             emx.discover_config('OtherTechnology', runtime, {'strmout_executable':str(self.strmout)}, environment={})
         other = vendor / 'EMX second/virtuoso_ui/emxinterface/emxskill/emxconfig.il'; other.parent.mkdir(parents=True); other.write_text(cfg.read_text())
-        with self.assertRaisesRegex(ValueError, 'Several EMX configurations.*TFGEN_EMX_CONFIG'):
-            emx.discover_config('ActualTech', runtime, {'strmout_executable':str(self.strmout)}, environment={})
+        # several configurations no longer refuse to run: the first in a fixed order is used and the choice is recorded
+        many = emx.discover_config('ActualTech', runtime, {'strmout_executable':str(self.strmout)}, environment={})
+        self.assertEqual(many['config_file'], str(cfg))
+        self.assertEqual(many['config_alternatives'], [str(other)])
+        self.assertTrue(any('not used' in w and str(cfg) in w for w in many['warnings']))
+        # TFGEN_EMX_CONFIG beats everything
+        forced = emx.discover_config('ActualTech', runtime, {'strmout_executable':str(self.strmout)},
+                                     environment={'TFGEN_EMX_CONFIG': str(other)})
+        self.assertEqual(forced['config_file'], str(other))
+        # the workspace's own file beats the installation's
+        mine = Path(runtime['workspace']) / 'emxconfig.il'; mine.write_text(cfg.read_text())
+        ws = emx.discover_config('ActualTech', runtime, {'strmout_executable':str(self.strmout)}, environment={})
+        self.assertEqual(ws['config_file'], str(mine.resolve()))
+        self.assertIn('workspace', ws['config_source'])
+        mine.unlink()
         with self.assertRaisesRegex(ValueError, 'executable.*unavailable'):
             emx.discover_config('ActualTech', runtime, {'emx_executable':str(self.root/'missing'), 'config_file':str(cfg), 'strmout_executable':str(self.strmout)}, environment={})
 
@@ -176,10 +229,12 @@ class EMXAdapterTests(unittest.TestCase):
         else:
             try: user = pwd.getpwnam('nobody')
             except KeyError: self.skipTest('native user unavailable')
+            require_reachable(self, self.root.parent, user)
         self.root.chmod(0o755); self.install.chmod(0o755)
         env_file = self.root / 'native env with spaces.sh'
         import shlex
         env_file.write_text('export EMX_path={}\nexport EMX_interface_path={}\nexport FLUX_SECRET_FIXTURE=never_publish\n'.format(shlex.quote(str(self.install)),shlex.quote(str(self.root / 'ui with spaces'))))
+        env_file.chmod(0o644)                     # readable by the native user under umask 077
         runtime = dict(self.runtime, user=user.pw_name, env_file=str(env_file), helper_dirs=[], environment={})
         before = dict(os.environ)
         hints = emx._native_tool_hints(runtime)
@@ -225,7 +280,7 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertIn('--include=P002', job['emx_argv'])
         self.assertNotIn('--include=P003', job['emx_argv'])
         self.assertTrue(job['outputs']['touchstone'].endswith('response.s3p'))
-        self.assertEqual(job['ports']['terminals'][0]['regions'][0]['gds_datatype'], 60)
+        self.assertEqual(job['ports']['terminals'][0]['regions'][0]['gds_datatype'], 20)
 
     def test_manual_inputs_and_options_are_frozen_in_argv_without_running_emx(self):
         manual = self.workspace / 'manual tools'
@@ -296,7 +351,7 @@ class EMXAdapterTests(unittest.TestCase):
             emx.prepare_job(wrong, geometry(), self.config(), self.root / 'run')
         with self.assertRaisesRegex(ValueError, 'different attached technologies'):
             emx.prepare_job(dict(self.source, technology='OtherTech'), geometry(), self.config(), self.root / 'run')
-        self.layer_map.write_text('M8 drawing 38 40\n')
+        self.layer_map.write_text('M8 drawing 255 21\n')
         with self.assertRaisesRegex(ValueError, 'does not contain pin LPP'):
             self.job()
 
@@ -305,8 +360,21 @@ class EMXAdapterTests(unittest.TestCase):
         file.write_bytes(gds(job['ports']) + b'\0' * 2048)
         audit = emx.audit_gds(file, job['ports'], 'Fixture')
         self.assertEqual(audit['native_pin_count'], 5)
-        self.assertEqual({(p['layer'], p['datatype']) for p in audit['native_pins']}, {(39, 60)})
+        self.assertEqual({(p['layer'], p['datatype']) for p in audit['native_pins']}, {(256, 20)})
         self.assertEqual({p['direction'] for p in audit['native_pins']}, {'B'})
+
+    def test_pins_of_an_instantiated_cell_are_not_labels(self):
+        # An assembly EM cell instantiates Passive_TOP: the subcell's pins are ignored (EMX label depth 0).
+        job = self.job(); file = self.root / 'pins.gds'
+        data = gds(job['ports'])
+        sub = gds(job['ports'], top='Passive')
+        start = sub.index(record(5, 2, b'\0' * 24))
+        structure = sub[start:sub.index(record(7, 0)) + len(record(7, 0))]
+        head = data.index(record(5, 2, b'\0' * 24))
+        file.write_bytes(data[:head] + structure + data[head:])
+        audit = emx.audit_gds(file, job['ports'], 'Fixture')
+        self.assertEqual(audit['native_pin_count'], 5)
+        self.assertEqual(audit['subcell_pins'], 5)
 
     def test_missing_native_property_or_wrong_layer_direction_or_geometry_is_rejected(self):
         job = self.job(); file = self.root / 'pins.gds'
@@ -339,6 +407,36 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertEqual(result['rows'][0]['s'], [[.1 + 0j, .2 + 0j], [.3 + 0j, .4 + 0j]])
         with self.assertRaisesRegex(ValueError, 'every exact requested frequency'):
             emx.read_touchstone(file, 2, [1e9, 2e9])
+
+    def test_batched_emx_retains_every_native_record_and_receipt(self):
+        grid = [0, 1e9, 2e9, 3e9, 4.321e9]
+        job = self.job(frequencies_hz=grid)
+        directory = Path(job['run_dir'])
+        directory.mkdir()
+        layout = Path(job['outputs']['gds'])
+        layout.write_bytes(b'exported layout')
+        job.update(status='exported', gds_audit={'sha256': emx._hash(layout)})
+        matrix = [[.1 + 0j, .2 + 0j, .3 + 0j], [.4 + 0j, .1 + 0j, .2 + 0j], [.3 + 0j, .4 + 0j, .1 + 0j]]
+        launched = []
+
+        def solve(segment, runtime):
+            launched.append(segment)
+            self.assertEqual(segment['outputs']['gds'], str(layout))
+            self.assertEqual(segment['ports'], job['ports'])
+            rows = [dict(frequency_hz=f, s=matrix) for f in segment['frequencies_hz']]
+            emx.write_touchstone(segment['outputs']['touchstone'], dict(port_count=3, reference_ohms=50, rows=rows),
+                                 'native solver fixture')
+            segment.update(tool_version='fixture', stages=[dict(stage='emx', seconds=1.0,
+                                                                  resources=dict(max_sampled_rss_sum_bytes=10))],
+                           output_sha256={key: emx._hash(path) for key, path in segment['outputs'].items()})
+
+        with patch.object(emx, '_create_run', side_effect=lambda segment, _: Path(segment['run_dir']).mkdir()), \
+                patch.object(emx, 'run_job', side_effect=solve):
+            emx.run_frequency_segments(job, self.runtime, 2)
+        self.assertEqual([row['frequencies_hz'] for row in launched], [grid[:2], grid[2:4], grid[4:]])
+        self.assertEqual(job['status'], 'completed')
+        self.assertEqual(len(job['frequency_segments']), 3)
+        self.assertTrue(all(row['s'] == matrix for row in emx.read_touchstone(job['outputs']['touchstone'], 3, grid)['rows']))
 
     def test_native_frequency_roundtrip_and_printed_precision_matching(self):
         wanted = 1234567890.1234
@@ -465,6 +563,7 @@ class EMXAdapterTests(unittest.TestCase):
         user = pwd.getpwnam('nobody') if os.geteuid() == 0 else pwd.getpwuid(os.geteuid())
         if user.pw_uid == 0:
             self.skipTest('requires a non-root native account')
+        require_reachable(self, self.root.parent, user)
         self.root.chmod(0o755)
         job = self.job()
         payload = self.root / 'job-input.json'

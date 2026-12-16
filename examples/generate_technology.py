@@ -16,6 +16,8 @@ def main():
      'library':name,'technology':name,'library_path':'/path/to/design_library','grid':grid,'manufacturing_grid':grid,'dbu_per_uu':1000,
      'order_verified':True,'layers':[{'name':n,'number':200+i*7,'order':i+1,'order_verified':True,'min_width':.3,'min_spacing':.25,'min_area':.1} for i,n in enumerate(names)],
      'vias':[{'name':'V_%s_%s'%(lo,hi),'lower':lo,'upper':hi,'cut_layer':'CUT%d'%i,'cut_size':[.6,.6],'cut_spacing':[.4,.4],'lower_enclosure':[.2,.2],'upper_enclosure':[.2,.2]} for i,(lo,hi) in enumerate(zip(names,names[1:]),1)]}
+     # Invented split-hierarchy constraints (Passive_TOP contract mode): legs on M9, M1..M6 under the legs kept free.
+     tech['contract_constraints']={'leg_layers':['M9'],'leg_shadow_layers':['M%d'%n for n in range(1,7)]}
      (r/'tests/fixtures'/(name+'.json')).write_text(json.dumps(tech,indent=2)+'\n')
      if index==0:(r/'examples/generic_technology.json').write_text(json.dumps(tech,indent=2)+'\n')
     # Procedural drawing references, never geometry imported from a technology.

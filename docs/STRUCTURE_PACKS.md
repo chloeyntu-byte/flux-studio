@@ -157,6 +157,53 @@ user's permissions — install only packs you trust.
 
 ---
 
+## Structure-pack API 2 (v1.3)
+
+`FLUX_PACK_API = 2` packs get three more calls on the `flux` object; API 1 packs load unchanged.
+
+- `flux.register_structure(definition, builder, registry=None)` — the model is screened by the core (parameter
+  ranges, optional fields, TAP-lead resolution: `tap_lead auto` falls back to lateral / routed leads exactly as for the
+  built-in inductor) and then drawn by `builder(result, layers, technology, model)`, where `result['parameters']` holds
+  the screened values. `registry` is the model's passive-class data (ports, port layouts, size model, layer sets,
+  switch candidates; the keys of `passive_registry.STRUCTURE_DATA`), so the headless API, the class registry and
+  structure switching include the model.
+- `flux.extend(module, names)` — attributes added to a core module (for callers that look a helper up there); the
+  core never overrides an existing name.
+- `flux.provide_module(name, module)` — makes a pack submodule importable under a top-level name.
+- `flux.register_rules(model, rules)` — the rules of a registered structure that the core dispatches to
+  (`structure_rules.py`).  The core holds the rules of the built-in differential inductor only and gives a neutral
+  answer (no option issue, no inferred values, TAP metal only with a centre TAP, symmetry `none`, no constraints,
+  no port layouts) for a structure without rules.  `rules = {'hooks': {...}, 'tables': {...}}`:
+
+  | Hook | Used by | Meaning |
+  | --- | --- | --- |
+  | `option_issue(p)` | check, generate, UI | option-combination issue `{code, message, fields}` or None |
+  | `inferred(p)` | normalize, form_values, UI | values a new design takes when it does not give them |
+  | `import_default(field, p)` | stored designs | value an `import_default` marker stands for (None: as written) |
+  | `migrate_design(design, strict)` | stored designs | rewrite a design of a former model id (`structures.LEGACY_MODELS`) |
+  | `tap_layer_required(p)`, `role_required(role, p)` | layers, UI | whether the design uses an optional metal role |
+  | `symmetry_tag(p)`, `structure_options(p)` | check, generate, campaigns | design-intent symmetry, drawing options |
+  | `pin_names`, `catalog_entry(definition, entry)`, `new_design_options()`, `tap_lead_resolution` | catalog, form rules | pins, options / combinations, new-design options |
+  | `constraints()` | form rules, eval | the option rules as `flux.rule_expr.v1` constraints in reason precedence |
+  | `gap_write_back_field(model, net, item)` | leg_gap_range | field a verified range end is written back to |
+  | `off_axis_tap(values)`, `routed_tap_sides(values, taps)`, `leg_reach_margin(values)` | extent | TAP lead sides, leg reach |
+  | `layer_defaults(tech, result, pick, anchor)`, `layer_defaults_model(p)`, `fixed_contract_roles` | default metals | the structure's metals |
+  | `style_fields`, `style_inputs`, `style_note(style)`, `style_target(style, wanted)`, `fallback_fields`, `gui_labels`, `tap_note`, `tap_metal_inputs`, `legacy_required(p)`, `migration_notice(design)` | GUI | option controls of the Layout tab |
+  | `legacy_structure_axis()` | campaign history | rename of a former `structure` sweep axis |
+
+  `tables` adds entries to core tables while the structure is registered (`'module.NAME': addition`): reason
+  codes and precedence (`structures.REASONS`, `REASON_PRECEDENCE`), the style defaults `field_applies` reads
+  (`structures._STYLE_DEFAULTS`), form texts, groups, semantics, inconsistencies and port layouts (`flux_form.*`),
+  TAP cases, offset parameters and compat records (`flux_ds.*`) and switch style fields
+  (`passive_registry.STYLE_FIELDS`).  A dict is updated; a list gets the addition first (`{'rank': n, 'items': [...]}`
+  orders several packs).
+
+Everything a pack registered or added (models, rules, table entries, extensions) is removed again when packs are
+reset (tests) or when its `register` fails.  A design whose model is not loaded -- or a stored design of a former
+model id whose structure pack is not loaded -- is refused with `invalid_design` whose message names the structure
+pack it needs (`structures.PackRequired` for Python callers); the catalog, registry, check, generate, sketch, extent and form rules list only the structures that
+are loaded and compute nothing for the others.
+
 ## 中文说明
 
 Flux Studio 把**流程**和**结构**分开。开源版只内置一种结构：对称**差分电感**（可选真实中心抽头 TAP）。其他结构，包括变压器、单端或抽头电感、巴伦、叠层或交织绕组，以及你自己的结构变体，都以**结构包**的形式接入。
@@ -179,6 +226,15 @@ python3 -B flux_cli.py packs                                # 查看加载结果
 ```
 
 结构包在进程首次请求模型列表时加载一次，增加或修改后需重启 Flux。加载或注册失败的结构包会在 `flux_cli.py packs` 中报告（退出码 1）并被跳过；失败前已注册的模型会被撤回，内置模型不受影响。设置 `FLUX_PACKS_DISABLE=1` 只使用内置模型。设计文件和扫参记录按模型 id 引用结构；如果打开的文件所需结构包没有安装，Flux 会明确提示加载对应结构包，不会自动换成别的结构。
+
+### 结构包 API 2（v1.3）
+
+`FLUX_PACK_API = 2` 的结构包可用 `flux.register_structure(definition, builder, registry=None)`：参数筛查与 TAP 引线决策由核心完成，
+`builder(result, layers, technology, model)` 只负责画图；`registry` 为该结构的无源类数据。另有 `flux.extend` 与
+`flux.provide_module`，以及 `flux.register_rules(model, rules)`：结构的选项组合、推断参数、TAP 金属、对称性、目录条目、表单文字、
+端口布局、引线方向和默认金属等规则都由结构包注册（`structure_rules.py`），核心只保留差分电感的规则。API 1 结构包照常加载；
+未加载的结构在目录、注册表、检查、生成中都不出现，核心也不为它计算任何规则；设计引用它（包括旧模型 id 的存档设计）时返回
+`invalid_design` 错误，消息中指明需要的结构包。
 
 ### 编写结构包
 

@@ -329,7 +329,7 @@ class BackendRuleGapTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for name, replacement in (
                 ('configure_context', lambda **kwargs: copy.deepcopy(self.runtime)),
-                ('job_dir', lambda label: self.root / label)):
+                ('job_dir', lambda label, **kwargs: self.root / label)):
             patcher = patch.object(cadence, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -383,7 +383,7 @@ class BackendRuleGapTests(unittest.TestCase):
 
     def test_warnings_allow_writer_and_preserve_exact_permission_binding(self):
         self.register(sparse_profile())
-        with patch.object(backend, 'write_cell', side_effect=lambda *arguments: arguments[4]) as writer:
+        with patch.object(backend, 'write_cell', side_effect=lambda *arguments, **kwargs: arguments[4]) as writer:
             for case in CASES:
                 with self.subTest(configuration=case[0]):
                     design = self.design(case)

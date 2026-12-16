@@ -59,7 +59,7 @@ class SymmetricInductorTest(unittest.TestCase):
             ({'turns':2.5},{},'parameter_range'),
             ({'center_tap':True},{'tap':l['body']},'same_tap_layer'),
             ({'turns':2,'width':.2},{},'via_width'),
-            ({'turns':2,'terminal_gap':180},{},'crossover_room'),
+            ({'turns':2,'terminal_gap':180},{},'leg_gap_infeasible'),
             ({'turns':2,'spacing':.1,'rule_policy':'strict'},{},'turn_spacing')]:
             with self.subTest(expected=expected):
                 r=generate_differential(overrides,dict(l,**layer_change),t)
@@ -77,7 +77,7 @@ class SymmetricInductorTest(unittest.TestCase):
             if r['ok']:
                 self.assertEqual(r['geometry']['metrics']['winding_components'],{'L':1})
             else:
-                self.assertTrue(any(e['code'] in ('crossover_room','same_net_shortcut','endpoint_shortcut') for e in r['errors']),r['errors'])
+                self.assertTrue(any(e['code'] in ('crossover_room','leg_gap_infeasible','same_net_shortcut','endpoint_shortcut') for e in r['errors']),r['errors'])
 
 
 if __name__=='__main__': unittest.main()

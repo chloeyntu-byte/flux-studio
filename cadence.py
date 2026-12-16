@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import uuid
 
+import jobfiles
 import runtime_config
 
 ROOT = Path(__file__).resolve().parent
@@ -54,6 +55,19 @@ def ensure_runtime(workspace=None, cds_lib=None):
 NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,79}$')
 
 
+def failure_detail(output, returncode, errors):
+    """Message part after 'Cadence operation failed: ' (never empty).
+
+    The *Error* lines when there are any; otherwise (e.g. the batch crashed while exiting, X IO error)
+    the exit status and the last non-empty lines of its stdout/stderr.
+    """
+    detail = '; '.join(errors[-6:])
+    if not detail:
+        tail = [line.strip() for line in (output or '').splitlines() if line.strip()][-6:]
+        detail = 'exit status %s; last output: %s' % (returncode, ' | '.join(tail) or '(none)')
+    return detail[:1200]
+
+
 def skill(value):
     if value is None:
         return 'nil'
@@ -69,7 +83,9 @@ def skill(value):
 def _native_can_traverse(path, account):
     if os.geteuid() == account.pw_uid:
         return os.access(str(path), os.X_OK)
-    runuser, test = shutil.which('runuser'), shutil.which('test', path=os.defpath)
+    # runuser lives in /usr/sbin, which a minimal PATH (env -i, cron, desktop launchers) does not carry
+    runuser = shutil.which('runuser') or shutil.which('runuser', path='/usr/sbin:/sbin')
+    test = shutil.which('test', path=os.defpath)
     if not runuser or not test:
         raise ValueError('Native directory validation requires runuser and test.')
     return subprocess.run([runuser, '-u', account.pw_name, '--', test, '-x', str(path)],
@@ -90,71 +106,213 @@ def _require_native_traversal(path, account):
     raise ValueError('Native user {} cannot traverse {}.'.format(account.pw_name, path))
 
 
+def workspace_runtime_root(workspace):
+    """``<workspace>/<application folder>_runtime``: where Flux keeps run products (never the installation)."""
+    return Path(workspace) / (ROOT.name + '_runtime')
+
+
+def _cross_privilege(account):
+    """root runs the tools as another account (a run_user that is not root)."""
+    return os.geteuid() == 0 and account.pw_uid != 0
+
+
+STATE_ROOT = Path('/var/lib')           # root's state directory: <STATE_ROOT>/flux/jobs (tests replace it)
+
+
+def _job_candidates(runtime, account):
+    """[(label, start directory, [(name, mode, owner), ...], trusted_start)] in the order they are tried.
+
+    Flux running as the design user itself: ``<workspace>/<app>_runtime/jobs``, both levels the user's.
+    root running the tools as another account (cross privilege): never inside the workspace, which that account can
+    rewrite.  In this order: the installation's own ``runtime``; ``$TFGEN_JOB_ROOT/<h>``; ``/var/lib/flux/jobs/<h>``
+    (``<h>`` = sha256(workspace)[:16]).  Every level is root's, exactly 0755, and the start directory must be root's
+    down from ``/`` (opened and checked level by level: runtime_config.open_trusted_dir); only the single job
+    directory is handed to the account.  root's home is no place for it: the account cannot enter it."""
+    workspace = (runtime or {}).get('workspace')
+    if account is not None and _cross_privilege(account):
+        import hashlib
+        digest = hashlib.sha256(str(Path(workspace or '/').resolve()).encode()).hexdigest()[:16]
+        found = [('installation runtime', ROOT, [('runtime', 0o755, 'root')], True)]
+        override = os.environ.get('TFGEN_JOB_ROOT')
+        if override is not None:                  # set at all counts; an empty value is skipped, never taken as '.'
+            found.append(('TFGEN_JOB_ROOT', Path(os.path.expanduser(override)) if override else None,
+                          [(digest, 0o755, 'root')], True))
+        found.append(('state directory', STATE_ROOT, [('flux', 0o755, 'root'), ('jobs', 0o755, 'root'),
+                                                      (digest, 0o755, 'root')], True))
+        return found
+    if not workspace:
+        return [('installation runtime', ROOT, [('runtime', 0o700, 'account')], False)]
+    return [('workspace', Path(workspace), [(ROOT.name + '_runtime', 0o755, 'account'), ('jobs', 0o700, 'account')], False)]
+
+
+def _open_level(parent_fd, name, mode, owner, account, flags, shown):
+    """Create or open ``name`` below the already open ``parent_fd`` (never following a symlink).  A directory this
+    call creates gets its mode (and, for an ``account`` level, its owner) on the opened descriptor itself.  An
+    existing directory is accepted only when it belongs to the account (``account`` levels) or to root without
+    group/other write permission (``root`` levels) and the account can enter it.  Returns the open descriptor."""
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        created = False
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        raise ValueError('Runtime directory must be a real directory, not a symlink: {}.'.format(shown)) from exc
+    try:
+        info = os.fstat(fd)
+        if created:
+            os.fchmod(fd, mode)
+            if owner == 'account' and os.geteuid() == 0:
+                os.fchown(fd, account.pw_uid, account.pw_gid)
+        else:
+            mode_bits = stat.S_IMODE(info.st_mode)
+            if owner == 'account':
+                good = info.st_uid == account.pw_uid and mode_bits & 0o700 == 0o700
+                expected = 'owned by {} (uid {}) with owner access'.format(account.pw_name, account.pw_uid)
+            else:
+                good = info.st_uid == 0 and mode_bits == mode
+                expected = 'owned by root with mode {:04o}'.format(mode)
+            if not good:
+                raise ValueError('Native user {} cannot use existing directory {} (uid={}, mode={:04o}; expected {}); '
+                                 'existing permissions were unchanged.'.format(account.pw_name, shown, info.st_uid,
+                                                                               mode_bits, expected))
+            _require_native_traversal(Path(shown), account)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _job_location(directory):
+    """The job directory's own record of where it was placed and which candidates were skipped (None if absent)."""
+    try:
+        return json.loads(jobfiles.read_text(directory, 'job-location.json'))
+    except (jobfiles.JobFileError, ValueError):
+        return None
+
+
+def _open_candidate(label, start, levels, trusted, account, flags):
+    """Open the start directory (a trusted one component by component from /) and every level below it by
+    descriptor.  Returns (descriptors, shown path); closes what it opened on failure."""
+    if start is None:
+        raise ValueError('{} is set but empty (empty override)'.format(label))
+    if trusted:
+        first = runtime_config.open_trusted_dir(start, label)
+    else:
+        first = os.open(str(Path(start).resolve(strict=True)), flags)
+    opened, shown = [first], Path(os.path.realpath(str(start)))
+    try:
+        _require_native_traversal(shown, account)
+        import fcntl
+        # first creation by two jobs at once: one at a time per start directory, so no job sees a half-made level
+        fcntl.flock(first, fcntl.LOCK_EX)
+        for name, mode, owner in levels:
+            shown = shown / name
+            try:
+                opened.append(_open_level(opened[-1], name, mode, owner, account, flags, shown))
+            except OSError as exc:
+                raise ValueError('cannot create {} as root: {}'.format(shown, exc.strerror)) from exc
+        fcntl.flock(first, fcntl.LOCK_UN)
+        return opened, shown
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+
+
 def job_dir(label, runtime=None):
+    """A new native job directory handed to the account that runs the tools.  The candidates (_job_candidates) are
+    tried in order; one that cannot be used (missing, not root's down from /, the account cannot enter it, a symlink
+    or a level of the wrong owner/mode) is skipped, and every skipped candidate with its reason is written into the
+    job directory as ``job-location.json`` (and returned in the result of write_cell)."""
     if runtime is None:
         ensure_runtime()
     if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z0-9_]+', label):
         raise ValueError('Invalid native job label.')
+    snapshot = runtime if runtime is not None else RUNTIME_SNAPSHOT
     account = pwd.getpwnam(runtime['user'] if runtime is not None else OWNER)
     if os.geteuid() not in (0, account.pw_uid):
         raise ValueError('Native job must belong to the actual design user.')
-    root = ROOT.resolve(strict=True)
-    _require_native_traversal(root, account)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
-    root_fd = os.open(str(root), flags)
-    runtime_fd = None
-    runtime = root / 'runtime'
-    try:
+    skipped = []
+    for where, start, levels, trusted in _job_candidates(snapshot, account):
         try:
-            os.mkdir('runtime', 0o700, dir_fd=root_fd)
-            created = True
-        except FileExistsError:
-            created = False
+            opened, shown = _open_candidate(where, start, levels, trusted, account, flags)
+        except (ValueError, OSError) as exc:
+            skipped.append({'candidate': where, 'path': str(start or ''), 'reason': str(exc)})
+            continue
+        name = None
         try:
-            runtime_fd = os.open('runtime', flags, dir_fd=root_fd)
-        except OSError as exc:
-            raise ValueError('Runtime directory must be a real directory, not a symlink: {}.'.format(runtime)) from exc
-        if created:
-            os.fchmod(runtime_fd, 0o700)
-            if os.geteuid() == 0:
-                os.fchown(runtime_fd, account.pw_uid, account.pw_gid)
-        else:
-            _require_native_traversal(runtime, account)
-        name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S') + '_' + label + '_' + uuid.uuid4().hex[:8]
-        os.mkdir(name, 0o700, dir_fd=runtime_fd)
-        child_fd = os.open(name, flags, dir_fd=runtime_fd)
-        try:
-            os.fchmod(child_fd, 0o700)
-            if os.geteuid() == 0:
-                os.fchown(child_fd, account.pw_uid, account.pw_gid)
+            # Making the job directory, handing it over and writing its location record can fail too (no space,
+            # a quota): that candidate is skipped like any other and the next one tried.
+            name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S') + '_' + label + '_' + uuid.uuid4().hex[:8]
+            os.mkdir(name, 0o700, dir_fd=opened[-1])
+            child_fd = os.open(name, flags, dir_fd=opened[-1])
+            try:
+                os.fchmod(child_fd, 0o700)
+                if os.geteuid() == 0:
+                    os.fchown(child_fd, account.pw_uid, account.pw_gid)
+            finally:
+                os.close(child_fd)
+            directory = shown / name
+            jobfiles.write_new(directory, 'job-location.json', json.dumps(
+                {'used': where, 'path': str(shown), 'skipped': skipped}, indent=2) + '\n', 0o644)
+            return directory
+        except (ValueError, OSError) as exc:
+            skipped.append({'candidate': where, 'path': str(start or ''),
+                            'reason': 'making the job directory failed: {}'.format(exc)})
+            if name is not None:
+                for leftover in ('job-location.json', None):       # best effort: do not leave a half-made job behind
+                    try:
+                        if leftover:
+                            fd = os.open(name, flags, dir_fd=opened[-1])
+                            try:
+                                os.unlink(leftover, dir_fd=fd)
+                            finally:
+                                os.close(fd)
+                        else:
+                            os.rmdir(name, dir_fd=opened[-1])
+                    except OSError:
+                        pass
         finally:
-            os.close(child_fd)
-        return runtime / name
-    finally:
-        if runtime_fd is not None:
-            os.close(runtime_fd)
-        os.close(root_fd)
+            for fd in opened:
+                os.close(fd)
+    raise ValueError('No usable place for the native job directory: ' + '; '.join(
+        '{} ({}): {}'.format(item['candidate'], item['path'], item['reason']) for item in skipped))
+
+
+def _read_fd(fd):
+    """Everything written so far to the file behind ``fd`` (opened read-write by jobfiles.create)."""
+    chunks, offset = [], 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, offset)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        offset += len(chunk)
+    return b''.join(chunks).decode('utf-8', 'replace')
 
 
 def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=None):
+    # One snapshot decides the account, the installation, the environment and the workspace of this run: the one
+    # given, or (entry point without one) the live one read here, once.
     snapshot = runtime if runtime is not None else ensure_runtime(workspace, cds_lib)
-    native_env = snapshot.get('environment', {}) if runtime is not None else RUNTIME_ENV
-    executable = snapshot['virtuoso'] if runtime is not None else VIRTUOSO
-    env_file = snapshot.get('env_file') if runtime is not None else ENV_FILE
-    owner = snapshot['user'] if runtime is not None else OWNER
-    if runtime is not None:
-        if Path(workspace).resolve() != Path(snapshot['workspace']).resolve():
-            raise ValueError('The frozen native runtime belongs to a different workspace.')
-        if cds_lib is not None and runtime_config.resolve_mapping(workspace, cds_lib) != Path(snapshot['cds_lib']).resolve():
-            raise ValueError('The frozen native runtime belongs to a different library mapping.')
+    native_env = snapshot.get('environment', {})
+    executable = snapshot['virtuoso']
+    env_file = snapshot.get('env_file')
+    owner = snapshot['user']
+    if Path(workspace).resolve() != Path(snapshot['workspace']).resolve():
+        raise ValueError('The frozen native runtime belongs to a different workspace.')
+    if cds_lib is not None and runtime_config.resolve_mapping(workspace, cds_lib) != Path(snapshot['cds_lib']).resolve():
+        raise ValueError('The frozen native runtime belongs to a different library mapping.')
     if cds_lib is not None:
         mapping = runtime_config.resolve_mapping(workspace, cds_lib)
         if not mapping.is_file():
             raise ValueError('The invoking library mapping file does not exist.')
         source = 'ddSetForcedLib(%s)\nddUpdateLibList()\n' % skill(str(mapping)) + source
     source_path = directory / 'job.il'
-    source_path.write_text(source, encoding='utf-8')
-    source_path.chmod(0o644)
+    jobfiles.write_new(directory, 'job.il', source, 0o644)          # exclusive, never through a planted link
     # No inherited MPS session and no global environment modifications.
     child_env = runtime_config.native_environment(dict(os.environ), native_env)
     for key in tuple(child_env):
@@ -172,26 +330,30 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
                '="$TFGEN_LM_LICENSE"; fi; '
                'cd "$2" || exit 1; exec "$3" -ocean -nograph -nocdsinit -restore "$4" -log "$5"')
     args = ['/bin/bash', '-c', wrapper,
-            'transformer-generator', env_file or '', str(workspace), executable, str(source_path), str(directory / 'ocean.log'), ':'.join(snapshot['helper_dirs'])]
+            'transformer-generator', env_file or '', str(snapshot['workspace']), executable, str(source_path), str(directory / 'ocean.log'), ':'.join(snapshot['helper_dirs'])]
     if os.geteuid() == 0:
         runuser = shutil.which('runuser')
         if not runuser:
             raise RuntimeError('Root automation requires the existing runuser system utility. Launch Flux as the design user.')
         args = [runuser, '-u', owner, '--'] + args
-    proc = subprocess.Popen(args, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True, text=True, encoding='utf-8', errors='replace')
+    # The log is opened (exclusively, no symlink) before the process starts and the same descriptor is the child's
+    # stdout/stderr and our reader afterwards: nothing is written to this file by path.
+    log_fd = jobfiles.create(directory, 'stdout.log', 0o644, read=True)
     try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        os.killpg(proc.pid, signal.SIGTERM)
+        proc = subprocess.Popen(args, env=child_env, stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            output, _ = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            output, _ = proc.communicate()
-        (directory / 'stdout.log').write_text(output, encoding='utf-8')
-        raise RuntimeError('Cadence batch timed out. See this task\'s logs.') from exc
-    (directory / 'stdout.log').write_text(output, encoding='utf-8')
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise RuntimeError('Cadence batch timed out. See this task\'s logs.') from exc
+        output = _read_fd(log_fd)
+    finally:
+        os.close(log_fd)
     known_startup_error = '*Error* The default SKILL generic function has not been defined for the function "asiEnvGetVar". Ensure that this function is called with the correct argument(s) (tool partition name).'
     error_lines = [line for line in output.splitlines() if '*Error*' in line or 'SYNTAX ERROR' in line]
     unexpected_errors = [line for line in error_lines if line.strip() != known_startup_error]
@@ -199,37 +361,63 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
     # error before any job script. A completed job must still prove its own marker.
     completed = 'TFGEN_SUCCESS' in output or 'TFGEN_PDK_SUCCESS' in output
     if proc.returncode != 0 or unexpected_errors or (error_lines and not completed):
-        errors = unexpected_errors or error_lines
-        raise RuntimeError('Cadence operation failed: ' + '; '.join(errors[-6:])[:1200])
+        raise RuntimeError('Cadence operation failed: ' + failure_detail(output, proc.returncode,
+                                                                         unexpected_errors or error_lines))
     return output
+
+
+def expected_library_string(library_path, technology, runtime):
+    """The library path a SKILL ``readPath`` comparison uses.  root runs the tools: the resolved, checked path
+    ``permitted_library`` returned is what is handed to them (and compared); otherwise the mapped path as given."""
+    if runtime_config._is_root_account(runtime.get('user')):
+        return str(library_path)
+    return str(technology['library_path'])
 
 
 def write_cell(library, cell, workspace, technology, result, design, runtime=None, allow_existing_cell=False):
     if not NAME.fullmatch(library) or not NAME.fullmatch(cell):
         raise ValueError('Library and cell names must start with a letter and contain only letters, digits and underscores (up to 80 characters).')
-    expected_library_path = str(technology['library_path'])
-    library_path = Path(expected_library_path).resolve()
-    runtime_config.permitted_library(library_path, workspace, technology, technology.get('_permission_context'))
+    if runtime is None:
+        runtime = ensure_runtime(workspace, technology.get('cds_lib'))     # the one read of the live runtime; all else uses it
+    library_path = runtime_config.permitted_library(Path(technology['library_path']).resolve(), workspace, technology,
+                                                    technology.get('_permission_context'), runtime=runtime)
+    expected_library_path = expected_library_string(library_path, technology, runtime)
     geometry = result['geometry']
     for port in geometry['ports']:
-        if port.get('access_direction', 'bottom') not in ('bottom', 'top', 'left', 'right'):
+        if port.get('access_direction', 'bottom') not in ('bottom', 'top', 'left', 'right', 'internal'):
             raise ValueError('A native pin requires one supported physical access direction.')
-    directory = job_dir('generate', runtime=runtime) if runtime is not None else job_dir('generate')
-    (directory / 'design.json').write_text(json.dumps(design, ensure_ascii=False, indent=2), encoding='utf-8')
-    (directory / 'geometry.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    directory = job_dir('generate', runtime=runtime)
+    jobfiles.write_new(directory, 'design.json', json.dumps(design, ensure_ascii=False, indent=2), 0o644)
+    jobfiles.write_new(directory, 'geometry.json', json.dumps(result, ensure_ascii=False, indent=2), 0o644)
     digest = hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
+    # The layout is written into a private, uniquely named staging cell of the same library and only
+    # moved to the target after its own dbSave: ccpRename (no overwrite) for a new cell, dbCopyCellView
+    # (no overwrite) into an existing cell (allow_existing_cell).  Both refuse when the target appeared
+    # meanwhile, so a layout or cell another session saved under the target name is never reopened,
+    # overwritten or deleted.  A failed write deletes the staging cell only; the target name is never
+    # touched by the cleanup.
+    stage = '%s__tfgen_%s' % (cell[:56], uuid.uuid4().hex[:12])
+    L, C, T = skill(library), skill(cell), skill(stage)
+    stage_spec = 'gdmCreateSpec(%s %s nil nil "CDBA")' % (L, T)
     lines = [
+        'tfgenStaged=nil tfgenCommitted=nil',
+        'procedure(tfgenCleanup() let((obj)',
+        ' foreach(c dbGetOpenCellViews() when(c~>libName==%s && c~>cellName==%s dbPurge(c)))' % (L, T),
+        ' when(tfgenStaged && !tfgenCommitted obj=ddGetObj(%s %s) when(obj ddDeleteObj(obj)) printf("TFGEN_CLEANUP\\n"))' % (L, T),
+        '))',
         'procedure(tfgenWrite() let((lib tf cv s n group v vd pin term groups out)',
-        'lib=ddGetObj(%s)' % skill(library),
+        'lib=ddGetObj(%s)' % L,
         'unless(lib error("TFGEN missing library"))',
         'unless(lib~>readPath==%s error("TFGEN library binding changed; reload the library"))' % skill(expected_library_path),
-        ('when(ddGetObj(%s %s "layout") error("TFGEN target layout view already exists"))' % (skill(library), skill(cell)) if allow_existing_cell else
-         'when(ddGetObj(%s %s) error("TFGEN target cell already exists; choose a new name"))' % (skill(library), skill(cell))),
+        ('when(ddGetObj(%s %s "layout") error("TFGEN target layout view already exists"))' % (L, C) if allow_existing_cell else
+         'when(ddGetObj(%s %s) error("TFGEN target cell already exists; choose a new name"))' % (L, C)),
+        'when(ddGetObj(%s %s) error("TFGEN staging cell already exists"))' % (L, T),
         'tf=techGetTechFile(lib)',
         'unless(tf && tf~>libName==%s error("TFGEN attached technology changed"))' % skill(technology['technology']),
         'when(lib~>name==tf~>libName error("TFGEN refuses a technology library"))',
         'unless(tf~>path==%s error("TFGEN technology-file binding changed"))' % skill(technology['technology_path']),
-        'cv=dbOpenCellViewByType(%s %s "layout" "maskLayout" "w")' % (skill(library), skill(cell)),
+        'tfgenStaged=t',
+        'cv=dbOpenCellViewByType(%s %s "layout" "maskLayout" "w")' % (L, T),
         'unless(cv error("TFGEN cannot create layout"))',
         'groups=makeTable("tfgenGroups" nil)',
     ]
@@ -256,14 +444,23 @@ def write_cell(library, cell, workspace, technology, result, design, runtime=Non
                   'unless(v error("TFGEN native via creation failed"))',
                   'v~>net=dbFindNetByName(cv %s)' % skill(via.get('net', 'P')),
                   'dbAddFigToFigGroup(groups[%s] v)' % skill(group_part(via.get('part', 'body')))]
+    # OA pin names are unique in a cellview.  The first pin of a terminal is named after it; further pins of
+    # the same terminal (lateral TAPs: one pin at each end) are created with a nil name so OA assigns a
+    # unique one.  The terminal and net keep the name, which is what LVS, the readback and EMX use; a
+    # made-up name such as CTAP__2 could collide with a user's own pin or label names.
+    named_pins = set()
     for port in geometry['ports']:
+        pin_name = None if port['name'] in named_pins else port['name']
+        named_pins.add(port['name'])
         lines += ['n=dbMakeNet(cv %s)' % skill(port['net']),
                   'term=or(dbFindTermByName(cv %s) dbCreateTerm(n %s "inputOutput"))' % (skill(port['name']), skill(port['name'])),
                   's=dbCreateRect(cv list(%s "drawing") %s)' % (skill(port['layer']), skill(port['bbox'])),
                   's~>net=n',
-                  'pin=dbCreatePin(n s %s term)' % skill(port['name']),
+                  'pin=dbCreatePin(n s %s term)' % ('nil' if pin_name is None else skill(pin_name)),
                   'unless(pin error("TFGEN pin binding failed"))',
-                  'pin~>accessDir=list(%s)' % skill(port.get('access_direction', 'bottom')),
+                  # An unrouted TAP pin (tap_lead none) sits inside the coil: reachable from every side.
+                  ('pin~>accessDir=list("top" "bottom" "left" "right")' if port.get('access_direction') == 'internal'
+                   else 'pin~>accessDir=list(%s)' % skill(port.get('access_direction', 'bottom'))),
                   'dbAddFigToFigGroup(groups[%s] s)' % skill(group_part(port.get('part', 'body')))]
     lines += [
         'dbReplaceProp(cv "tfgenVersion" "string" "2.4.0")',
@@ -272,27 +469,51 @@ def write_cell(library, cell, workspace, technology, result, design, runtime=Non
         'dbReplaceProp(cv "tfgenPortContract" "string" %s)' % skill(json.dumps(geometry['ports'], ensure_ascii=True, sort_keys=True)),
         'unless(dbSave(cv) error("TFGEN save failed"))',
         'dbClose(cv)',
-        'cv=dbOpenCellViewByType(%s %s "layout" "" "r")' % (skill(library), skill(cell)),
+    ]
+    if allow_existing_cell:
+        lines += [
+            'cv=dbOpenCellViewByType(%s %s "layout" "" "r")' % (L, T),
+            'unless(cv error("TFGEN staging readback failed"))',
+            'unless(dbCopyCellView(cv %s %s "layout" nil nil) error("TFGEN target layout view appeared meanwhile; '
+            'nothing was overwritten"))' % (L, C),
+            'dbClose(cv)',
+            'tfgenCommitted=t',
+            # The staging cell (ours, unique name) is no longer needed; never the target.
+            'let((o) o=ddGetObj(%s %s) when(o ddDeleteObj(o)))' % (L, T),
+        ]
+    else:
+        lines += [
+            'unless(car(errset(ccpRename(%s gdmCreateSpec(%s %s nil nil "CDBA") nil) t)) '
+            'error("TFGEN target cell appeared meanwhile; nothing was overwritten"))' % (stage_spec, L, C),
+            'tfgenCommitted=t',
+        ]
+    lines += [
+        'cv=dbOpenCellViewByType(%s %s "layout" "" "r")' % (L, C),
         'unless(cv error("TFGEN readback failed"))',
+        'unless(dbGetPropByName(cv "tfgenGeometryHash") && dbGetPropByName(cv "tfgenGeometryHash")~>value==%s '
+        'error("TFGEN target layout is not the one written"))' % skill(digest),
         'out=outfile(%s)' % skill(str(directory / 'readback.tsv')),
         'fprintf(out "CELL\\t%s\\t%s\\t%s\\t%L\\n" cv~>libName cv~>cellName tf~>libName cv~>bBox)',
         'fprintf(out "COUNTS\\t%d\\t%d\\t%d\\t%d\\n" length(cv~>shapes) length(cv~>vias) length(cv~>terminals) length(cv~>figGroups))',
         'foreach(s cv~>shapes fprintf(out "POLYGON\\t%L\\t%L\\t%L\\t%L\\t%L\\n" s~>objType s~>lpp s~>points s~>bBox s~>net~>name))',
-        'foreach(v cv~>vias fprintf(out "VIA\\t%L\\t%L\\t%L\\t%L\\t%L\\n" v~>viaHeader~>viaDefName v~>origin v~>bBox v~>viaHeader~>overrideParams v~>net~>name) foreach(s v~>viaHeader~>master~>shapes fprintf(out "VIAFIG\\t%L\\t%L\\t%L\\t%L\\n" v~>origin v~>viaHeader~>viaDefName s~>layerName s~>bBox)))',
+        # The last column numbers the via instance on its VIA row and on each of its VIAFIG rows, so two
+        # arrays of one definition at one origin are verified separately (evidence.verify_readback).
+        'let((i) i=0 foreach(v cv~>vias i=i+1 fprintf(out "VIA\\t%L\\t%L\\t%L\\t%L\\t%L\\t%d\\n" v~>viaHeader~>viaDefName v~>origin v~>bBox v~>viaHeader~>overrideParams v~>net~>name i) foreach(s v~>viaHeader~>master~>shapes fprintf(out "VIAFIG\\t%L\\t%L\\t%L\\t%L\\t%d\\n" v~>origin v~>viaHeader~>viaDefName s~>layerName s~>bBox i))))',
         'foreach(term cv~>terminals fprintf(out "PORT\\t%s\\t%L\\t%L\\t%L\\n" term~>name term~>net~>name term~>pins~>fig~>bBox term~>pins~>fig~>lpp))',
-        'foreach(term cv~>terminals foreach(pin term~>pins fprintf(out "PINACCESS\\t%s\\t%L\\t%L\\n" term~>name pin~>accessDir term~>direction)))',
+        # One row per pin with its own rectangle and layer, so pins of one terminal (lateral TAPs) are
+        # matched individually (rectangle + layer + access direction).
+        'foreach(term cv~>terminals foreach(pin term~>pins fprintf(out "PINACCESS\\t%s\\t%L\\t%L\\t%L\\t%L\\n" term~>name pin~>accessDir term~>direction pin~>fig~>bBox pin~>fig~>lpp)))',
         'foreach(group cv~>figGroups fprintf(out "GROUP\\t%s\\t%d\\n" group~>name length(group~>figs)))',
         'close(out)',
         'dbClose(cv)',
         'printf("TFGEN_SUCCESS\\n")',
         't))',
-        'if(errset(tfgenWrite() t) then exit(0) else exit(1))',
+        'if(errset(tfgenWrite() t) then exit(0) else progn(errset(tfgenCleanup() t) exit(1)))',
     ]
-    native_options = {'runtime': runtime} if runtime is not None else {}
-    output = run_skill('\n'.join(lines) + '\n', workspace, directory, cds_lib=technology.get('cds_lib'), **native_options)
+    output = run_skill('\n'.join(lines) + '\n', workspace, directory, cds_lib=technology.get('cds_lib'), runtime=runtime)
     if 'TFGEN_SUCCESS' not in output:
         raise RuntimeError('Cadence did not return the success marker. See the task logs.')
-    readback = (directory / 'readback.tsv').read_text(encoding='utf-8')
+    readback = jobfiles.read_text(directory, 'readback.tsv')
     counts_line = next(line for line in readback.splitlines() if line.startswith('COUNTS\t'))
     shapes, vias, ports, groups = map(int, counts_line.split('\t')[1:])
     if shapes != len(geometry['polygons']) + len(geometry['ports']) or vias != len(geometry['vias']) or ports != len({p['name'] for p in geometry['ports']}) or groups != len(parts):
@@ -304,15 +525,17 @@ def write_cell(library, cell, workspace, technology, result, design, runtime=Non
               'counts': {'shapes': shapes, 'vias': vias, 'ports': ports, 'groups': groups},
               'geometry_hash': digest, 'report': str(directory / 'readback.tsv'), 'run_dir': str(directory),
               'warnings': result.get('warnings', []), 'oa_verification': actual,
+              'job_location': _job_location(directory),
               'verification': 'OA reopened and geometry/native cuts checked; no foundry DRC signoff'}
-    (directory / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    jobfiles.write_new(directory, 'result.json', json.dumps(report, ensure_ascii=False, indent=2), 0o644)
     return report
 
 
-def list_libraries(workspace, cds_lib=None):
-    """Read the actual native mapping, including includes and relative defines."""
-    configure_context(workspace=workspace, cds_lib=cds_lib)
-    directory = job_dir('library_catalog')
+def list_libraries(workspace, cds_lib=None, runtime=None):
+    """Read the actual native mapping, including includes and relative defines.  ``runtime``: the snapshot the caller
+    already discovered (no second discovery)."""
+    snapshot = runtime if runtime is not None else configure_context(workspace=workspace, cds_lib=cds_lib)
+    directory = job_dir('library_catalog', runtime=snapshot)
     records = directory / 'libraries.tsv'
     source = '''
 let((f lib tf captured)
@@ -328,10 +551,10 @@ let((f lib tf captured)
 )
 exit(0)
 ''' % skill(str(records))
-    run_skill(source, workspace, directory, cds_lib=cds_lib)
+    run_skill(source, workspace, directory, cds_lib=cds_lib, runtime=snapshot)
     from technology import parse_skill
     entries = []
-    for line in records.read_text(encoding='utf-8').splitlines():
+    for line in jobfiles.read_text(directory, 'libraries.tsv').splitlines():
         parts = line.split('\t')
         if len(parts) != 5 or parts[0] != 'LIB':
             raise ValueError('The native library catalog is malformed.')

@@ -8,6 +8,7 @@ Only Python's standard library is required; native environments stay in children
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -23,7 +24,10 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
+import jobfiles
 import runtime_config
+
+LOG = logging.getLogger('flux.emx')
 
 _NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,79}$')
 _DIRECTIONS = {'bottom': 'B', 'top': 'T', 'left': 'L', 'right': 'R'}
@@ -32,6 +36,11 @@ _CONFIG_KEYS = ('EMX_path', 'EMX_program', 'EMX_layer_table', 'EMX_process_path'
 
 def _utc():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _hash_job(path):
+    """sha256 of a file in a job directory (an output the native tool wrote): opened without following a link."""
+    return jobfiles.sha256_file(path)
 
 
 def _hash(path):
@@ -48,7 +57,7 @@ def _file(value, field, base=None, executable=False):
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = Path(base or os.getcwd()) / path
-    path = path.resolve()
+    path = Path(runtime_config.keep_path(path)) if executable else path.resolve()   # keep symlinks of tools
     if not path.is_file() or not os.access(str(path), os.R_OK | (os.X_OK if executable else 0)):
         raise ValueError('EMX {} is unavailable: {}.'.format(field, path))
     return str(path)
@@ -153,15 +162,15 @@ def _related_emx_configs(virtuoso):
     """Bound discovery to EMX* siblings of the actual Cadence install root."""
     if not virtuoso:
         return []
-    executable = Path(virtuoso).expanduser().resolve()
-    root = next((parent for parent in executable.parents
-                 if (parent / 'tools.lnx86').is_dir() or (parent / 'tools').is_dir()), None)
-    if root is None:
+    roots = [root for root, _ in runtime_config.install_roots(virtuoso)]   # real path and path as given
+    if not roots:
         return []
-    try:
-        siblings = list(root.parent.iterdir())
-    except OSError:
-        return []
+    siblings = []
+    for parent in dict.fromkeys(root.parent for root in roots):
+        try:
+            siblings += sorted(parent.iterdir())
+        except OSError:
+            continue
     if len(siblings) > 512:
         raise ValueError('Too many sibling products for bounded EMX discovery; set config_file explicitly.')
     result = []
@@ -209,31 +218,38 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
     path_program = shutil.which('emx', path=search_path)
     config_path = explicit_config
     config_source = 'explicit configuration' if explicit_config else None
+    config_alternatives = []
     candidates = []
     if not config_path:
-        candidates.append(Path(base) / 'emxconfig.il')
+        # One priority order for the UI and the workers: TFGEN_EMX_CONFIG / config_file (above), the workspace's own
+        # emxconfig.il, the EMX interface directory, the installation of the selected emx, then adjacent EMX products.
+        # Several files are normal (a workspace file overrides the installation's): the first wins and is recorded.
+        labelled = [(Path(base) / 'emxconfig.il', 'workspace')]
         if interface:
-            candidates.append(Path(interface) / 'emxskill' / 'emxconfig.il')
+            labelled.append((Path(interface) / 'emxskill' / 'emxconfig.il', 'EMX interface directory'))
         program_hint = explicit_executable or (str(Path(direct) / 'emx') if direct else path_program)
         if program_hint:
             resolved = Path(program_hint).expanduser()
             if resolved.is_file():
-                parent = resolved.resolve().parent
-                for installation in (parent, parent.parent):
-                    candidates.extend((installation / 'virtuoso_ui' / 'emxinterface' / 'emxskill' / 'emxconfig.il',
-                                       installation / 'emxinterface' / 'emxskill' / 'emxconfig.il'))
-        # An active workspace/interface config is authoritative. Only search
-        # adjacent products when no such direct config exists.
-        found = list(dict.fromkeys(str(p.resolve()) for p in candidates if p.is_file()))
+                kept = Path(runtime_config.keep_path(resolved))
+                parents = [kept.parent] + ([kept.resolve().parent] if kept.resolve().parent != kept.parent else [])
+                for installation in [q for p in parents for q in (p, p.parent)]:
+                    labelled.extend(((installation / 'virtuoso_ui' / 'emxinterface' / 'emxskill' / 'emxconfig.il', 'EMX installation'),
+                                     (installation / 'emxinterface' / 'emxskill' / 'emxconfig.il', 'EMX installation')))
+        candidates = [path for path, _ in labelled]
+        found = []
+        for path, label in labelled:
+            if path.is_file() and str(path.resolve()) not in [f for f, _ in found]:
+                found.append((str(path.resolve()), label))
         if not found:
-            found = list(dict.fromkeys(str(p) for p in _related_emx_configs(runtime.get('virtuoso'))))
-            if found:
-                config_source = 'adjacent product of the selected Cadence installation'
-        elif found:
-            config_source = 'workspace, interface or executable location'
-        if len(found) > 1:
-            raise ValueError('Several EMX configurations were found: {}. Set config_file or TFGEN_EMX_CONFIG.'.format(', '.join(found)))
-        config_path = found[0] if found else None
+            found = [(str(p), 'adjacent product of the selected Cadence installation')
+                     for p in dict.fromkeys(_related_emx_configs(runtime.get('virtuoso')))]
+        if found:
+            config_path, config_source = found[0][0], found[0][1] + ' (highest priority of {} found)'.format(len(found))
+            config_alternatives = [f for f, _ in found[1:]]
+            if config_alternatives:
+                LOG.info('EMX configuration %s selected (%s); also found, not used: %s', config_path, found[0][1],
+                         ', '.join(config_alternatives))
     values = {}
     config_base = base
     if config_path:
@@ -264,13 +280,13 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
             if values.get('EMX_path'):
                 executable = _file(str(candidate), 'executable (configuration {})'.format(config_path), config_base, executable=True)
             elif candidate.is_file() and os.access(str(candidate), os.R_OK | os.X_OK):
-                executable = str(candidate.resolve())
+                executable = runtime_config.keep_path(candidate)
         if not executable:
             if '/' in program:
                 candidate = Path(program).expanduser()
                 if not candidate.is_absolute(): candidate = Path(config_base) / candidate
                 attempts.append('configuration program: ' + str(candidate))
-                if candidate.is_file() and os.access(str(candidate), os.R_OK | os.X_OK): executable = str(candidate.resolve())
+                if candidate.is_file() and os.access(str(candidate), os.R_OK | os.X_OK): executable = runtime_config.keep_path(candidate)
             else:
                 attempts.append('native PATH program: ' + program)
                 executable = shutil.which(program, path=search_path)
@@ -279,9 +295,12 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         executable = _file(executable, 'executable', config_base, executable=True)
     strmout = supplied.get('strmout_executable') or env.get('TFGEN_STRMOUT')
     if not strmout and runtime.get('virtuoso'):
-        sibling = Path(runtime['virtuoso']).resolve().parent / 'strmout'
-        if sibling.is_file():
-            strmout = str(sibling)
+        # beside the launcher as given, then in the helper directories of its real installation
+        for folder in [os.path.dirname(runtime_config.keep_path(runtime['virtuoso']))] + list(
+                runtime.get('helper_dirs') or runtime_config.helper_directories(runtime['virtuoso'])):
+            if os.path.isfile(os.path.join(folder, 'strmout')):
+                strmout = os.path.join(folder, 'strmout')
+                break
     if not strmout:
         strmout = shutil.which('strmout', path=search_path)
     strmout = _file(strmout, 'strmout executable', base, executable=True)
@@ -306,11 +325,13 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         layer_map = _file(_technology_value(values.get('EMX_layer_table'), technology), 'layer map for ' + technology, config_base)
     qualification = supplied.get('process_qualification', 'unverified process accuracy')
     warnings = ['Process accuracy is not certified by an extraction completing; verify the destination PDK option and material provenance.']
+    if config_alternatives:
+        warnings.append('EMX configuration {} was selected; other configurations found and not used: {}.'.format(config_path, ', '.join(config_alternatives)))
     result = dict(supplied)
     result.update(technology=technology, emx_executable=executable, strmout_executable=strmout,
                   process_file=process, layer_map=layer_map, config_file=config_path,
                   process_source=process_source, process_qualification=qualification, warnings=warnings,
-                  config_source=config_source, config_sha256=_hash(config_path) if config_path else None)
+                  config_source=config_source, config_alternatives=config_alternatives, config_sha256=_hash(config_path) if config_path else None)
     return result
 
 
@@ -318,6 +339,7 @@ def port_contract(geometry, config=None):
     """Keep all signal/tap pins; grounds are explicitly declared but not driven."""
     config = config or {}
     grouped = {}
+    contacts = {}
     order = []
     for port in geometry.get('ports', []):
         name = port.get('name')
@@ -345,8 +367,20 @@ def port_contract(geometry, config=None):
             raise ValueError('Inconsistent repeated EMX terminal {}.'.format(name))
         row['regions'].append(dict(layer=port['layer'], purpose=port.get('purpose', 'drawing'),
                                    bbox=copy.deepcopy(box), access_direction=direction))
+        # Explicit contact (leg_pins ``contact``): a bottom landing is a four-direction pin (EMX makes it an
+        # internal port the size of the rectangle, centred on it) attached to the conductor's bottom surface
+        # (--bottom).  Pins without it keep their former edge-port behaviour.
+        contacts.setdefault(name, []).append(port.get('emx_contact'))
     if not grouped:
         raise ValueError('EMX requires actual generated layout pins.')
+    for name, values in contacts.items():
+        if len(set(values)) > 1:
+            raise ValueError('EMX terminal {} mixes pins with different contacts ({}); give them different names.'
+                             .format(name, ', '.join(sorted(str(v) for v in set(values)))))
+        if values[0] == 'bottom':
+            if any(region['access_direction'] != 'internal' for region in grouped[name]['regions']):
+                raise ValueError('EMX bottom-contact pin {} must be a four-direction (internal) pin.'.format(name))
+            grouped[name]['contact'] = 'bottom'
     grounds = config.get('ground_ports')
     if grounds is None:
         grounds = [name for name in order if grouped[name]['kind'] == 'ground']
@@ -441,7 +475,7 @@ def resolve_settings(config):
                '--via-separation', '--3d', '--sweep', '--multi-sweep', '--discrete-frequency',
                '--frequency', '--process', '--proc', '--input', '--define', '--definitions-file',
                '--label-depth', '--label-snap-distance', '--device-label-snap-distance',
-               '--signal-ground-separator', '--internal', '--mode', '--collapse',
+               '--signal-ground-separator', '--internal', '--bottom', '--mode', '--collapse',
                '--device-cells-file', '--device-pins-internal', '--touchstone', '--psf')
     normalized = []
     selector = None
@@ -465,7 +499,7 @@ def resolve_settings(config):
             continue
         plain = '--' + key[5:] if key.startswith('--no-') else key
         if (any(plain == item or plain.startswith(item + '-') for item in managed) or
-                (not token.startswith('--') and any(token.startswith(short) for short in ('-e', '-t', '-v', '-p', '-i', '-o', '-x', '-I', '-3', '-f', '-s', '-y', '-l')))):
+                (not token.startswith('--') and any(token.startswith(short) for short in ('-e', '-t', '-v', '-p', '-i', '-o', '-x', '-I', '-3', '-f', '-s', '-y', '-l', '-b')))):
             raise ValueError('Extra EMX option conflicts with managed inputs/settings: {}.'.format(token))
         if index + 1 < len(extra) and not extra[index + 1].startswith('-'):
             value = extra[index + 1]
@@ -483,6 +517,29 @@ def resolve_settings(config):
             normalized.append(token)
             index += 1
     extra = normalized
+    # Port numerics: managed, validated, recorded in the solver argv.
+    internal = config.get('internal_region_um')
+    if internal is not None:
+        if isinstance(internal, bool) or not isinstance(internal, (int, float)) or not math.isfinite(internal) or internal <= 0:
+            raise ValueError('EMX internal_region_um must be a positive number.')
+        internal = float(internal)
+    result['internal_region_um'] = internal
+    pairs = config.get('mode_pairs') or []
+    if not isinstance(pairs, (list, tuple)) or not all(
+            isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(n, str) and n for n in p) and p[0] != p[1] for p in pairs):
+        raise ValueError('EMX mode_pairs must be a list of [P, N] pin-name pairs.')
+    result['mode_pairs'] = [list(p) for p in pairs]
+    edges = config.get('edge_width') or {}
+    if not isinstance(edges, dict) or not all(
+            isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and not isinstance(v, bool) and
+            isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for k, v in edges.items()):
+        raise ValueError('EMX edge_width must map process layer names to positive edge sizes (um).')
+    result['edge_width'] = {k: float(v) for k, v in sorted(edges.items())}
+    uniform = config.get('uniform_sources')
+    if uniform is not None and not isinstance(uniform, bool):
+        raise ValueError('EMX uniform_sources must be true, false or omitted.')
+    result['uniform_sources'] = uniform
+    result['port_numerics'] = config.get('port_numerics') if isinstance(config.get('port_numerics'), str) else None
     selector = selector if selector is not None else ('*' if three_d else '-*')
     result['three_d_selector'] = selector
     result['three_d'] = selector != '-*'
@@ -495,6 +552,10 @@ def resolve_settings(config):
 
 def prepare_job(source, geometry, config, run_dir):
     """Freeze a job contract; no process launch, directory creation or mutation."""
+    if 'shared_conductors' in (config or {}):
+        # never from a job config; an assembly declares it (its EM geometry carries the validated list).
+        raise ValueError('shared_conductors cannot be set in an EMX config; declare options.shared_ground_conductors '
+                         'in the assembly.')
     source = copy.deepcopy(source)
     for key in ('library', 'cell', 'view', 'technology'):
         if not isinstance(source.get(key), str) or not _NAME.fullmatch(source[key]):
@@ -546,8 +607,10 @@ def prepare_job(source, geometry, config, run_dir):
             region['gds_layer'], region['gds_datatype'] = mapping[key]
     frequencies = config.get('frequencies_hz', [1e9])
     if (not isinstance(frequencies, (list, tuple)) or not 1 <= len(frequencies) <= 256 or
-            any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f) or f <= 0 for f in frequencies)):
-        raise ValueError('EMX frequencies_hz must be a bounded nonempty list of positive Hz values.')
+            any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f) or f < 0 for f in frequencies)
+            or all(f == 0 for f in frequencies)):
+        # 0 Hz (DC) is allowed as an extra point; at least one frequency must be positive.
+        raise ValueError('EMX frequencies_hz must be a bounded nonempty list of non-negative Hz values with at least one positive value.')
     frequencies = sorted(set(float(f) for f in frequencies))
     settings = resolve_settings(config)
     settings['frequencies_hz'] = frequencies
@@ -560,15 +623,51 @@ def prepare_job(source, geometry, config, run_dir):
     argv = [inputs['emx_executable']['path'], gds, source['cell'], inputs['process_file']['path'], '--cadence-pins=1']
     argv.extend('--port={}={}'.format(row['solver_name'], row['label']) for row in contract['definitions'])
     argv.extend('--include=' + name for name in contract['included'])
+    argv.extend('--bottom=' + row['name'] for row in contract['terminals'] if row.get('contact') == 'bottom')
     argv.extend(['--parallel=' + str(settings['parallel']), '-e', format(settings['edge_um'], '.10g'),
                  '-t', format(settings['thickness_um'], '.10g'), '-v', format(settings['via_merge_um'], '.10g')])
     argv.append('--3d=' + settings['three_d_selector'])
     if settings['memory_mb'] is not None:
         argv.append('--max-memory={}M'.format(settings['memory_mb']))
     argv.extend(settings['extra_argv'])
+    if settings['internal_region_um'] is not None:
+        argv.append('--internal=*,' + format(settings['internal_region_um'], '.10g'))
+    solver_of = {row['pin']: row['solver_name'] for row in contract['definitions'] if row.get('driven', True)}
+    for p_pin, n_pin in settings['mode_pairs']:
+        if p_pin not in solver_of or n_pin not in solver_of:
+            raise ValueError('EMX mode pair {} / {} must name driven ports of this job.'.format(p_pin, n_pin))
+        argv.append('--mode=+{}-{}'.format(solver_of[p_pin], solver_of[n_pin]))
+    for layer, size in settings['edge_width'].items():
+        argv.append('--edge-width={},{}'.format(layer, format(size, '.10g')))
+    # Internal ports (four-direction pins: tap_lead none, bottom-contact leg pins): the default EMX source lets
+    # current jump between the cells of one port region through a zero-impedance return, an extra parasitic
+    # path even while that port is open: with the CT open, tap_lead none raised the differential R and lowered Q
+    # against the routed lead; with --uniform-sources both match the routed lead.  So it is
+    # enabled by default when such a port exists (it acts on every port region of the run).
+    # Any internal shape counts, also one region of a terminal that has edge regions too.
+    internal_ports = any(region['access_direction'] == 'internal'
+                         for terminal in contract['terminals'] for region in terminal['regions'])
+    uniform = settings['uniform_sources']
+    if uniform is None:
+        uniform = internal_ports or '--uniform-sources' in argv
+    if uniform and '--uniform-sources' not in argv:
+        argv.append('--uniform-sources')
+    elif not uniform:
+        argv = [token for token in argv if token != '--uniform-sources']
+        settings['extra_argv'] = [token for token in settings['extra_argv'] if token != '--uniform-sources']
+    settings['uniform_sources'] = uniform
+    settings['frequencies_hz'] = frequencies
     argv.extend(['--no-flexnet-queue', '--format=touchstone', '--s-file=' + snp])
     argv.extend(format(f, '.17g') for f in frequencies)
-    return dict(schema='tfgen.emx.job.v1', status='prepared', created_utc=_utc(), source=source,
+    connectivity = None
+    if (geometry.get('metrics') or {}).get('assembly'):
+        # the streamed GDS of an assembly (Passive_TOP / EM cell) is checked for real-metal connectivity
+        # before anything is solved (export_layout).
+        import magconn
+        connectivity = magconn.gds_spec(geometry, mapping, config.get('conductor_stack'),
+                                        (geometry.get('metrics') or {}).get('shared_conductors'),
+                                        proc=inputs['process_file']['path'])
+    return dict(schema='tfgen.emx.job.v1', status='prepared', created_utc=_utc(), source=source, connectivity_spec=connectivity,
                 run_dir=str(directory), inputs=inputs, geometry_sha256=hashlib.sha256(json.dumps(geometry, sort_keys=True).encode('utf-8')).hexdigest(),
                 ports=contract, frequencies_hz=frequencies, stream_argv=stream, emx_argv=argv,
                 outputs=dict(gds=gds, touchstone=snp), resources=dict(parallel=settings['parallel'], memory_mb_soft=settings['memory_mb'], edge_um=settings['edge_um'], timeout_seconds=settings['timeout_seconds']), effective_settings=settings,
@@ -590,9 +689,9 @@ def audit_gds(path, ports, top_cell, max_bytes=256 * 1024 * 1024):
     file = Path(path)
     if not file.is_file() or file.stat().st_size > max_bytes:
         raise ValueError('EMX GDS is missing or exceeds the bounded audit limit.')
-    data = file.read_bytes()
+    data = jobfiles.read_file(file, limit=max_bytes)
     offset, cell, current, attribute, scale, ended = 0, None, None, None, None, False
-    records, names, pin_rows, shapes = 0, [], [], 0
+    records, names, pin_rows, shapes, subcell_pins = 0, [], [], 0, 0
     while offset + 4 <= len(data):
         size, kind, datatype = struct.unpack('>HBB', data[offset:offset + 4])
         if size < 4 or size % 2 or offset + size > len(data):
@@ -628,8 +727,12 @@ def audit_gds(path, ports, top_cell, max_bytes=256 * 1024 * 1024):
         elif kind == 17 and current is not None:
             if current['kind'] in (8, 9, 45):
                 shapes += 1
-            if current['properties']:
-                if current['cell'] != top_cell or current['kind'] not in (8, 45) or not current.get('xy'):
+            if current['properties'] and current['cell'] != top_cell:
+                # Pins of instantiated cells (an assembly EM cell instancing Passive_TOP) are not EMX labels
+                # (label depth 0); only the top cell's pins are the port contract.
+                subcell_pins += len(current['properties'])
+            elif current['properties']:
+                if current['kind'] not in (8, 45) or not current.get('xy'):
                     raise ValueError('Native pin is not a top-level rectangular boundary.')
                 for prop in current['properties']:
                     pin_rows.append(dict(current, **prop))
@@ -667,46 +770,41 @@ def audit_gds(path, ports, top_cell, max_bytes=256 * 1024 * 1024):
             if found is None:
                 raise ValueError('Native GDS rectangle/access direction differs for {}.'.format(name))
             remaining.remove(found)
-    return dict(sha256=_hash(file), byte_size=len(data), top_cell=top_cell, records=records,
-                geometry_elements=shapes, database_unit_um=scale, native_pins=matched, native_pin_count=len(pin_rows))
+    return dict(sha256=_hash_job(file), byte_size=len(data), top_cell=top_cell, records=records,
+                geometry_elements=shapes, database_unit_um=scale, native_pins=matched, native_pin_count=len(pin_rows),
+                **({'subcell_pins': subcell_pins} if subcell_pins else {}))
 
 
 def _write(job):
-    path = Path(job['run_dir']) / 'job.json'
-    temporary = path.with_name('job.json.tmp')
-    descriptor = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o644)
-    if os.geteuid() == 0:
-        owner = path.parent.stat()
-        os.fchown(descriptor, owner.st_uid, owner.st_gid)
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-        json.dump(job, handle, indent=2, sort_keys=True)
-        handle.write('\n')
-    os.replace(str(temporary), str(path))
+    run_dir = Path(job['run_dir'])
+    jobfiles.replace(run_dir, 'job.json', json.dumps(job, indent=2, sort_keys=True) + '\n', 0o644, owner='dir')
+
+
+# inputs that are records, not frozen files: exempt by name only; every other entry must have
+# path and sha256 and still match, else the job stops
+INPUT_RECORDS = ('ds_handoff',)
 
 
 def _check_inputs(job):
     for name, row in job['inputs'].items():
+        if name in INPUT_RECORDS:
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get('path'), str) or not isinstance(row.get('sha256'), str):
+            raise ValueError('Frozen EMX input {} has no path / sha256 record.'.format(name))
         if _hash(row['path']) != row['sha256']:
             raise ValueError('Frozen EMX input changed: {}.'.format(name))
 
 
 def _write_native_input(path, text, runtime):
-    """Create a private input readable by the native user, regardless of umask."""
+    """Create a private input readable by the native user, regardless of umask (exclusive, no symlink, relative to
+    the opened directory)."""
     user = pwd.getpwnam(runtime['user'])
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    descriptor = os.open(str(path), flags, 0o600)
-    try:
-        if os.geteuid() == 0:
-            os.fchown(descriptor, user.pw_uid, user.pw_gid)
-        elif os.geteuid() != user.pw_uid:
-            raise ValueError('Native EMX input must belong to the actual design user.')
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            descriptor = None
-            handle.write(text)
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
+    path = Path(path)
+    if os.geteuid() != 0 and os.geteuid() != user.pw_uid:
+        raise ValueError('Native EMX input must belong to the actual design user.')
+    fd = jobfiles.create(path.parent, path.name, 0o600, owner=(user.pw_uid, user.pw_gid))
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(text)
 
 
 def _create_run(job, runtime):
@@ -905,23 +1003,14 @@ class _ResourceObserver:
                     self.first_cpu = value['host_cpu_ticks']
                 value['host_cpu_ticks_delta'] = {k: value['host_cpu_ticks'][k] - self.first_cpu[k] for k in ('total', 'iowait')}
                 self.summary['host_cpu_ticks_delta'] = value['host_cpu_ticks_delta']
-            flags = os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
+            line = json.dumps(value, sort_keys=True) + '\n'
             if not self._created:
-                flags |= os.O_CREAT | os.O_EXCL
-            descriptor = os.open(str(self.path), flags, 0o600)
-            try:
-                if not self._created:
-                    os.fchmod(descriptor, 0o600)
-                    if os.geteuid() == 0:
-                        owner = self.path.parent.stat()
-                        os.fchown(descriptor, owner.st_uid, owner.st_gid)
-                    self._created = True
-                with os.fdopen(descriptor, 'a', encoding='utf-8') as out:
-                    descriptor = None
-                    out.write(json.dumps(value, sort_keys=True) + '\n')
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
+                fd = jobfiles.create(self.path.parent, self.path.name, 0o600, owner='dir')
+                with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                    out.write(line)
+                self._created = True
+            else:
+                jobfiles.rewrite(self.path.parent, self.path.name, line, owner='dir', append=True)
             self.summary['samples'] += 1
         except Exception as exc:
             self.next_sample = now + 1
@@ -996,10 +1085,8 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None):
         _write(job)
         raise RuntimeError('EMX {} cancelled before process launch.'.format(stage))
     log = Path(job['run_dir']) / (stage + '-console.log')
-    with log.open('x', encoding='utf-8') as output:
-        if os.geteuid() == 0:
-            owner = log.parent.stat()
-            os.fchown(output.fileno(), owner.st_uid, owner.st_gid)
+    log_fd = jobfiles.create(log.parent, log.name, 0o644, owner='dir')
+    with os.fdopen(log_fd, 'w', encoding='utf-8') as output:
         try:
             child = subprocess.Popen(command, cwd=job['run_dir'], env=environment, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:
@@ -1056,6 +1143,10 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None):
     return record
 
 
+SOURCE_STAGE_TIMEOUT = 120
+SOURCE_INIT_RETRIES = 1
+
+
 def _probe_source(job, runtime, cancel_event=None):
     """Recheck native identity and every source pin immediately before export."""
     from cadence import skill
@@ -1087,20 +1178,33 @@ def _probe_source(job, runtime, cancel_event=None):
              'if(errset(fluxEmxProbe() t) then exit(0) else exit(1))']
     script = directory / 'probe.il'
     _write_native_input(script, '\n'.join(lines) + '\n', runtime)
-    argv = [runtime['virtuoso'], '-ocean', '-nograph', '-nocdsinit', '-restore', str(script), '-log', str(directory / 'source-ocean.log')]
-    try:
-        _run_stage(job, 'source', argv, runtime, 120, cancel_event)
-    except Exception as exc:
-        markers = progress.read_text(encoding='utf-8', errors='replace').splitlines() if progress.is_file() else []
-        last = markers[-1] if markers else 'not started (native initialization)'
-        if job.get('stages'):
-            job['stages'][-1]['last_source_marker'] = last
-            _write(job)
-        raise RuntimeError('{} Last source marker: {}.'.format(exc, last)) from exc
-    if not records.is_file() or 'FLUX_EMX_SOURCE_SUCCESS' not in (directory / 'source-console.log').read_text(encoding='utf-8', errors='replace'):
+    attempt = 0
+    while True:
+        stage = 'source' if attempt == 0 else 'source-retry{}'.format(attempt)
+        argv = [runtime['virtuoso'], '-ocean', '-nograph', '-nocdsinit', '-restore', str(script), '-log', str(directory / (stage + '-ocean.log'))]
+        try:
+            _run_stage(job, stage, argv, runtime, SOURCE_STAGE_TIMEOUT, cancel_event)
+            break
+        except Exception as exc:
+            markers = jobfiles.read_text(progress.parent, progress.name).splitlines() if progress.is_file() else []
+            last = markers[-1] if markers else 'not started (native initialization)'
+            record = job['stages'][-1] if job.get('stages') else {}
+            # Only a timeout before the read-only probe printed any marker is retried: Virtuoso
+            # initialization occasionally stalls under load, and nothing native was touched yet.
+            retry = (attempt < SOURCE_INIT_RETRIES and not markers and record.get('stage') == stage
+                     and record.get('status') == 'timed_out' and not (cancel_event is not None and cancel_event.is_set()))
+            if record:
+                record['last_source_marker'] = last
+                record['retried'] = retry
+                _write(job)
+            if retry:
+                attempt += 1
+                continue
+            raise RuntimeError('{} Last source marker: {}.'.format(exc, last)) from exc
+    if not records.is_file() or 'FLUX_EMX_SOURCE_SUCCESS' not in jobfiles.read_text(directory, stage + '-console.log'):
         raise ValueError('Native EMX source pin verification did not create its record.')
     native = []
-    for line in records.read_text(encoding='utf-8').splitlines():
+    for line in jobfiles.read_text(records.parent, records.name).splitlines():
         fields = line.split('\t')
         if len(fields) != 5 or fields[0] != 'PIN':
             raise ValueError('Malformed native EMX source pin evidence.')
@@ -1132,6 +1236,13 @@ def export_layout(job, runtime, cancel_event=None):
         _probe_source(job, runtime, cancel_event)
         _run_stage(job, 'stream', job['stream_argv'], runtime, 120, cancel_event)
         job['gds_audit'] = audit_gds(job['outputs']['gds'], job['ports'], job['source']['cell'])
+        if job.get('connectivity_spec'):
+            import magconn
+            report = magconn.check_gds(job['outputs']['gds'], job['connectivity_spec'], top=job['source']['cell'],
+                                       process_file=job['inputs']['process_file']['path'])
+            job['gds_audit']['connectivity'] = report
+            if not report['ok']:
+                raise ValueError('Streamed GDS connectivity (%s): %s' % (report['method'], '; '.join(report['problems'][:4])))
         job['status'] = 'exported'
     except Exception as exc:
         job.update(status='export_failed', error=str(exc))
@@ -1144,7 +1255,7 @@ def export_layout(job, runtime, cancel_event=None):
 def read_touchstone(path, port_count, frequencies=None):
     """Read finite classic Touchstone S RI/MA/DB with exact complete records."""
     option, values, tokens = None, [], []
-    for line in Path(path).read_text(encoding='ascii').splitlines():
+    for line in jobfiles.read_text_file(path, 'ascii').splitlines():
         line = line.split('!', 1)[0].strip()
         if not line:
             continue
@@ -1196,8 +1307,8 @@ def read_touchstone(path, port_count, frequencies=None):
         # Classic two-port output alone has the historical column-major order.
         matrix = [[flattened[j * port_count + i] if port_count == 2 else flattened[i * port_count + j]
                    for j in range(port_count)] for i in range(port_count)]
-        if frequency <= 0:
-            raise ValueError('Touchstone frequencies must be positive.')
+        if frequency < 0:
+            raise ValueError('Touchstone frequencies must not be negative.')
         rows.append(dict(frequency_hz=frequency, reported_frequency_hz=frequency,
                          frequency_token=token, frequency_resolution_hz=float(resolution),
                          _decimal_frequency=decimal_frequency, _decimal_resolution=resolution, s=matrix))
@@ -1217,7 +1328,7 @@ def read_touchstone(path, port_count, frequencies=None):
             row['requested_frequency_hz'] = float(frequencies[index])
             row['frequency_hz'] = float(frequencies[index])
     elif any(rows[i]['frequency_hz'] <= rows[i-1]['frequency_hz'] for i in range(1, len(rows))):
-        raise ValueError('Touchstone frequencies must be positive and strictly increasing.')
+        raise ValueError('Touchstone frequencies must be strictly increasing.')
     for row in rows:
         del row['_decimal_frequency'], row['_decimal_resolution']
     return dict(reference_ohms=impedance, port_count=port_count, rows=rows)
@@ -1241,6 +1352,9 @@ def _inverse(matrix):
 
 
 def _pin_metric(z, omega, metric, idx):
+    if omega <= 0:
+        # DC: no reactance, so L, Q and k are undefined at 0 Hz.
+        return None
     def pair(a, b):
         return z[a][a] + z[b][b] - z[a][b] - z[b][a]
     if metric == 'k':
@@ -1253,6 +1367,9 @@ def _pin_metric(z, omega, metric, idx):
     if metric in ('L', 'Lp', 'Ls'):
         return zd.imag / omega * 1e9
     return zd.imag / zd.real if zd.real != 0 else None
+
+
+COND_LIMIT = 300.0      # cond_1(I - S) above which open-circuit pin metrics are marked untrusted
 
 
 def summarize_network(network, ports, metric_specs=None):
@@ -1278,19 +1395,46 @@ def summarize_network(network, ports, metric_specs=None):
     rows = []
     for sample in network['rows']:
         s = sample['s']
-        inv = _inverse([[complex(i == j) - s[i][j] for j in range(n)] for i in range(n)])
-        z = [[network['reference_ohms'] * sum((complex(i == k) + s[i][k]) * inv[k][j] for k in range(n))
-              for j in range(n)] for i in range(n)]
         omega = 2 * math.pi * sample['frequency_hz']
         row = dict(frequency_hz=sample['frequency_hz'], windings={})
         for key in ('requested_frequency_hz', 'reported_frequency_hz', 'frequency_token', 'frequency_resolution_hz'):
             if key in sample:
                 row[key] = sample[key]
+        if omega <= 0:
+            # DC (0 Hz): a winding isolated from ground has no open-circuit Z, and
+            # L/Q/k are undefined without reactance. The SNP keeps the DC data.
+            row['dc'] = True
+            if specs:
+                row['pin_metrics'] = {key: None for key, _metric, _idx in specs}
+            rows.append(row)
+            continue
+        a = [[complex(i == j) - s[i][j] for j in range(n)] for i in range(n)]
+        try:
+            inv = _inverse(a)
+        except ValueError as exc:
+            # A singular I - S at one frequency (floating conductor) skips that point, never the whole extraction.
+            row.update(skipped=str(exc), untrusted=True)
+            if specs:
+                row['pin_metrics'] = {key: None for key, _metric, _idx in specs}
+            rows.append(row)
+            continue
+        # Conditioning of the open-circuit Z: cond_1(I - S); above COND_LIMIT the open-circuit
+        # metrics of floating conductors lose their digits (Q far from the CT-grounded result)
+        # and the point is marked untrusted.
+        norm = lambda m: max(sum(abs(m[i][j]) for i in range(n)) for j in range(n))
+        row['cond_open_z'] = norm(a) * norm(inv)
+        row['untrusted'] = row['cond_open_z'] > COND_LIMIT
+        z = [[network['reference_ohms'] * sum((complex(i == k) + s[i][k]) * inv[k][j] for k in range(n))
+              for j in range(n)] for i in range(n)]
         for name, (p, q) in pairs.items():
             zd = z[p][p] + z[q][q] - z[p][q] - z[q][p]
+            if omega <= 0:
+                row['windings'][name] = dict(resistance_ohms=zd.real, reactance_ohms=zd.imag,
+                                              inductance_h=None, q=None)
+                continue
             row['windings'][name] = dict(resistance_ohms=zd.real, reactance_ohms=zd.imag,
                                           inductance_h=zd.imag / omega, q=zd.imag / zd.real if zd.real != 0 else None)
-        if 'P' in pairs and 'S' in pairs:
+        if 'P' in pairs and 'S' in pairs and omega > 0:
             p, q = pairs['P']; r, t = pairs['S']
             zm = z[p][r] - z[p][t] - z[q][r] + z[q][t]
             lp, ls = row['windings']['P']['inductance_h'], row['windings']['S']['inductance_h']
@@ -1311,19 +1455,23 @@ def run_job(job, runtime, cancel_event=None):
         export_layout(job, runtime, cancel_event)
     if job.get('status') != 'exported':
         raise ValueError('EMX job is not exported or has already reached a terminal state.')
-    if _hash(job['outputs']['gds']) != job['gds_audit']['sha256']:
+    if _hash_job(job['outputs']['gds']) != job['gds_audit']['sha256']:
         raise ValueError('The audited native-pin GDS changed before EMX execution.')
     try:
         job['status'] = 'running'
         _write(job)
         _run_stage(job, 'version', [job['inputs']['emx_executable']['path'], '--version'], runtime, 30, cancel_event)
-        job['tool_version'] = (Path(job['run_dir']) / 'version-console.log').read_text(encoding='utf-8', errors='replace').strip()[:4096]
+        job['tool_version'] = jobfiles.read_text(job['run_dir'], 'version-console.log').strip()[:4096]
         _run_stage(job, 'emx', job['emx_argv'], runtime, job['resources']['timeout_seconds'], cancel_event)
         network = read_touchstone(job['outputs']['touchstone'], len(job['ports']['signals']), job['frequencies_hz'])
         summary = summarize_network(network, job['ports'], job.get('metric_specs'))
+        skipped = [row['frequency_hz'] for row in summary['samples'] if row.get('skipped')]
+        if skipped:
+            job['warnings'].append('Open-circuit Z is singular at %s Hz; those points have no L/Q (the SNP is complete).'
+                                   % ', '.join('%g' % f for f in skipped))
         job.update(status='completed', completed_utc=_utc(), network_summary=summary,
-                   output_sha256={key: _hash(path) for key, path in job['outputs'].items()})
-        if any(value['inductance_h'] <= 0 or value['resistance_ohms'] <= 0
+                   output_sha256={key: _hash_job(path) for key, path in job['outputs'].items()})
+        if any((value['inductance_h'] is not None and value['inductance_h'] <= 0) or value['resistance_ohms'] <= 0
                for sample in summary['samples'] for value in sample['windings'].values()):
             job['warnings'].append('A sampled winding has non-positive differential L/R; inspect port reference, geometry and resonance before optimization.')
         _check_inputs(job)
@@ -1334,3 +1482,163 @@ def run_job(job, runtime, cancel_event=None):
         raise
     _write(job)
     return job
+
+
+def _rename_in_directory(source, target):
+    """rename relative to one opened directory (the two names are in the same directory)."""
+    dfd = os.open(str(Path(source).parent), os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        os.rename(Path(source).name, Path(target).name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def write_touchstone(path, network, comment):
+    """Write a classic RI Touchstone with the exact frequencies of its input rows."""
+    count = network['port_count']
+    path = Path(path)
+    with os.fdopen(jobfiles.create(path.parent, path.name, 0o644, owner='dir'), 'w', encoding='ascii') as stream:
+        stream.write('! %s\n' % comment)
+        stream.write('# Hz S RI R %.17g\n' % network['reference_ohms'])
+        for row in network['rows']:
+            prefix = '%.17g' % row['frequency_hz']
+            matrix = list(zip(*row['s'])) if count == 2 else row['s']
+            lines = [[value for values in matrix for value in values]] if count <= 2 else matrix
+            for values in lines:
+                for start in range(0, len(values), 4):
+                    print(prefix, *('%.17g %.17g' % (value.real, value.imag)
+                                    for value in values[start:start + 4]), file=stream)
+                    prefix = ''
+
+
+def _frequency_segment(job, frequencies, directory):
+    """Reuse the audited GDS and identical solve settings for one exact subset."""
+    segment = copy.deepcopy({key: value for key, value in job.items() if key != 'frequency_segments'})
+    touchstone = str(directory / Path(job['outputs']['touchstone']).name)
+    original = job['emx_argv'][:-len(job['frequencies_hz'])]
+    argv = ['--s-file=' + touchstone if arg.startswith('--s-file=') else arg for arg in original]
+    argv.extend(format(f, '.17g') for f in frequencies)
+    segment.update(status='exported', run_dir=str(directory), stages=[], frequencies_hz=frequencies,
+                   emx_argv=argv)
+    segment['effective_settings']['frequencies_hz'] = frequencies
+    segment['outputs']['touchstone'] = touchstone
+    return segment
+
+
+def run_frequency_segments(job, runtime, batch_size, before_solve=None):
+    """Solve disjoint exact frequency batches on one audited layout and combine the native S records."""
+    if type(batch_size) is not int or batch_size < 2:
+        raise ValueError('EMX frequency batches require at least two points per batch.')
+    frequencies = job['frequencies_hz']
+    if len(frequencies) <= batch_size:
+        if job.get('status') == 'prepared':
+            export_layout(job, runtime)
+        if before_solve:
+            before_solve()
+        return run_companion(job, runtime) if job.get('companion_of') else run_job(job, runtime)
+    if job.get('status') == 'prepared':
+        export_layout(job, runtime)
+    if job.get('status') != 'exported':
+        raise ValueError('Frequency batching requires an exported EMX job.')
+    if job.get('companion_of'):
+        _create_run(job, runtime)
+    job.update(status='running', frequency_segments=[])
+    _write(job)
+    count = len(job['ports']['signals'])
+    rows, impedance = [], None
+    try:
+        for offset in range(0, len(frequencies), batch_size):
+            subset = frequencies[offset:offset + batch_size]
+            directory = Path(job['run_dir']) / ('segment-%03d' % (offset // batch_size + 1))
+            segment = _frequency_segment(job, subset, directory)
+            _create_run(segment, runtime)
+            if before_solve:
+                before_solve()
+            run_job(segment, runtime)
+            native = read_touchstone(segment['outputs']['touchstone'], count, subset)
+            if impedance is not None and (native['reference_ohms'] != impedance or
+                                          job['tool_version'] != segment['tool_version']):
+                raise ValueError('EMX frequency segments disagree on reference impedance or tool version.')
+            impedance = native['reference_ohms']
+            rows.extend(native['rows'])
+            job['tool_version'] = segment['tool_version']
+            stage = next(s for s in segment['stages'] if s['stage'] == 'emx')
+            job['frequency_segments'].append(dict(job=str(directory / 'job.json'), frequencies_hz=subset,
+                                                  argv=segment['emx_argv'], outputs=segment['outputs'],
+                                                  output_sha256=segment['output_sha256'], seconds=stage['seconds'],
+                                                  peak_sampled_rss_bytes=stage['resources']['max_sampled_rss_sum_bytes']))
+            _write(job)
+        network = dict(reference_ohms=impedance, port_count=count, rows=rows)
+        path = Path(job['outputs']['touchstone'])
+        target = path.with_name(path.name + '.tmp')
+        write_touchstone(target, network, 'Exact frequency records from native EMX segments. See job.json.')
+        read_touchstone(target, count, frequencies)
+        _check_inputs(job)
+        _rename_in_directory(target, path)
+        job.update(status='completed', completed_utc=_utc(),
+                   network_summary=summarize_network(network, job['ports'], job.get('metric_specs')),
+                   output_sha256={key: _hash_job(value) for key, value in job['outputs'].items()})
+    except Exception as exc:
+        job.update(status='failed', completed_utc=_utc(), error=str(exc))
+        _write(job)
+        raise
+    _write(job)
+    return job
+
+
+def prepare_companion(job, keep, run_dir, drop_modes=True):
+    """A companion few-port solve of a completed job: the same streamed GDS and settings, only the driven
+    pins in ``keep`` (and the job's grounds) as ports; differential modes dropped (``drop_modes``).  The GDS must be
+    the one the job solved (sha256).  Returns a job in state ``exported``; run it with :func:`run_companion`."""
+    if job.get('status') != 'completed':
+        raise ValueError('A companion needs a completed EMX job.')
+    gds = job['outputs']['gds']
+    if _hash_job(gds) != (job.get('output_sha256') or {}).get('gds') or _hash_job(gds) != job['gds_audit']['sha256']:
+        raise ValueError('The job GDS changed since its solve; no companion on another layout.')
+    keep = list(keep)
+    signals = [name for name in job['ports']['signals'] if name in keep]
+    if sorted(signals) != sorted(set(keep)):
+        raise ValueError('Companion pins must be driven ports of the job: %s.' % sorted(set(keep) - set(signals)))
+    ports = copy.deepcopy(job['ports'])
+    rows, renamed = [], {}
+    for row in ports['definitions']:
+        if row.get('driven', True) and row['pin'] not in keep:
+            continue
+        new = dict(row, solver_name='P{:03d}'.format(len(rows)))
+        renamed[row['solver_name']] = new['solver_name']
+        rows.append(new)
+    ports['definitions'] = rows
+    ports['signals'] = signals
+    ports['included'] = [renamed[name] for name in job['ports']['included'] if name in renamed]
+    ports['terminals'] = [t for t in ports['terminals'] if t['name'] in keep or t['name'] in ports['grounds']]
+    directory = _run_path(run_dir)
+    snp = str(directory / 'response.s{}p'.format(len(signals)))
+    argv, frequencies = [], [format(f, '.17g') for f in job['frequencies_hz']]
+    base = list(job['emx_argv'])[:len(job['emx_argv']) - len(frequencies)]
+    for token in base:
+        if token.startswith(('--port=', '--include=', '--bottom=', '--s-file=')) or (drop_modes and token.startswith('--mode=')):
+            continue
+        argv.append(token)
+    head, tail = argv[:5], argv[5:]
+    head += ['--port={}={}'.format(row['solver_name'], row['label']) for row in rows]
+    head += ['--include=' + name for name in ports['included']]
+    head += ['--bottom=' + t['name'] for t in ports['terminals'] if t.get('contact') == 'bottom' and t['name'] in signals]
+    argv = head + tail + ['--s-file=' + snp] + frequencies
+    out = {k: copy.deepcopy(v) for k, v in job.items() if k not in ('stages', 'network_summary', 'output_sha256', 'tool_version',
+                                                                      'completed_utc', 'error', 'frequency_segments')}
+    out.update(status='exported', run_dir=str(directory), ports=ports, emx_argv=argv, stages=[], warnings=[],
+               outputs=dict(gds=gds, touchstone=snp), metric_specs=[],
+               companion_of=dict(run_dir=job['run_dir'], touchstone_sha256=job['output_sha256'].get('touchstone'),
+                                 kept=signals, modes_dropped=bool(drop_modes)))
+    if drop_modes:
+        out['effective_settings']['mode_pairs'] = []
+    return out
+
+
+def run_companion(job, runtime, cancel_event=None):
+    """Create the companion's private run directory and solve it (the GDS is the parent's, already audited)."""
+    if not job.get('companion_of'):
+        raise ValueError('Not a companion job.')
+    _create_run(job, runtime)
+    _write(job)
+    return run_job(job, runtime, cancel_event)

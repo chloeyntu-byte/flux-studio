@@ -46,6 +46,36 @@ def hydrate_row(row, metric_specs=None):
     return result
 
 
+def _structure_axis(design):
+    """(new axis name, value mapping) of the ``structure`` axis of a campaign stored under a former model id, as the
+    pack of the structure that draws it now declares it (hook legacy_structure_axis); None otherwise."""
+    import structure_rules
+    from structures import LEGACY_MODEL, LEGACY_MODELS
+    model = design.get('model') or LEGACY_MODEL
+    rule = structure_rules.hook(LEGACY_MODELS.get(model), 'legacy_structure_axis') if model in LEGACY_MODELS else None
+    return rule() if rule else None
+
+
+def _migrate_structure_axis(design, config, fields, rows, axis_rule):
+    """A former campaign swept ``structure`` (e.g. layout / layout_v2 of the implicit 1:1): the axis becomes the
+    option its pack names (e.g. ``crossing_style`` direct / cross), as the migrated designs of its rows.  Returns
+    whether it was renamed."""
+    if axis_rule is None:
+        return False
+    name, mapping = axis_rule
+    renamed = False
+    for axis in config.get('axes') or []:
+        if axis.get('name') == 'structure':
+            axis['name'] = name
+            if isinstance(axis.get('values'), list):
+                axis['values'] = [mapping.get(v, v) if isinstance(v, str) else v for v in axis['values']]
+            renamed = True
+    for field in fields:
+        if field['name'] == 'structure':
+            field.update(name=name, type='string')
+    return renamed
+
+
 def load_campaign(directory, current_source=None):
     """Read public campaign metadata and row index; never read OA or cached metrics."""
     directory = Path(directory)
@@ -71,12 +101,22 @@ def load_campaign(directory, current_source=None):
         nonnull = [x for x in choices if x is not None]
         kind = 'bool' if nonnull and all(isinstance(x, bool) for x in nonnull) else 'string' if any(isinstance(x, str) for x in nonnull) else 'float'
         fields.append(dict(name=axis['name'], type=kind, optional=None in choices))
-    source = dict(identity=copy.deepcopy(identity), design=copy.deepcopy(design), fields=fields, offline=bool(meta.get('synthetic_example')))
+    from structures import apply_import_defaults
+    # Campaigns written before a parameter existed keep its implied value; a
+    # campaign of a former model id becomes the structure that draws it now.
+    migrated = apply_import_defaults(copy.deepcopy(design))
+    config = copy.deepcopy(config)
+    axis_rule = _structure_axis(design)
+    renamed = _migrate_structure_axis(design, config, fields, rows, axis_rule)
+    source = dict(identity=copy.deepcopy(identity), design=migrated, fields=fields, offline=bool(meta.get('synthetic_example')))
     current_source = current_source if isinstance(current_source, dict) else {}
     current_id = current_source.get('identity') or {}
     keys = ('workspace', 'cds_lib', 'library', 'technology', 'library_path')
     matches = all(identity.get(k) and identity.get(k) == current_id.get(k) for k in keys)
-    matches = matches and design.get('model') == (current_source.get('design') or {}).get('model')
+    # Compare the migrated model ids: the current source never names
+    # transformer_implicit any more.
+    current_design = apply_import_defaults(copy.deepcopy(current_source.get('design') or {}))
+    matches = matches and migrated.get('model') == current_design.get('model')
     if matches:
         source['runtime'] = copy.deepcopy(current_source.get('runtime') or {})
         source['definition'] = copy.deepcopy(current_source.get('definition') or {})
@@ -84,6 +124,10 @@ def load_campaign(directory, current_source=None):
     for row in result:
         if row.get('snp_path') and not Path(row['snp_path']).is_absolute():
             row['snp_path'] = str((directory / row['snp_path']).resolve())
+        if renamed and isinstance(row.get('values'), dict) and 'structure' in row['values']:
+            value = row['values'].pop('structure')
+            row['values'][axis_rule[0]] = axis_rule[1].get(value, value)
+        apply_import_defaults(row.get('design'))
         row['metrics'] = []
         row['objective_values'] = []
         row['objectives'] = []
@@ -91,4 +135,4 @@ def load_campaign(directory, current_source=None):
         row['violation'] = None
         row.pop('data_error', None)
         row.pop('_data_pending', None)
-    return dict(source=source, config=copy.deepcopy(config), rows=result, original_run_id=meta.get('run_id'))
+    return dict(source=source, config=config, rows=result, original_run_id=meta.get('run_id'))

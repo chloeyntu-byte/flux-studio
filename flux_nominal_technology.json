@@ -1,0 +1,312 @@
+{
+ "description": "Nominal stack for offline sketches only (flux_api.sketch without a technology): 6 invented metals NM1..NM6 derived from the fictional tests/fixtures/generic_a.json. Not a PDK; never use it for DRC, EMX or OA.",
+ "grid": 0.01,
+ "layers": [
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 0.25,
+   "min_width": 0.3,
+   "name": "NM1",
+   "number": 101,
+   "order": 0,
+   "sheet_resistance": 0.05
+  },
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 0.25,
+   "min_width": 0.3,
+   "name": "NM2",
+   "number": 102,
+   "order": 1,
+   "sheet_resistance": 0.05
+  },
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 1.5,
+   "min_width": 0.3,
+   "name": "NM3",
+   "number": 103,
+   "order": 2,
+   "sheet_resistance": 0.05
+  },
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 1.5,
+   "min_width": 0.3,
+   "name": "NM4",
+   "number": 104,
+   "order": 3,
+   "sheet_resistance": 0.05
+  },
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 1.5,
+   "min_width": 0.3,
+   "name": "NM5",
+   "number": 105,
+   "order": 4,
+   "sheet_resistance": 0.05
+  },
+  {
+   "function": "metal",
+   "max_width": null,
+   "min_area": 0.1,
+   "min_spacing": 1.5,
+   "min_width": 0.3,
+   "name": "NM6",
+   "number": 106,
+   "order": 5,
+   "sheet_resistance": 0.01
+  }
+ ],
+ "name": "flux_nominal",
+ "nominal": true,
+ "technology": "flux_nominal",
+ "vias": [
+  {
+   "array_cut_spacing": [
+    0.3,
+    0.3
+   ],
+   "array_spacing_rules": [],
+   "cut_layer": "NV1",
+   "cut_size": [
+    0.4,
+    0.4
+   ],
+   "cut_spacing": [
+    0.3,
+    0.3
+   ],
+   "default_cut_spacing": [
+    0.3,
+    0.3
+   ],
+   "lower": "NM1",
+   "lower_enclosure": [
+    0.15,
+    0.15
+   ],
+   "lower_offset": [
+    0.0,
+    0.0
+   ],
+   "minimum_landing": [
+    1.5,
+    1.5
+   ],
+   "name": "NV2_1",
+   "origin_offset": [
+    0.0,
+    0.0
+   ],
+   "upper": "NM2",
+   "upper_enclosure": [
+    0.15,
+    0.15
+   ],
+   "upper_offset": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "array_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "array_spacing_rules": [],
+   "cut_layer": "NV2",
+   "cut_size": [
+    0.8,
+    0.8
+   ],
+   "cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "default_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "lower": "NM2",
+   "lower_enclosure": [
+    0.3,
+    0.3
+   ],
+   "lower_offset": [
+    0.0,
+    0.0
+   ],
+   "minimum_landing": [
+    1.5,
+    1.5
+   ],
+   "name": "NV3_2",
+   "origin_offset": [
+    0.0,
+    0.0
+   ],
+   "upper": "NM3",
+   "upper_enclosure": [
+    0.3,
+    0.3
+   ],
+   "upper_offset": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "array_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "array_spacing_rules": [],
+   "cut_layer": "NV3",
+   "cut_size": [
+    0.8,
+    0.8
+   ],
+   "cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "default_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "lower": "NM3",
+   "lower_enclosure": [
+    0.3,
+    0.3
+   ],
+   "lower_offset": [
+    0.0,
+    0.0
+   ],
+   "minimum_landing": [
+    1.5,
+    1.5
+   ],
+   "name": "NV4_3",
+   "origin_offset": [
+    0.0,
+    0.0
+   ],
+   "upper": "NM4",
+   "upper_enclosure": [
+    0.3,
+    0.3
+   ],
+   "upper_offset": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "array_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "array_spacing_rules": [],
+   "cut_layer": "NV4",
+   "cut_size": [
+    0.8,
+    0.8
+   ],
+   "cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "default_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "lower": "NM4",
+   "lower_enclosure": [
+    0.3,
+    0.3
+   ],
+   "lower_offset": [
+    0.0,
+    0.0
+   ],
+   "minimum_landing": [
+    1.5,
+    1.5
+   ],
+   "name": "NV5_4",
+   "origin_offset": [
+    0.0,
+    0.0
+   ],
+   "upper": "NM5",
+   "upper_enclosure": [
+    0.3,
+    0.3
+   ],
+   "upper_offset": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "array_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "array_spacing_rules": [],
+   "cut_layer": "NV5",
+   "cut_size": [
+    0.8,
+    0.8
+   ],
+   "cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "default_cut_spacing": [
+    0.4,
+    0.4
+   ],
+   "lower": "NM5",
+   "lower_enclosure": [
+    0.3,
+    0.3
+   ],
+   "lower_offset": [
+    0.0,
+    0.0
+   ],
+   "minimum_landing": [
+    1.5,
+    1.5
+   ],
+   "name": "NV6_5",
+   "origin_offset": [
+    0.0,
+    0.0
+   ],
+   "upper": "NM6",
+   "upper_enclosure": [
+    0.3,
+    0.3
+   ],
+   "upper_offset": [
+    0.0,
+    0.0
+   ]
+  }
+ ]
+}

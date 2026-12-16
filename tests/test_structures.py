@@ -31,7 +31,10 @@ class StructureTests(unittest.TestCase):
         self.assertTrue(result['ok'], result['errors'])
 
     def test_only_the_differential_inductor_is_built_in(self):
-        self.assertEqual([definition['id'] for definition in MODEL_DEFINITIONS], ['differential_inductor'])
+        import structure_packs
+        ids = [d['id'] for d in MODEL_DEFINITIONS]          # the first read loads installed structure packs
+        from_packs = {model for pack in structure_packs.report() for model in pack['models']}
+        self.assertEqual([model for model in ids if model not in from_packs], ['differential_inductor'])
         result = self.build('transformer_unknown')
         self.assertFalse(result['ok'])
         self.assertEqual(result['errors'][0]['code'], 'unsupported_model')

@@ -9,7 +9,9 @@ import math
 import os
 from pathlib import Path
 import queue
+import subprocess
 import threading
+import time
 import uuid
 from types import SimpleNamespace
 import tkinter as tk
@@ -26,6 +28,75 @@ SERIES_COLORS = tuple(fw.SERIES)
 PIN_ERROR = '#ff8a80'
 CUSTOM_PIN_NOTICE = 'Layout uses custom leg pins: assign pins to every metric.'
 PIN_LABELS = {2: ('+', '\u2212'), 4: ('Pair 1 +', 'Pair 1 \u2212', 'Pair 2 +', 'Pair 2 \u2212')}
+FMP_FEW_POINTS = 5
+FMP_EARLY_EXIT_MS = 2500
+
+
+def fmp_app_path(environ=None):
+    """Parametric-model fitter launcher: FMP_APP (flux_config.sh), else ``fmp-app`` on PATH;
+    '' when none exists."""
+    import shutil
+    environ = os.environ if environ is None else environ
+    value = environ.get('FMP_APP', '').strip()
+    if value:
+        value = os.path.expanduser(value)
+        if os.sep not in value:
+            # A bare command name (allowed by flux_config.sh) is looked up on PATH.
+            found = shutil.which(value, path=environ.get('PATH', ''))
+            return os.path.abspath(found) if found else value
+        return value
+    here = Path(__file__).resolve().parent
+    import flux_quick
+    for name in flux_quick.SIBLINGS:          # the same sibling folders quick_model searches
+        sibling = here.parent / name / 'scripts' / 'fmp-app'
+        if sibling.is_file():
+            return str(sibling)
+    found = shutil.which('fmp-app', path=environ.get('PATH', ''))
+    return os.path.abspath(found) if found else ''
+
+
+def fmp_app_problem(path):
+    """None when the launcher can run, otherwise a short reason (EN / 中文)."""
+    if not path:
+        return ('FMP_APP is not set and fmp-app was not found on PATH / 未设置 FMP_APP，PATH 中也找不到 '
+                'fmp-app（请设置 FMP_APP）')
+    if not os.path.exists(path):
+        return 'FMP_APP not found / 找不到拟合程序: %s' % path
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return 'FMP_APP is not executable / 拟合程序不可执行: %s' % path
+    return None
+
+
+def fmp_command(app, campaign_dir, technology=None):
+    from emx_campaign import guess_process
+    argv = [app, str(campaign_dir), '--from-flux']
+    process = guess_process(technology)
+    if process:
+        argv += ['--process', process]
+    return argv
+
+
+def fmp_environment(environ=None):
+    """The fitter runs its own Python: drop Flux's interpreter/Tk/Cadence library overrides."""
+    from runtime_config import NATIVE_ISOLATION_KEYS
+    env = dict(os.environ if environ is None else environ)
+    for key in NATIVE_ISOLATION_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def launch_fmp(app, campaign_dir, technology=None, popen=None):
+    """Start the fitter detached (own session); output goes to a log in the campaign folder."""
+    campaign_dir = Path(campaign_dir)
+    argv = fmp_command(app, campaign_dir, technology)
+    log_path = campaign_dir / ('fmp-launch-%s.log' % time.strftime('%Y%m%d-%H%M%S'))
+    with log_path.open('a', encoding='utf-8') as log:
+        log.write('$ %s\n' % ' '.join(argv))
+        log.flush()
+        process = (popen or subprocess.Popen)(argv, cwd=str(campaign_dir), stdin=subprocess.DEVNULL, stdout=log,
+                                              stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+                                              env=fmp_environment())
+    return process, log_path, argv
 
 
 def _metric_unit(key):
@@ -106,7 +177,8 @@ def frequency_list(start, stop, mode, amount):
         parts = str(start).replace(',', ' ').split()
         if not parts or len(parts) > 256: raise ValueError('Enter 1–256 frequencies.')
         values = [_number(part, 'Frequency') for part in parts]
-        if any(value <= 0 for value in values): raise ValueError('Frequencies must be positive.')
+        if any(value < 0 for value in values) or all(value == 0 for value in values):
+            raise ValueError('Frequencies must be non-negative (0 Hz = DC allowed), with at least one positive value.')
         return values
     start, stop = _number(start, 'Start frequency'), _number(stop, 'Stop frequency')
     if start <= 0 or stop < start:
@@ -551,6 +623,11 @@ class EMXPage(ttk.Frame):
         self.video_play_btn.pack(side='left', padx=(0, 4))
         self.load_results_btn = ttk.Button(export_bar, text='Load Results', command=self.load_results)
         self.load_results_btn.pack(side='left')
+        self.fmp_btn = ttk.Button(export_bar, text='Fit parametric model', command=self.fit_parametric_model, state='disabled')
+        self.fmp_btn.pack(side='left', padx=(5, 0))
+        self.fmp_note = tk.StringVar(value='')
+        ttk.Label(export_bar, textvariable=self.fmp_note, style='Muted.TLabel', wraplength=260).pack(side='left', padx=(5, 0))
+        self._fmp_processes = []
         ttk.Button(bar,text='Save settings',command=self.save_settings).grid(row=0,column=3,padx=4)
         self.mode=tk.StringVar(value='sweep')
         modebar=ttk.Frame(bar,style='Panel.TFrame');modebar.grid(row=1,column=0,columnspan=6,sticky='w')
@@ -558,7 +635,8 @@ class EMXPage(ttk.Frame):
             ttk.Radiobutton(modebar,text=label,value=value,variable=self.mode,command=self._refresh_chart_choices).pack(side='left')
         self.start_btn=ttk.Button(bar,text='Start',command=self.start,style='Primary.TButton'); self.start_btn.grid(row=0,column=4,padx=4)
         self.stop_btn=ttk.Button(bar,text='Stop',command=self.stop,state='disabled'); self.stop_btn.grid(row=0,column=5)
-        left=ttk.Frame(host,style='Panel.TFrame',width=355); left.grid(row=1,column=0,sticky='nsew',padx=(8,4)); left.grid_propagate(False)
+        self.single_btn=ttk.Button(bar,text='Run single EMX',command=self.run_single); self.single_btn.grid(row=0,column=6,padx=(4,0))
+        left=ttk.Frame(host,style='Panel.TFrame',width=355); left.grid(row=1,column=0,sticky='nsew',padx=(8,5)); left.grid_propagate(False)
         left.rowconfigure(0,weight=1);left.columnconfigure(0,weight=1)
         self.sidebar=ScrollSettings(left);self.sidebar_scroll=self.sidebar;self.section_widgets={};self.sidebar.grid(row=0,column=0,sticky='nsew')
         settings=self.sidebar.content
@@ -970,6 +1048,33 @@ class EMXPage(ttk.Frame):
                     self.v[key].set(result.get(key,''));self._auto_paths[key]=result.get(key,'')
             self.discovery_text.set('Paths ready. Edit or browse to override.')
 
+    EM_HINT_FIELDS=('freq_mode','freq_values','freq_start','freq_stop','freq_amount')
+
+    def _apply_em_hint(self,source):
+        """A DS hand-off's em_hint fills the solver frequencies the first time that hand-off (its id) is shown (low
+        point included).  All the frequency fields -- mode, list, linear start / stop / count -- are remembered per
+        hand-off: coming back to A after B restores A's own (possibly edited) values, never the recommendation."""
+        handoff=source.get('ds_handoff') or {}
+        hint=handoff.get('em_hint')
+        ident=handoff.get('id')
+        if not hint and not ident:return
+        key=json.dumps(['id',ident]) if ident else json.dumps(['hint',hint],sort_keys=True,default=str)
+        active=getattr(self,'_em_hint_applied',None)
+        if key == active:return
+        saved=getattr(self,'_em_hint_saved',None)
+        if saved is None:saved=self._em_hint_saved={}
+        if active:saved[active]={f:self.v[f].get() for f in EMXPage.EM_HINT_FIELDS if f in self.v}
+        if key in saved:               # what this hand-off had when it was left comes back, hint or not
+            self._em_hint_applied=key
+            for field,value in saved[key].items():self.v[field].set(value)
+            return
+        import ds_handoff
+        freqs=ds_handoff.em_hint_frequencies(hint)
+        self._em_hint_applied=key
+        if not freqs:return
+        self.v['freq_mode'].set('list');self.v['freq_values'].set(' '.join('%.12g' % f for f in freqs))
+        self.discovery_text.set('Solver frequencies filled from the DS hand-off (%d points, %.3g-%.3g GHz); edit under EMX Settings.' % (len(freqs),freqs[0]/1e9,freqs[-1]/1e9))
+
     def refresh_source(self):
         if self.is_running:return
         try:
@@ -994,6 +1099,7 @@ class EMXPage(ttk.Frame):
         terminals=contract.get('terminals',[])
         self.pin_text.set('EMX pins: '+', '.join('%s (%s)' % (t.get('name','?'),t.get('kind','?')) for t in terminals) if terminals else 'Pins: apply and sync a layout.')
         self._discover_paths(source)
+        self._apply_em_hint(source)
         workspace=source.get('identity',{}).get('workspace')
         if workspace:
             output=self.v['output'].get().strip()
@@ -1106,12 +1212,14 @@ class EMXPage(ttk.Frame):
             result.append(row)
         return result
 
-    def config(self):
+    def config(self,single=False):
+        """Page settings as a campaign config; single=True is one sweep candidate with no axis."""
         get=lambda k:self.v[k].get().strip()
+        mode='sweep' if single else self.mode.get()
         freqs=frequency_list(get('freq_values') if get('freq_mode') == 'list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
         objectives=self._parse_goals(self.objectives.get('1.0','end'))
         constraints=self._parse_goals(self.constraints.get('1.0','end'),True)
-        if self.mode.get()=='optimize' and not objectives:raise ValueError('Optimization requires at least one objective.')
+        if mode=='optimize' and not objectives:raise ValueError('Optimization requires at least one objective.')
         for kind,goals in (('Objective',objectives),('Constraint',constraints)):
             for index,goal in enumerate(goals):
                 if any(_same_goal(goal,other) for other in goals[:index]):
@@ -1121,8 +1229,9 @@ class EMXPage(ttk.Frame):
             if sum(abs(f-frequency)<=max(abs(frequency)*1e-12,1e-12) for f in freqs)!=1:
                 raise ValueError('Goal frequency %s Hz is not a unique EMX Settings sample. Change the goal or EMX Settings.' % frequency)
         emx=dict(edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),three_d=self.three_d.get(),frequencies_hz=freqs,extra_options=get('extra'),options_text=get('extra'),emx_executable=get('emx_executable'),process_file=get('process_file'),parallel=_number(get('parallel'),'Threads',True),memory_mb=_number(get('memory'),'Memory',True),timeout_seconds=_number(get('timeout'),'Timeout'))
-        optimizer=dict(algorithm=self.opt['algorithm'].get(),population=_number(self.opt['population'].get(),'Population',True),generations=_number(self.opt['generations'].get(),'Generations',True),seed=_number(self.opt['seed'].get(),'Seed',True))
-        return dict(mode=self.mode.get(),axes=copy.deepcopy(list(self.axes.values())),emx=emx,objectives=objectives,constraints=constraints,optimizer=optimizer,concurrency=_number(get('concurrency'),'Concurrency',True),output_dir=get('output'),cleanup_intermediates=self.cleanup.get())
+        # A single candidate never uses the optimizer: keep its inputs out of validation.
+        optimizer={} if single else dict(algorithm=self.opt['algorithm'].get(),population=_number(self.opt['population'].get(),'Population',True),generations=_number(self.opt['generations'].get(),'Generations',True),seed=_number(self.opt['seed'].get(),'Seed',True))
+        return dict(mode=mode,axes=[] if single else copy.deepcopy(list(self.axes.values())),emx=emx,objectives=objectives,constraints=constraints,optimizer=optimizer,concurrency=_number(get('concurrency'),'Concurrency',True),output_dir=get('output'),cleanup_intermediates=self.cleanup.get())
 
     def load_results(self):
         if self.is_running or self._result_worker or self._loading:return
@@ -1158,12 +1267,16 @@ class EMXPage(ttk.Frame):
         self._refresh_results();self._refresh_chart_choices();self.update_plot();self._result_buttons_update()
         self.status.set('Loaded %s candidates from %s; reading SNP data.' % (len(snapshot['rows']),directory))
 
-    def start(self):
+    def run_single(self):
+        """One EMX candidate of the applied layout (no varying axis); same campaign files as a sweep."""
+        self.start(single=True)
+
+    def start(self,single=False):
         if self.is_running or self._result_worker or self._loading:return
         try:
             self.refresh_source()
             if self.source is None:raise ValueError(self.source_text.get())
-            config=self.config()
+            config=self.config(single=single)
             from emx_search import SearchSpace
             space=SearchSpace(self.source['fields'],config['axes'])
             if config['mode']=='optimize' and not space.dimensions:raise ValueError('Select at least one varying parameter.')
@@ -1635,7 +1748,103 @@ class EMXPage(ttk.Frame):
                     getattr(campaign, 'output_dir', None) and
                     campaign.config.get('mode') == 'optimize')
 
+    def _completed_count(self):
+        return sum(1 for row in self.rows.values() if row.get('status') == 'completed')
+
+    def _planned_count(self):
+        campaign = self.campaign
+        space = getattr(campaign, 'space', None)
+        planned = len(self.rows)
+        if space is not None:
+            size = space.size
+            optimizer = getattr(campaign, '_optimizer', None)
+            if optimizer is not None:
+                size = min(size, optimizer.population * optimizer.generations)
+            planned = max(planned, size)
+        return planned
+
+    def _fmp_campaign_dir(self):
+        directory = getattr(self.campaign, 'output_dir', None) if self.campaign else None
+        if directory and (Path(directory) / 'campaign.json').is_file():
+            return Path(directory)
+        return None
+
+    def _fmp_state(self):
+        """(enabled, reason) for the Fit parametric model button."""
+        problem = fmp_app_problem(fmp_app_path())
+        if problem:
+            return False, problem
+        if self._loading:
+            return False, ''
+        if self._fmp_campaign_dir() is None or not self._completed_count():
+            return False, 'Needs a campaign with ≥1 completed candidate / 需要至少 1 个完成的候选'
+        return True, ''
+
+    def _update_fmp_button(self):
+        enabled, reason = self._fmp_state()
+        self.fmp_btn.configure(state='normal' if enabled else 'disabled')
+        if self.fmp_note.get() != reason:
+            self.fmp_note.set(reason)
+
+    def _campaign_technology(self, directory):
+        identity = (getattr(self.campaign, 'source', None) or {}).get('identity') or {}
+        technology = identity.get('technology')
+        if not technology:
+            try:
+                meta = json.loads((Path(directory) / 'campaign.json').read_text(encoding='utf-8'))
+                technology = (meta.get('process') or {}).get('technology') or (meta.get('identity') or {}).get('technology')
+            except (OSError, ValueError, AttributeError):
+                technology = None
+        return technology
+
+    def fit_parametric_model(self):
+        enabled, reason = self._fmp_state()
+        if not enabled:
+            if reason:
+                messagebox.showinfo('Fit parametric model', reason, parent=self)
+            return
+        directory = self._fmp_campaign_dir()
+        completed = self._completed_count()
+        planned = self._planned_count()
+        if completed < FMP_FEW_POINTS or completed < planned or self.is_running:
+            detail = '%s of %s planned candidates completed%s.' % (completed, planned, ' (campaign still running)' if self.is_running else '')
+            if not messagebox.askokcancel('Fit parametric model',
+                    'Few points, limited accuracy. ' + detail + ' Only completed candidates are used.\n'
+                    '点数少，拟合精度有限；只使用已完成的点。\n\nContinue? / 继续？', parent=self, icon='warning'):
+                return
+        app = fmp_app_path()
+        try:
+            process, log_path, argv = launch_fmp(app, directory, self._campaign_technology(directory))
+        except Exception as exc:
+            messagebox.showerror('Fit parametric model', 'Could not start the fitter / 拟合程序启动失败:\n%s' % exc, parent=self)
+            return
+        self._fmp_processes.append(process)
+        self.log_lines.append('Started parametric fit: %s (log %s)' % (' '.join(argv), log_path))
+        self.status.set('Parametric fit started; log: %s' % log_path)
+        self.after(FMP_EARLY_EXIT_MS, lambda: self._check_fmp(process, log_path))
+
+    def _check_fmp(self, process, log_path):
+        try:
+            code = process.poll()
+        except Exception:
+            return
+        if code is None:
+            return
+        if process in self._fmp_processes:
+            self._fmp_processes.remove(process)
+        if code != 0:
+            try:
+                tail = Path(log_path).read_text(encoding='utf-8', errors='replace').splitlines()[-12:]
+            except OSError:
+                tail = []
+            messagebox.showerror('Fit parametric model',
+                'The fitter exited with code %s / 拟合程序异常退出 (%s).\nLog: %s\n\n%s' % (code, code, log_path, '\n'.join(tail)), parent=self)
+
     def _update_video_button(self):
+        if hasattr(self, 'fmp_btn'):
+            self._update_fmp_button()
+        if hasattr(self, 'single_btn'):
+            self.single_btn.configure(state=str(self.start_btn['state']))
         ready = self._video_ready()
         self.video_btn.configure(text='Cancel Video' if self._video_active else 'Export Video',
                                  state='normal' if self._video_active or ready else 'disabled')

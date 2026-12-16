@@ -1,0 +1,91 @@
+# Moving Flux Studio to another Linux workspace or machine
+
+The normal setup is automatic: copy the complete application into the destination workspace, then load its menu
+from Virtuoso. You do not need to export runtime paths or prepare a configuration file when discovery succeeds.
+
+## Normal setup
+
+1. Use a working Linux Virtuoso desktop session whose existing `cds.lib` resolves your design library and attached
+   PDK. The desktop user must be able to create a new cell in that design library.
+2. Extract the complete Flux directory into the workspace beside its `cds.lib`. Keep the directory writable by the
+   desktop user, including newly created `runtime/`, `presets/` and diagnostic files. A local archive extraction
+   preserves the supplied permissions; shared-folder mirrors may not preserve execution bits.
+3. In that workspace's CIW, load the menu (the same line can go into your user-local `.cdsinit`):
+
+   ```skill
+   load(strcat(getWorkingDir() "/flux-studio/cadence/flux_layout_menu.il"))
+   ```
+
+   The relative load line assumes Virtuoso's working directory is that workspace and the folder is named
+   `flux-studio`; otherwise load the actual absolute `cadence/flux_layout_menu.il` path.
+4. Open a layout window and choose **Flux Studio → Open RF Layout Generator**. Check the source library and
+   technology, Apply the desired parameters, and Generate a uniquely named new cell. The source cell is never
+   overwritten.
+
+For standalone use, run `./launch.sh` from the workspace. Discovery looks in the caller's working directory and
+upward for the nearest `cds.lib`. **Load library** can select another existing workspace, library and mapping file.
+
+## Where native job folders go
+
+Native jobs (technology probe, cell write, EMX) run in a job folder whose place depends on who runs Flux:
+
+- **As the design user** (the normal case): `<workspace>/<app>_runtime/jobs`.
+- **As root running the tools for another account**: never the workspace. In order: the installation's `runtime/`
+  when it belongs to root and is not group/other-writable; else `$TFGEN_JOB_ROOT/<sha256(workspace)[:16]>` (the
+  folder must exist and pass the same root path rules; an empty `TFGEN_JOB_ROOT` is skipped); else
+  `/var/lib/flux/jobs/<sha256(workspace)[:16]>` (created by root, 0755; root's home is not used because the account
+  cannot enter it). Every level is root's, 0755; only the single job folder belongs to the account. Candidates that
+  cannot be used (missing, not root's down from `/`, not enterable by the account, a level that is not exactly
+  root's 0755) are skipped in order and recorded, with the reason, in `job-location.json` of the job folder and in
+  the `job_location` of the write receipt.
+- **As root for root itself**: the workspace, `cds.lib`, the target library and every directory above them must
+  belong to root without group/other write permission (a sticky root-owned directory such as `/tmp` is accepted);
+  included mapping files others can write are shown as runtime warnings.
+
+Files in job folders are written through `jobfiles.py`: exclusive creation, no symlinks, checked owner and link
+count, one log descriptor shared with the child. **Running Flux as root is a convenience, not a security boundary
+against the design account**: these rules make the obvious attacks by a design account fail, but do not claim to
+stop a determined one. If isolation matters, run Flux as the design user itself.
+
+Known limits: the INCLUDE scan of a `cds.lib` can miss `~user` forms, variable forms it does not know, files it
+cannot read and chains deeper than its limit, and only the first warning is spelled out in the runtime status line;
+included files are checked for owner and mode, not the directories above them; the symlink-chain enumeration used
+to find the Cadence installation stops after 16 hops; EMX campaign output folders and cell-archive manifests
+(user-chosen folders in the design workspace) are still written by path.
+
+## What is discovered
+
+- Python: an existing interpreter with Python >= 3.7 and working Tkinter/Tcl (project `.venv`, launch `PATH`, active
+  Conda / virtual environment, common user or `/opt` Conda installations). No package is installed.
+- Virtuoso: the menu caller's process executable and user are preferred; live-editor and `PATH` discovery are the
+  standalone fallbacks. There is no fixed installation path or design-user account.
+- Workspace and mapping: the menu supplies the current layout's workspace and loaded mapping file; standalone
+  discovery follows the nearest workspace mapping or a suitable live Virtuoso session.
+- PDK: the backend probes the selected library's attached technology, grid, metals, spacing rules and native vias.
+- Cadence environment: a small whitelist from the invoking editor is passed privately to isolated native children
+  (`PATH`, `CDS_LIC_FILE`, `LM_LICENSE_FILE`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `PYTHONHOME`, `PYTHONPATH`,
+  `TCL_LIBRARY`, `TK_LIBRARY`, `QT_PLUGIN_PATH`, `CDSHOME`, `IC_HOME`, `CDS_ROOT`, `CDS_INST_DIR`, `OA_HOME`,
+  `CDS_AUTO_64BIT`). A separate Cadence environment script is optional (`TFGEN_CADENCE_ENV`).
+
+## Only if discovery needs help
+
+Copy `examples/flux_config.sh` to `flux_config.sh` in the application directory and uncomment only the lines you
+need. Already-set `TFGEN_*` variables in the launching environment take precedence. Relative paths in
+`flux_config.sh` are relative to the application directory.
+
+| Field | When to use it |
+| --- | --- |
+| `TFGEN_PYTHON` | An existing Python >= 3.7 with working Tkinter when automatic search cannot find it. |
+| `TFGEN_VIRTUOSO` | The Virtuoso executable when no live caller or suitable `PATH` entry is available. |
+| `TFGEN_CADENCE_ENV` | Optional Bash environment script sourced for native Cadence children. |
+| `TFGEN_WORKSPACE` / `TFGEN_CDS_LIB` | Standalone fallback workspace / mapping file. |
+| `TFGEN_DESIGN_ROOT` | Optionally narrow generation to one existing design directory (`/` is rejected). |
+| `TFGEN_RUN_USER` | Root automation only: the intended design user. |
+| `TFGEN_JOB_ROOT` | Root automation only: parent of the per-workspace job folders (see above). |
+
+## Destination validation
+
+On any destination, verify the source library/PDK, Apply a valid design, generate one uniquely named test cell and
+inspect its saved OA verification before production use. A new PDK still needs local preview, native
+write/readback and foundry DRC verification. No `.cdsinit`, shared environment script, PDK, installation, license
+file or system service is changed by copying or loading this application.

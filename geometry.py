@@ -1,9 +1,4 @@
-"""Shared passive-device geometry engine, in micrometres.
-
-Body models (the built-in differential inductor and any structure pack) build
-their windings with ``GeometryBuilder`` and hand the body-only result to
-``postprocess_geometry``, which adds the optional PGS, ground ring and ground
-routing and validates the complete layout.
+"""Symmetric octagonal transformer geometry, in micrometres.
 
 No third-party geometry package is required.  This is a generator-level
 screen, not a replacement for the foundry DRC/LVS/RF signoff flow.
@@ -14,10 +9,18 @@ import copy
 import math
 from collections import deque
 from decimal import Decimal
+from fractions import Fraction
 from technology import spacing_for, drawing_grid, missing_rule_warnings
 
 
 DEFAULT_PARAMETERS = {
+    "inner_diameter": 110.0,
+    "inner_width": 10.0,
+    "outer_width": 10.0,
+    "gap": 8.0,
+    "leg_length": 45.0,
+    "center_leg_gap": 30.0,
+    "pair_leg_gap": 15.0,
     "pgs_extent": 95.0,
     "pgs_width": 0.4,
     "pgs_spine_width": None,
@@ -32,9 +35,17 @@ DEFAULT_PARAMETERS.update({"pgs_enabled": True, "ring_enabled": True, "ring_exte
 # Native OA readback expands every cut into actual shapes.  Reject excessive
 # arrays rather than under-filling a legal metal overlap to hide the cost.
 MAX_CUTS_PER_ARRAY = 10000
+GRID_TOLERANCE = 1e-6  # fraction of one grid step treated as float noise
 MAX_TOTAL_CUTS = 50000
 
 PARAMETER_SCHEMA = [
+    {"name": "inner_diameter", "label": "Inner opening diameter", "part": "body", "default": 110, "min": 30, "max": 1000, "step": 0.1, "unit": "um"},
+    {"name": "inner_width", "label": "Inner winding width", "part": "body", "default": 10, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
+    {"name": "outer_width", "label": "Outer winding width", "part": "body", "default": 10, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
+    {"name": "gap", "label": "Winding edge spacing", "part": "body", "default": 8, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
+    {"name": "leg_length", "label": "Terminal extension below baseline", "part": "legs", "default": 45, "min": 5, "max": 500, "step": 0.1, "unit": "um"},
+    {"name": "center_leg_gap", "label": "Inner terminal edge spacing", "part": "legs", "default": 30, "min": 0.1, "max": 200, "step": 0.1, "unit": "um"},
+    {"name": "pair_leg_gap", "label": "Same-side terminal edge spacing", "part": "legs", "default": 15, "min": 0.1, "max": 200, "step": 0.1, "unit": "um"},
     {"name": "pgs_enabled", "label": "Include PGS", "part": "pgs", "default": True, "type": "boolean", "import_default": True},
     {"name": "ring_enabled", "label": "Include GND ring", "part": "ring", "default": True, "type": "boolean", "import_default": True},
     {"name": "pgs_extent", "label": "PGS physical extent", "part": "pgs", "default": 95, "min": 5, "max": 1000, "step": 0.1, "unit": "um"},
@@ -142,18 +153,168 @@ def _point_segment_distance(p, a, b):
     return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 
 
-def polygon_distance(pa, pb):
-    """Exact segment distance for simple polygons; overlapping shapes return 0."""
-    if _point_inside(pa[0], pb) or _point_inside(pb[0], pa):
+def _edges(polygon):
+    """Closed-polygon edges with their bounding boxes."""
+    out = []
+    for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+        out.append((a, b, min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])))
+    return out
+
+
+def polygon_distance(pa, pb, limit=None):
+    """Exact segment distance for simple polygons; overlapping shapes return 0.
+
+    Edge pairs whose bounding boxes are already farther apart than the best
+    distance found (by more than the 1e-8 contact tolerance) cannot change
+    the result and are skipped; the value returned is the same.  Polygons
+    whose boxes are apart cannot overlap or touch, so the containment and
+    intersection tests are skipped for them.  With ``limit`` the exact
+    distance is only needed up to it: a result above ``limit`` may be any
+    value above ``limit`` (callers that only compare against it).
+    """
+    ea, eb = _edges(pa), _edges(pb)
+    apart = (min(e[2] for e in eb) - max(e[4] for e in ea) > 1e-7 or min(e[2] for e in ea) - max(e[4] for e in eb) > 1e-7 or
+             min(e[3] for e in eb) - max(e[5] for e in ea) > 1e-7 or min(e[3] for e in ea) - max(e[5] for e in eb) > 1e-7)
+    if not apart and (_point_inside(pa[0], pb) or _point_inside(pb[0], pa)):
         return 0.0
-    best = float("inf")
-    for a, b in zip(pa, pa[1:] + pa[:1]):
-        for c, d in zip(pb, pb[1:] + pb[:1]):
-            if _segments_intersect(a, b, c, d):
+    best = float("inf") if limit is None else float(limit) + 1e-6
+    for a, b, ax0, ay0, ax1, ay1 in ea:
+        for c, d, cx0, cy0, cx1, cy1 in eb:
+            gap = max(cx0 - ax1, ax0 - cx1, cy0 - ay1, ay0 - cy1)
+            if gap - 1e-7 > best:
+                continue
+            if not apart and gap <= 1e-7 and _segments_intersect(a, b, c, d):
                 return 0.0
             best = min(best, _point_segment_distance(a, c, d), _point_segment_distance(b, c, d),
                        _point_segment_distance(c, a, b), _point_segment_distance(d, a, b))
     return best
+
+
+def polygons_touch(pa, pb, tolerance=1e-8, boxes=None):
+    """polygon_distance(pa, pb) <= tolerance, with a bounding-box rejection first.
+
+    ``boxes`` may carry the two precomputed _bbox values.
+    """
+    a, b = boxes or (_bbox(pa), _bbox(pb))
+    if max(a[0] - b[2], b[0] - a[2], a[1] - b[3], b[1] - a[3]) > tolerance + 1e-7:
+        return False
+    return polygon_distance(pa, pb) <= tolerance
+
+
+def via_required_box(via, side):
+    """[x0, y0, x1, y1] of a native via's cut array plus its ``side`` enclosure.
+
+    Computed exactly (Fractions of the written decimals), so float noise in
+    the sum never moves the box past a metal edge.
+    """
+    enclosure = via["enclosures"][side] if "enclosures" in via else via[side + "_enclosure"]
+    cut = [_exact(v) for v in via["cut_size"]]
+    space = [_exact(v) for v in via["cut_spacing"]]
+    cut_w = via["columns"] * cut[0] + (via["columns"] - 1) * space[0]
+    cut_h = via["rows"] * cut[1] + (via["rows"] - 1) * space[1]
+    x, y = [_exact(v) for v in via["origin"]]
+    ex, ey = [_exact(v) for v in enclosure]
+    return [x - cut_w / 2 - ex, y - cut_h / 2 - ey, x + cut_w / 2 + ex, y + cut_h / 2 + ey]
+
+
+def _exact(value):
+    """A coordinate as the exact decimal it was written as (no float noise)."""
+    if isinstance(value, (Fraction, int)) and not isinstance(value, bool):
+        return Fraction(value)
+    return Fraction(repr(float(value)))
+
+
+def rect_coverage(box, polygons):
+    """Exact test that the union of ``polygons`` contains the rectangle ``box``.
+
+    Returns (covered, indices of polygons that overlap the rectangle with
+    positive area).  Polygons are simple, with 0/45/90-degree edges.  Every
+    coordinate is taken as its exact decimal value and scaled to integers;
+    edge crossings and sweep heights are exact rationals, so no tolerance or
+    grid-size threshold is involved.  The rectangle is swept with horizontal
+    lines: between consecutive event heights (rectangle edges, polygon
+    vertices, edge-edge crossings and crossings of the rectangle's vertical
+    sides) the order of all boundary positions is fixed, so the even-odd
+    cross-sections at each strip's middle decide that whole strip.  Notches,
+    slots and gaps of any positive width are therefore reported; shapes that
+    only touch along a line still merge.
+    """
+    fx0, fy0, fx1, fy1 = [float(v) for v in box]
+    margin = 1e-6 + 1e-9 * max(1.0, abs(fx0), abs(fy0), abs(fx1), abs(fy1))
+    nearby = []
+    for index, points in enumerate(polygons):
+        bb = _bbox(points)
+        if bb[2] >= fx0 - margin and bb[0] <= fx1 + margin and bb[3] >= fy0 - margin and bb[1] <= fy1 + margin:
+            nearby.append(index)
+    if not nearby:
+        return False, []
+    # Scale every exact decimal to a common integer unit.
+    exact_box = [_exact(v) for v in box]
+    exact_polys = {i: [[_exact(x), _exact(y)] for x, y in polygons[i]] for i in nearby}
+    scale = 1
+    for value in exact_box + [c for pts in exact_polys.values() for p in pts for c in p]:
+        scale = scale * value.denominator // math.gcd(scale, value.denominator)
+    x0, y0, x1, y1 = [int(v * scale) for v in exact_box]
+    edges, near = [], []
+    for index in nearby:
+        points = [[int(x * scale), int(y * scale)] for x, y in exact_polys[index]]
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        if max(xs) <= x0 or min(xs) >= x1 or max(ys) <= y0 or min(ys) >= y1:
+            continue
+        near.append(index)
+        for a, b in zip(points, points[1:] + points[:1]):
+            if a[1] != b[1]:
+                edges.append((index, a, b))
+    if not near:
+        return False, []
+    events = {Fraction(y0), Fraction(y1)}
+
+    def add(y):
+        if y0 < y < y1:
+            events.add(Fraction(y))
+    for unused, a, b in edges:
+        add(a[1])
+        add(b[1])
+        if a[0] != b[0]:
+            for x in (x0, x1):
+                if min(a[0], b[0]) <= x <= max(a[0], b[0]):
+                    add(Fraction(a[1]) + Fraction((x - a[0]) * (b[1] - a[1]), b[0] - a[0]))
+    for i in range(len(edges)):
+        a, b = edges[i][1], edges[i][2]
+        for j in range(i):
+            c, d = edges[j][1], edges[j][2]
+            denominator = (b[0] - a[0]) * (d[1] - c[1]) - (b[1] - a[1]) * (d[0] - c[0])
+            if denominator == 0:
+                continue
+            numerator = (c[0] - a[0]) * (d[1] - c[1]) - (c[1] - a[1]) * (d[0] - c[0])
+            if denominator < 0:
+                numerator, denominator = -numerator, -denominator
+            if 0 <= numerator <= denominator:
+                add(Fraction(a[1]) + Fraction(numerator * (b[1] - a[1]), denominator))
+    levels = sorted(events)
+    used = set()
+    covered = True
+    for low, high in zip(levels, levels[1:]):
+        if high <= low:
+            continue
+        y = (low + high) / 2
+        intervals = []
+        for index in near:
+            crossings = sorted(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                               for i_, a, b in edges if i_ == index and min(a[1], b[1]) < y < max(a[1], b[1]))
+            for left, right in zip(crossings[0::2], crossings[1::2]):
+                if right > x0 and left < x1:
+                    intervals.append((left, right))
+                    used.add(index)
+        intervals.sort()
+        reach = Fraction(x0)
+        for left, right in intervals:
+            if left > reach:
+                break
+            reach = max(reach, right)
+        if reach < x1:
+            covered = False
+    return covered, sorted(used)
 
 
 def _bbox_distance(a, b):
@@ -487,9 +648,78 @@ class GeometryBuilder(object):
         if issue not in target:
             target.append(issue)
 
-    def tap_exit_x(self, origin, width):
-        """Avoid the fixed central ground via without changing its shielding."""
+    def ground_link_obstacles(self, side):
+        """Shapes the PGS-to-ring link will occupy (postprocess_geometry), before it is drawn.
+
+        [(metals, [x0, y0, x1, y1])]: the centre PGS-to-route stack at the
+        origin (every metal of its native chain), the link itself on the route
+        metal along the vertical (``top``) or horizontal (``right``) axis up to
+        the ring, and the ring-end stack.  Used to keep a TAP lead off them.
+        """
+        route, ring, pgs = self.layers.get('ground_route'), self.layers.get('ring'), self.layers.get('pgs')
+        if not shielding_state(self.parameters)[2] or route not in self.rules or ring not in self.rules \
+                or pgs not in self.rules:
+            return []
+        out = []
+        errors, warnings = len(self.errors), len(self.warnings)
+
+        def landing(*args, **kwargs):
+            # The same landings postprocess_geometry will draw (probing must not report anything).
+            try:
+                return self.landing_size(*args, **kwargs)
+            finally:
+                del self.errors[errors:], self.warnings[warnings:]
+        chain = _chain(self.technology, pgs, route)
+        if chain:
+            metals = {metal for via in chain for metal in (via['lower'], via['upper'])}
+            pad = landing(pgs, route, 2.0, 2.0) or (2.0, 2.0)
+            out.append((metals, [-pad[0] / 2, -pad[1] / 2, pad[0] / 2, pad[1] / 2]))
+        gw = float(self.parameters.get('ground_route_width', 1.))
+        inner = self._ring_extent()
+        end = inner + float(self.parameters.get('ring_width', 0) or 0) / 2
+        out.append(({route}, [0, -gw / 2, end, gw / 2] if side == 'right' else [-gw / 2, 0, gw / 2, end]))
+        chain = _chain(self.technology, route, ring)
+        if chain:
+            metals = {metal for via in chain for metal in (via['lower'], via['upper'])}
+            pad = landing(route, ring, gw, vertical=side == 'right') or (gw, gw)
+            out.append((metals, [end - pad[0] / 2, -pad[1] / 2, end + pad[0] / 2, pad[1] / 2] if side == 'right'
+                        else [-pad[0] / 2, end - pad[1] / 2, pad[0] / 2, end + pad[1] / 2]))
+        return out
+
+    def _ring_extent(self):
+        # Invalid values are reported by the parameter check; geometry probes must not raise on them.
+        try:
+            return float(self.parameters.get('ring_extent', 100))
+        except (TypeError, ValueError):
+            return 100.0
+
+    def ground_conflict(self, rect, layer, width, side):
+        """Whether a TAP shape (rect on ``layer``) would touch or crowd the future ground link."""
+        spacing = _spacing(self.rules.get(layer, {}), width, 2 * self._ring_extent())
+        for metals, box in self.ground_link_obstacles(side):
+            if layer in metals and polygon_distance(_rect(rect), _rect(box)) + 1.5 * self.grid < spacing:
+                return True
+        return False
+
+    def tap_exit_x(self, origin, width, reserve_axis=False, span=None):
+        """Avoid the central ground via without changing its shielding.
+
+        ``reserve_axis`` (a TAP of a self-symmetric winding leaving up the
+        vertical axis): keep the TAP on the axis and move the PGS-to-ring link
+        to the horizontal axis instead (postprocess_geometry) -- unless that
+        link or the centre PGS stack would then touch the TAP lead (``span``:
+        its vertical extent) on the TAP metal.  Otherwise the former
+        behaviour: the link stays on the vertical axis and the TAP moves aside,
+        far enough to clear the ring-end stack and, when the lead passes the
+        origin on a metal of the centre stack, that stack too.
+        """
         if not shielding_state(self.parameters)[2]:
+            return origin[0]
+        tap = self.layers.get('tap')
+        low, high = sorted(span) if span else (origin[1], origin[1])
+        if reserve_axis and not self.ground_conflict([origin[0] - width / 2, low, origin[0] + width / 2, high],
+                                                     tap, width, 'right'):
+            self.geometry.setdefault('metrics', {})['ground_route_side'] = 'right'
             return origin[0]
         route, ring = self.layers.get('ground_route'), self.layers.get('ring')
         if route not in self.rules or ring not in self.rules:
@@ -498,11 +728,14 @@ class GeometryBuilder(object):
         if pad is None:
             return origin[0]
         spacing = _spacing(self.rules.get(self.layers.get('tap'), {}), width,
-                           2 * self.parameters.get('ring_extent', 100))
+                           2 * self._ring_extent())
         needed = pad[0] / 2 + width / 2 + spacing + 4 * self.grid
+        for metals, box in self.ground_link_obstacles('top')[:1]:
+            if tap in metals and low <= box[3] and high >= box[1]:
+                needed = max(needed, box[2] + width / 2 + spacing + 4 * self.grid)
         if abs(origin[0]) >= needed:
             return origin[0]
-        exit_x = math.ceil(needed / self.grid) * self.grid
+        exit_x = self.grid_ceil(needed)
         self.warnings.append(_error('tap', 'tap_ground_avoidance',
             'TAP exits at x={:.3f} um to clear the fixed centre-line ground-ring via; shielding geometry is retained.'.format(exit_x),
             ['center_tap', 'tap', 'ground_route']))
@@ -567,12 +800,32 @@ class GeometryBuilder(object):
                 created.append(self.add_polygon(physical(hull), layer, part, net, extra, path_piece="filled_join"))
         return created[0]
 
-    def landing_size(self, lower, upper, width, landing_length=None):
+    def grid_ceil(self, value):
+        """Round up to the drawing grid, ignoring float noise (17.92/0.005 = 3584.0000000000005)."""
+        return round(math.ceil(float(value) / self.grid - GRID_TOLERANCE) * self.grid, 9)
+
+    def on_grid(self, value):
+        steps = float(value) / self.grid
+        return abs(steps - round(steps)) <= GRID_TOLERANCE
+
+    def landing_size(self, lower, upper, width, landing_length=None, winding=False, vertical=False):
+        if winding and not self.on_grid(width):
+            fields = [k for k, v in self.parameters.items() if k.endswith("width") and isinstance(v, (int, float))
+                      and not isinstance(v, bool) and abs(float(v) - float(width)) < 1e-12] or ["width"]
+            low = math.floor(float(width) / self.grid + GRID_TOLERANCE) * self.grid
+            self.errors.append(_error("body", "off_grid_width",
+                "Width {:g} um is not on the {:g} um manufacturing grid required for native-via landings; use {:g} or {:g} um.".format(
+                    float(width), self.grid, round(low, 9), round(low + self.grid, 9)), fields))
+            return None
         chain = _chain(self.technology, lower, upper)
         if not chain:
             self.errors.append(_error("crossing", "no_native_via_chain", "No usable native PDK via chain with verified cut size, spacing and enclosure connects the selected layers.", ["body", "crossing", "ground_route"]))
             return None
         pad_x, pad_y = float(landing_length or width), float(width)
+        if vertical:
+            # Landing on a vertical run (e.g. the side flank of a ring): the
+            # two-cut direction and the landing length are along y.
+            pad_x, pad_y = pad_y, pad_x
         for via in chain:
             for field in ("lower_offset", "upper_offset", "origin_offset"):
                 if any(abs(float(v)) > 1e-9 for v in via.get(field, [0, 0])):
@@ -581,25 +834,72 @@ class GeometryBuilder(object):
             sx, sy = self.array_spacing(via)
             ex = max(via["lower_enclosure"][0], via["upper_enclosure"][0])
             ey = max(via["lower_enclosure"][1], via["upper_enclosure"][1])
-            pad_x = max(pad_x, 2 * via["cut_size"][0] + sx + 2 * ex + 2 * self.grid)
-            pad_y = max(pad_y, via["cut_size"][1] + 2 * ey + 2 * self.grid)
+            if vertical:
+                pad_x = max(pad_x, via["cut_size"][0] + 2 * ex + 2 * self.grid)
+                pad_y = max(pad_y, 2 * via["cut_size"][1] + sy + 2 * ey + 2 * self.grid)
+            else:
+                pad_x = max(pad_x, 2 * via["cut_size"][0] + sx + 2 * ex + 2 * self.grid)
+                pad_y = max(pad_y, via["cut_size"][1] + 2 * ey + 2 * self.grid)
             for metal in (via["lower"], via["upper"]):
                 rule = self.rules.get(metal, {})
                 minimum = _rule_number(rule, "min_width") + 2 * self.grid
                 pad_x, pad_y = max(pad_x, minimum), max(pad_y, minimum)
-                pad_x = max(pad_x, _rule_number(rule, "min_area") / pad_y)
-        return (math.ceil(pad_x / self.grid) * self.grid, math.ceil(pad_y / self.grid) * self.grid)
+                if vertical:
+                    pad_y = max(pad_y, _rule_number(rule, "min_area") / pad_x)
+                else:
+                    pad_x = max(pad_x, _rule_number(rule, "min_area") / pad_y)
+        return (self.grid_ceil(pad_x), self.grid_ceil(pad_y))
 
-    def add_via_stack(self, origin, lower, upper, width, part, net, landing_length=None):
-        dimensions = self.landing_size(lower, upper, width, landing_length)
+    def stack_cut_counts(self, lower, upper, width, landing_length=None, vertical=False):
+        """{via_def: cuts} of the stack add_via_stack would draw for this width (nothing is drawn)."""
+        dimensions = self.landing_size(lower, upper, width, landing_length, vertical=vertical)
+        if dimensions is None:
+            return {}
+        px, py = dimensions
+        out = {}
+        for definition in _chain(self.technology, lower, upper):
+            ex = max(definition["lower_enclosure"][0], definition["upper_enclosure"][0])
+            ey = max(definition["lower_enclosure"][1], definition["upper_enclosure"][1])
+            cx, cy = definition["cut_size"]
+            sx, sy = self.array_spacing(definition)
+            columns = int(math.floor((px - 2 * ex + sx + 1e-9) / (cx + sx)))
+            rows = int(math.floor((py - 2 * ey + sy + 1e-9) / (cy + sy)))
+            out[definition["name"]] = max(rows, 0) * max(columns, 0)
+        return out
+
+    def choose_array(self, via, net, share_limit=None):
+        """How a new native via array relates to the placed ones: (shared, clash, conflicts).
+
+        ``shared``: the array the stack uses instead of drawing ``via`` -- an identical one of the same net,
+        else the nearest same-net array on the cut layer that ``via`` overlaps with misaligned cuts, if it
+        lies within ``share_limit`` (None: any distance).  ``clash``: such an overlapping same-net array
+        that may not be shared.  ``conflicts``: every array whose cuts would clash with ``via`` if it were
+        drawn (other nets, spacing included).  add_via_stack and stack_clash both use this choice.
+        """
+        key = via_array_key(via)
+        same = next((other for other in self.geometry["vias"] if via_array_key(other) == key
+                     and other.get("net") == net), None)
+        if same is not None:
+            return same, None, []
+        conflicts = [other for other in self.geometry["vias"]
+                     if other.get("cut_layer") == via["cut_layer"] and via_cut_conflict(other, via)]
+        overlapping = [other for other in conflicts if other.get("net") == net and _boxes_overlap(other["bbox"], via["bbox"])]
+        distance = lambda other: math.hypot(other["origin"][0] - via["origin"][0], other["origin"][1] - via["origin"][1])
+        shareable = [other for other in overlapping if share_limit is None or distance(other) <= share_limit + 1e-9]
+        if shareable:
+            return min(shareable, key=distance), None, []
+        return None, (overlapping[0] if overlapping else None), conflicts
+
+    def _stack_arrays(self, origin, lower, upper, width, part, net, landing_length=None, vertical=False):
+        """(landing bbox, metals, [(definition, via dict or None if no cut fits)]) of a stack; nothing drawn."""
+        dimensions = self.landing_size(lower, upper, width, landing_length, vertical=vertical)
         if dimensions is None:
             return None
         px, py = dimensions
         x, y = [self.snap(v) for v in origin]
         bbox = [[self.snap(x - px / 2), self.snap(y - py / 2)], [self.snap(x + px / 2), self.snap(y + py / 2)]]
-        metals = set()
+        out = []
         for definition in _chain(self.technology, lower, upper):
-            metals.update((definition["lower"], definition["upper"]))
             ex = max(definition["lower_enclosure"][0], definition["upper_enclosure"][0])
             ey = max(definition["lower_enclosure"][1], definition["upper_enclosure"][1])
             cx, cy = definition["cut_size"]
@@ -607,16 +907,78 @@ class GeometryBuilder(object):
             columns = int(math.floor((px - 2 * ex + sx + 1e-9) / (cx + sx)))
             rows = int(math.floor((py - 2 * ey + sy + 1e-9) / (cy + sy)))
             if min(rows, columns) < 1:
+                out.append((definition, None, rows, columns))
+                continue
+            full_x = columns * cx + (columns - 1) * sx + 2 * ex
+            full_y = rows * cy + (rows - 1) * sy + 2 * ey
+            via = {"origin": [x, y], "bbox": [[self.snap(x - full_x / 2), self.snap(y - full_y / 2)], [self.snap(x + full_x / 2), self.snap(y + full_y / 2)]],
+                "via_def": definition["name"], "rows": rows, "columns": columns, "lower": definition["lower"], "upper": definition["upper"], "cut_layer": definition.get("cut_layer"),
+                "cut_size": definition["cut_size"], "cut_spacing": [sx, sy], "lower_enclosure": definition["lower_enclosure"], "upper_enclosure": definition["upper_enclosure"],
+                "enclosures": {"lower": definition["lower_enclosure"], "upper": definition["upper_enclosure"]}, "part": part, "net": net}
+            out.append((definition, via, rows, columns))
+        return bbox, (px, py), out
+
+    def stack_clash(self, origin, lower, upper, width, net, share_limit=0.0, landing_length=None, vertical=False):
+        """Whether a stack at ``origin`` would draw an array whose cuts clash with a placed one, using the
+        same choice as add_via_stack (choose_array): a shared array draws nothing.  Nothing is drawn."""
+        built = self._stack_arrays(origin, lower, upper, width, "tap", net, landing_length, vertical)
+        if built is None:
+            return False
+        for definition, via, rows, columns in built[2]:
+            if via is None:
+                continue
+            same, clash, conflicts = self.choose_array(via, net, share_limit)
+            if same is None and conflicts:
+                return True
+        return False
+
+    def add_via_stack(self, origin, lower, upper, width, part, net, landing_length=None, vertical=False,
+                      share_limit=None):
+        """Native via arrays from ``lower`` to ``upper`` at ``origin`` with their landings.
+
+        ``share_limit`` (um): a misaligned same-net array may be shared only when its origin lies within
+        this distance (TAP stacks: the TAP's electrical contact must stay at its point); beyond it the
+        stack keeps its own array and the clash is reported (via_cut_overlap / via_cut_spacing).
+        """
+        self.last_stack_vias = []          # the vias of this stack (new, or an identical one already there)
+        built = self._stack_arrays(origin, lower, upper, width, part, net, landing_length, vertical)
+        if built is None:
+            return None
+        bbox, (px, py), arrays = built
+        x, y = [self.snap(v) for v in origin]
+        metals = set()
+        placed = self.last_stack_vias
+        for definition, via, rows, columns in arrays:
+            metals.update((definition["lower"], definition["upper"]))
+            if via is None:
                 self.errors.append(_error(part, "via_array_fit", "A native via cannot fit the calculated landing.", ["inner_width", "outer_width", "ground_route_width"]))
                 continue
             if rows * columns > MAX_CUTS_PER_ARRAY:
                 self.errors.append(_error(part, "array_too_large", "A native via array exceeds the 10,000-cut limit; reduce width or shorten the via chain.", ["inner_width", "outer_width", "ground_route_width"]))
-            full_x = columns * cx + (columns - 1) * sx + 2 * ex
-            full_y = rows * cy + (rows - 1) * sy + 2 * ey
-            self.geometry["vias"].append({"origin": [x, y], "bbox": [[self.snap(x - full_x / 2), self.snap(y - full_y / 2)], [self.snap(x + full_x / 2), self.snap(y + full_y / 2)]],
-                "via_def": definition["name"], "rows": rows, "columns": columns, "lower": definition["lower"], "upper": definition["upper"], "cut_layer": definition.get("cut_layer"),
-                "cut_size": definition["cut_size"], "cut_spacing": [sx, sy], "lower_enclosure": definition["lower_enclosure"], "upper_enclosure": definition["upper_enclosure"],
-                "enclosures": {"lower": definition["lower_enclosure"], "upper": definition["upper_enclosure"]}, "part": part, "net": net})
+            # Two stacks through the same metals at one point must not place the same native via twice
+            # (an identical same-net array is shared), nor overlap a same-net array with misaligned cuts
+            # (Calibre VIA*.W/S): the overlapping landings already join the metals, so the nearest such array
+            # is shared -- within ``share_limit`` of the origin when given (TAP contacts), else the clash is
+            # an error of this stack.  Other nets stay separate: validate_geometry reports the short.
+            same, clash, unused = self.choose_array(via, net, share_limit)
+            if same is not None and via_array_key(same) != via_array_key(via):
+                record = dict(via_def=via["via_def"], origin=via["origin"], used=same["origin"], part=part)
+                shared = self.geometry.setdefault("metrics", {}).setdefault("shared_via_arrays", [])
+                if record not in shared:
+                    shared.append(record)
+            if same is None:
+                if clash is not None:
+                    code = via_cut_conflict(clash, via)
+                    self.errors.append(dict(_error(part, code,
+                        "The {} array at {} would clash with the {} array at {} ({}); sharing it would move the "
+                        "contact by more than {:.3f} um.".format(via["via_def"], via["origin"], clash["via_def"],
+                                                                 clash["origin"], code, share_limit),
+                        ["tap", "inner_diameter", "leg_pair_gap"]), **({"tap_shape": "stack"} if part == "tap" else {})))
+            if same is not None:
+                placed.append(same)
+                continue
+            self.geometry["vias"].append(via)
+            placed.append(via)
         for metal in sorted(metals):
             rule = self.rules.get(metal, {})
             short_edge = min(px, py)
@@ -624,7 +986,92 @@ class GeometryBuilder(object):
                 fields = ["ground_route_width", "ground_route", "ring"] if part == "pgs" else ["inner_width", "outer_width", "body", "crossing"]
                 self.rule_issue(part, "landing_width", "The native-via landing on {} violates its metal width or minimum-area limits.".format(metal), fields)
             self.add_polygon(_rect([bbox[0][0], bbox[0][1], bbox[1][0], bbox[1][1]]), metal, part, net, landing=True, width=short_edge, feature="via_landing")
-        return {"bbox": bbox, "width": px, "height": py}
+        return {"bbox": bbox, "width": px, "height": py, "vias": placed}
+
+
+def via_array_key(via):
+    """Everything that makes two native via arrays the same object (net aside)."""
+    number = lambda value: round(float(value), 9)
+    return (via.get("via_def"), via.get("lower"), via.get("upper"), via.get("cut_layer"),
+            tuple(number(v) for v in via.get("origin", [])), int(via.get("rows", 0)), int(via.get("columns", 0)),
+            tuple(number(v) for v in via.get("cut_size", [])), tuple(number(v) for v in via.get("cut_spacing", [])),
+            tuple(number(v) for corner in via.get("bbox", []) for v in corner))
+
+
+def _boxes_overlap(a, b):
+    return min(a[1][0], b[1][0]) > max(a[0][0], b[0][0]) and min(a[1][1], b[1][1]) > max(a[0][1], b[0][1])
+
+
+def _cut_grid(via):
+    """(first cut centre x, y, pitch x, y, columns, rows, cut w, h) of a native via array."""
+    cx, cy = (float(v) for v in via["cut_size"])
+    sx, sy = (float(v) for v in via["cut_spacing"])
+    columns, rows = int(via["columns"]), int(via["rows"])
+    px, py = cx + sx, cy + sy
+    ox, oy = (float(v) for v in via["origin"])
+    return ox - (columns - 1) * px / 2, oy - (rows - 1) * py / 2, px, py, columns, rows, cx, cy
+
+
+def via_cut_conflict(a, b, tol=1e-6):
+    """How the cuts of two arrays on one cut layer clash: None, 'via_cut_overlap' or 'via_cut_spacing'.
+
+    Coincident cuts (aligned grids, e.g. two centred arrays of even counts at one point) are not a
+    conflict; a cut overlapping or touching a cut of the other array that is not the same cut, or
+    closer than the smaller cut spacing of the two arrays, is.  Checked cut by cut near the overlap.
+    """
+    if a.get("cut_layer") != b.get("cut_layer") or not a.get("cut_size") or not b.get("cut_size"):
+        return None
+    # Per direction: x spacing between cuts side by side, y spacing between cuts one above the other; a
+    # diagonal pair (no common projection) must lie outside the ellipse with those half-axes (the snapshot
+    # carries no separate corner-to-corner rule).  The smaller spacing of the two arrays applies.
+    nx = min(float(a["cut_spacing"][0]), float(b["cut_spacing"][0]))
+    ny = min(float(a["cut_spacing"][1]), float(b["cut_spacing"][1]))
+    need = max(nx, ny)
+    (ax0, ay0), (ax1, ay1) = a["bbox"]
+    (bx0, by0), (bx1, by1) = b["bbox"]
+    if min(ax1, bx1) - max(ax0, bx0) < -need or min(ay1, by1) - max(ay0, by0) < -need:
+        return None
+    x0, y0, px, py, columns, rows, cw, ch = _cut_grid(a)
+    bx, by, bpx, bpy, bcolumns, brows, bw, bh = _cut_grid(b)
+    window = (max(ax0, bx0) - need - max(cw, bw), max(ay0, by0) - need - max(ch, bh),
+              min(ax1, bx1) + need + max(cw, bw), min(ay1, by1) + need + max(ch, bh))
+    worst = None
+    for j in range(brows):
+        y = by + j * bpy
+        if y < window[1] or y > window[3]:
+            continue
+        for i in range(bcolumns):
+            x = bx + i * bpx
+            if x < window[0] or x > window[2]:
+                continue
+            ic = min(max(int(round((x - x0) / px)), 0), columns - 1)
+            jc = min(max(int(round((y - y0) / py)), 0), rows - 1)
+            for jj in (jc - 1, jc, jc + 1):
+                if jj < 0 or jj >= rows:
+                    continue
+                for ii in (ic - 1, ic, ic + 1):
+                    if ii < 0 or ii >= columns:
+                        continue
+                    ux, uy = x0 + ii * px, y0 + jj * py
+                    if abs(ux - x) < tol and abs(uy - y) < tol and abs(cw - bw) < tol and abs(ch - bh) < tol:
+                        continue                       # the same cut
+                    gx = abs(ux - x) - (cw + bw) / 2
+                    gy = abs(uy - y) - (ch + bh) / 2
+                    if gx <= tol and gy <= tol:
+                        return "via_cut_overlap"
+                    if gy <= tol:
+                        short = gx + tol < nx           # side by side: x spacing
+                    elif gx <= tol:
+                        short = gy + tol < ny           # one above the other: y spacing
+                    elif nx <= tol or ny <= tol:
+                        # A zero spacing on one axis: the ellipse degenerates to a segment on the other axis,
+                        # which a pair apart on both axes never meets.
+                        short = False
+                    else:
+                        short = (gx / nx) ** 2 + (gy / ny) ** 2 < 1 - tol
+                    if short:
+                        worst = "via_cut_spacing"
+    return worst
 
 
 def validate_geometry(geometry, technology, expected_windings=None, rule_policy="strict", warnings=None):
@@ -636,6 +1083,26 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
     rules = {layer["name"]: layer for layer in technology.get("layers", [])}
     grid = drawing_grid(technology)
     decimal_grid = Decimal(str(grid))
+    placed = set()
+    for via in vias:
+        key = via_array_key(via)
+        if key in placed:
+            errors.append(_error(via.get("part", "body"), "duplicate_via",
+                                 "Native via {} is placed twice at {}.".format(key[0], list(key[4])), []))
+        placed.add(key)
+    # Cut-level check of arrays on one cut layer (a TAP stack array half a pitch off a crossover
+    # array gave VIA8.W.1/S.1/S.2 in Calibre while every metal shape was clean).
+    for i, a in enumerate(vias):
+        for b in vias[i + 1:]:
+            if via_array_key(a) == via_array_key(b):
+                continue                               # reported as duplicate_via
+            clash = via_cut_conflict(a, b)
+            if clash:
+                errors.append(_error(a.get("part", "body"), clash,
+                    "Native vias {} at {} and {} at {} ({}) have {} on {}: their cut grids are not aligned.".format(
+                        a.get("via_def"), list(a.get("origin", [])), b.get("via_def"), list(b.get("origin", [])),
+                        b.get("part", "body"), "overlapping cuts" if clash == "via_cut_overlap" else
+                        "cuts closer than the cut spacing", a.get("cut_layer")), []))
 
     def check_coordinates(points, closed, part, label):
         integers = []
@@ -686,7 +1153,8 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
             clearance = _spacing(rule, width, parallel_length, poly["net"] == other["net"])
             if _bbox_distance(boxes[i], boxes[j]) > clearance + tolerance:
                 continue
-            distance = polygon_distance(poly["points"], other["points"])
+            # Only distances below the clearance are reported or acted on.
+            distance = polygon_distance(poly["points"], other["points"], limit=clearance + tolerance)
             if poly["net"] == other["net"]:
                 intentional_ground_port = geometry.get("metrics", {}).get("pgs_connect_ring") and (poly.get("landing") or other.get("landing"))
                 if {poly["part"], other["part"]} == {"pgs", "ring"} and distance <= 1e-8 and not intentional_ground_port:
@@ -708,20 +1176,25 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
             if distance <= 1e-8:
                 part = "ring" if "ring" in (poly["part"], other["part"]) else poly["part"]
                 errors.append(_error(part, "same_layer_short", "On {}, nets {} and {} touch or overlap.".format(poly["layer"], poly["net"], other["net"]), ["ring_extent", "ring"] if part == "ring" else []))
+                # Which shapes collide (tap_lead auto falls back only when a TAP lead is one of them).
+                errors[-1]["sources"] = sorted({str("tap_contact" if (poly.get("feature") == "via_landing" and (poly.get("tap_terminal") or poly.get("section") == "tap_mid")) else poly.get("feature") or poly["part"]) + "/" + str(poly["part"]),
+                                                str("tap_contact" if (other.get("feature") == "via_landing" and (other.get("tap_terminal") or other.get("section") == "tap_mid")) else other.get("feature") or other["part"]) + "/" + str(other["part"])})
             elif distance + tolerance < clearance:
                 numeric_issues.append(_error(poly["part"], "metal_spacing", "On {}, nets {} and {} are {:.3f} um apart; the required clearance is {:.3f} um.".format(poly["layer"], poly["net"], other["net"], distance, clearance)))
+                numeric_issues[-1]["sources"] = sorted({str("tap_contact" if (poly.get("feature") == "via_landing" and (poly.get("tap_terminal") or poly.get("section") == "tap_mid")) else poly.get("feature") or poly["part"]) + "/" + str(poly["part"]),
+                                                        str("tap_contact" if (other.get("feature") == "via_landing" and (other.get("tap_terminal") or other.get("section") == "tap_mid")) else other.get("feature") or other["part"]) + "/" + str(other["part"])})
             if len(errors) > 30:
                 return errors, {}
     for via in vias:
         by_layer = {}
-        for layer, enclosure in ((via["lower"], via["enclosures"]["lower"]), (via["upper"], via["enclosures"]["upper"])):
-            cut_w = via["columns"] * via["cut_size"][0] + (via["columns"] - 1) * via["cut_spacing"][0]
-            cut_h = via["rows"] * via["cut_size"][1] + (via["rows"] - 1) * via["cut_spacing"][1]
-            x, y = via["origin"]
-            required = _rect([x - cut_w / 2 - enclosure[0], y - cut_h / 2 - enclosure[1],
-                              x + cut_w / 2 + enclosure[0], y + cut_h / 2 + enclosure[1]])
-            matches = [i for i, poly in enumerate(polys) if poly["layer"] == layer and poly["net"] == via["net"] and all(_point_inside(p, poly["points"]) for p in required)]
-            if not matches:
+        for layer in (via["lower"], via["upper"]):
+            candidates = [i for i, poly in enumerate(polys) if poly["layer"] == layer and poly["net"] == via["net"]]
+            covered, used = rect_coverage(via_required_box(via, "lower" if layer == via["lower"] else "upper"),
+                                          [polys[i]["points"] for i in candidates])
+            # Exact: the cut array plus enclosure must lie inside the union of
+            # this net's metal on the layer; a notch or slot of any width fails.
+            matches = [candidates[k] for k in used] if covered else []
+            if not covered:
                 errors.append(_error(via["part"], "via_coverage", "Native via {} has incomplete metal enclosure on {}.".format(via["via_def"], layer)))
             by_layer[layer] = matches
         for left in by_layer.get(via["lower"], []):
@@ -747,23 +1220,59 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
     return errors, components
 
 
-def postprocess_geometry(result, layers, technology, body_extent=None, expected_windings=("P", "S")):
-    """Add independent shield/ring/ground routing and validate any body model.
 
-    Input is a body-only result with the usual polygons/vias/ports contract.
-    ``body_extent`` is the coil's outer apothem/half-width, excluding terminals.
-    Legacy ring_gap is imported once; saved physical ring_extent stays fixed.
+
+def _pgs_fillet_rise(rule, grid):
+    """Grid steps of the 45-degree PGS arm/spine fillet, and whether its rule is verified.
+
+    An orthogonal arm meeting a 45-degree spine leaves a 45-degree notch: an
+    acute angle and a spine edge closer than the 45-degree spacing rule to the
+    arm. The fillet edge is perpendicular to the spine; its length is at least
+    the PDK diagonal spacing (falling back to plain minimum spacing).
     """
-    b = GeometryBuilder(result.get("parameters", {}), layers, technology, result)
-    p, geometry, errors = b.parameters, b.geometry, b.errors
+    diagonal = _rule_number(rule, "min_diagonal_spacing")
+    required = max(diagonal / math.sqrt(2), _rule_number(rule, "min_spacing"))
+    return int(math.ceil(required / grid - GRID_TOLERANCE)) + 1, diagonal > 0
+
+
+def _pgs_arm_outline(t, end, width, spine, rise, grid):
+    """First-quadrant horizontal PGS arm outline in integer grid units.
+
+    ``spine`` is the spine polygon in the same frame (integer units). The arm
+    keeps its butt-ended strip, starts on the spine centreline and carries a
+    right-angled fillet against the spine's lower 45-degree edge, so the
+    merged shield has no corner below 90 degrees. Returns None when the
+    fillet cannot fit on the spine or arm: a stub shorter than its fillet
+    would leave sub-minimum jogs, so that arm is omitted (with a warning).
+    """
+    line = _grid_centerline([[t, t], [end, t]], grid)
+    centre, stop = line[0][1], line[-1][0]
+    half = int(round(width / grid / 2))
+    bottom, top = centre - half, centre + half
+    edge = max(x - y for x, y in spine)          # lower spine edge: x - y = edge
+    cap = max(x + y for x, y in spine)           # spine end cap: x + y = cap
+    knee = top + rise                            # fillet/spine contact height
+    if edge < 1 or half < 1 or 2 * knee + edge > cap:
+        return None
+    inner = bottom + max(1, min(edge, knee - bottom - 1) // 2)
+    corner = knee + edge + rise                  # fillet foot on the arm top edge
+    if not bottom < inner < knee or corner >= stop:
+        return None
+    return [[inner, bottom], [stop, bottom], [stop, top], [corner, top],
+            [knee + edge, knee], [knee, knee], [inner, inner]], line
+
+
+def validate_shielding(p):
+    """Type/option/range errors of the active PGS, ring and ground-route
+    parameters of a complete parameter dict (numbers coerced in place).
+    Needs no PDK: postprocess_geometry and flux_api.check share it."""
+    errors = []
     for name in ('pgs_enabled', 'ring_enabled'):
         if not isinstance(p[name], bool):
             errors.append(_error('pgs' if name.startswith('pgs') else 'ring', 'parameter_type',
                                  '{} must be true or false.'.format(name), [name]))
     if errors:
-        result.pop('_legacy_ring_gap', None)
-        return result
-    pgs_enabled, ring_enabled, linked = shielding_state(p)
+        return errors
     for entry in PARAMETER_SCHEMA:
         if entry["part"] not in ("pgs", "ring", "ground_route"):
             continue
@@ -789,6 +1298,25 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
                 raise ValueError()
         except (TypeError, ValueError, OverflowError):
             errors.append(_error(entry["part"], "parameter_range", "{} must be between {} and {} um.".format(key, entry["min"], entry["max"]), [key]))
+    return errors
+
+
+def postprocess_geometry(result, layers, technology, body_extent=None, expected_windings=("P", "S")):
+    """Add independent shield/ring/ground routing and validate any body model.
+
+    Input is a body-only result with the usual polygons/vias/ports contract.
+    ``body_extent`` is the coil's outer apothem/half-width, excluding terminals.
+    Legacy ring_gap is imported once; saved physical ring_extent stays fixed.
+    """
+    b = GeometryBuilder(result.get("parameters", {}), layers, technology, result)
+    p, geometry, errors = b.parameters, b.geometry, b.errors
+    if body_extent is not None:
+        geometry.setdefault("metrics", {}).setdefault("body_extent", body_extent)
+    errors.extend(validate_shielding(p))
+    if errors:
+        result.pop('_legacy_ring_gap', None)
+        return result
+    pgs_enabled, ring_enabled, linked = shielding_state(p)
     for role in ("pgs", "ring"):
         if shielding_role_active(role, p) and layers.get(role) not in b.rules:
             errors.append(_error(role, "unknown_layer", "Select a verified PDK metal for {}.".format(role), [role]))
@@ -829,7 +1357,17 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
         if width < minimum + margin or (_rule_number(rule, "max_width") > 0 and width > _rule_number(rule, "max_width") - margin):
             b.rule_issue(role, "metal_width", "{} is outside the PDK width limits, including grid margin.".format(key), [key])
     if pgs_enabled:
-        clearance = _spacing(b.rules[layers["pgs"]], max(p["pgs_width"], spine_width), 2 * p["pgs_extent"], True)
+        pgs_rule = b.rules[layers["pgs"]]
+        fillet_rise, diagonal_verified = _pgs_fillet_rise(pgs_rule, b.grid)
+        if not diagonal_verified:
+            warning = _error("pgs", "pgs_diagonal_spacing_unverified",
+                "Metal {} has no minimum 45-degree spacing rule; PGS arm/spine fillets use the orthogonal minimum spacing. Verify the spine corners with foundry DRC.".format(layers["pgs"]),
+                ["pgs", "pgs_spacing"])
+            if warning not in b.warnings:
+                b.warnings.append(warning)
+        # The fillet raises each arm's spine contact by fillet_rise grid steps,
+        # which the next arm must still clear.
+        clearance = _spacing(pgs_rule, max(p["pgs_width"], spine_width), 2 * p["pgs_extent"], True) + fillet_rise * b.grid
         if p["pgs_spacing"] < clearance + 2 * b.grid:
             b.rule_issue("pgs", "pgs_spacing", "PGS arm spacing must be at least {:.4f} um.".format(clearance + 2 * b.grid), ["pgs_spacing"])
     if ring_enabled and p["ring_extent"] <= extent + b.grid:
@@ -853,9 +1391,15 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
             tmax = pe / math.sqrt(2)
         first = max(1 + pw / 2 + p["pgs_spacing"], pw + p["pgs_spacing"])
         pitch = pw + p["pgs_spacing"]
-        count = 0
+        count = omitted = 0
         for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
-            b.add_path([[0, 0], [sx * tmax, sy * tmax]], spine_width, layers["pgs"], "pgs", "GND", group="PGS", feature="spine")
+            spine = b.add_path([[0, 0], [sx * tmax, sy * tmax]], spine_width, layers["pgs"], "pgs", "GND", group="PGS", feature="spine")
+            # Arms are built once in a first-quadrant frame (u, v) and mapped
+            # back, so every quadrant and both arm directions mirror exactly.
+            spine_units = [[int(round(x / b.grid)), int(round(y / b.grid))] for x, y in spine.get("points", [])]
+            # (to world, to local) for horizontal and vertical arms.
+            frames = ((lambda u, v: (sx * u, sy * v), lambda x, y: [sx * x, sy * y]),
+                      (lambda u, v: (sx * v, sy * u), lambda x, y: [sy * y, sx * x]))
             t = first
             while t < tmax - pw:
                 end = pe
@@ -866,10 +1410,22 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
                 end = math.floor((end + 1e-10) * 10) / 10
                 min_length = max(pw, _rule_number(b.rules[layers["pgs"]], "min_area") / pw)
                 if end > t + min_length:
-                    for line in ([[sx * t, sy * t], [sx * end, sy * t]], [[sx * t, sy * t], [sx * t, sy * end]]):
-                        b.add_path(line, pw, layers["pgs"], "pgs", "GND", group="PGS", feature="arm", endpoint_step=0.1)
+                    for frame, local in frames:
+                        outline = (_pgs_arm_outline(t, end, pw, [local(x, y) for x, y in spine_units], fillet_rise, b.grid)
+                                   if spine_units else None)
+                        if outline is None:
+                            omitted += 1
+                            continue
+                        points, line = outline
+                        b.add_polygon([[frame(u, v)[0] * b.grid, frame(u, v)[1] * b.grid] for u, v in points],
+                                      layers["pgs"], "pgs", "GND", group="PGS", feature="arm", width=pw, endpoint_step=0.1,
+                                      centerline=[[b.snap(frame(u, v)[0] * b.grid), b.snap(frame(u, v)[1] * b.grid)] for u, v in line])
                         count += 1
                 t += pitch
+        if omitted:
+            b.warnings.append(_error("pgs", "pgs_arm_fillet_fit",
+                "{} PGS arms were omitted: their 45-degree spine fillet does not fit on the spine or the arm.".format(omitted),
+                ["pgs_width", "pgs_spine_width", "pgs_spacing", "pgs_extent"]))
     if ring_enabled:
         ri, ro = p["ring_extent"], p["ring_extent"] + p["ring_width"]
         if p["ring_shape"] == "square":
@@ -891,6 +1447,8 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
         "ring_inner_radius": ri if ring_enabled else None, "ring_outer_radius": ro if ring_enabled else None,
         "actual_ring_body_gap": ri - extent if ring_enabled else None,
         "ring_shape": p["ring_shape"] if ring_enabled else None, "pgs_arm_count": count,
+        "pgs_arms_omitted": omitted if pgs_enabled else None,
+        "pgs_fillet_leg": round(fillet_rise * b.grid * math.sqrt(2), 6) if pgs_enabled else None,
         "pgs_pitch": pitch if pgs_enabled else None, "pgs_spine_width": spine_width if pgs_enabled else None,
         "pgs_shape": shape if pgs_enabled else None, "actual_pgs_extent": None, "pgs_connect_ring": linked})
     if p.get("pgs_connect_ring") is True and not (pgs_enabled and ring_enabled):
@@ -907,16 +1465,26 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
             errors.append(_error("pgs", "ground_route_ring_same_layer", "Ground routing and ring must use different metals to provide a native via at both endpoints.", ["ground_route", "ring"]))
         else:
             centre_size = b.landing_size(layers["pgs"], route, 2.0, 2.0)
-            ring_size = b.landing_size(route, layers["ring"], p["ground_route_width"])
+            ring_size = b.landing_size(route, layers["ring"], p["ground_route_width"],
+                                       vertical=geometry.get("metrics", {}).get("ground_route_side") == "right")
             if centre_size and (centre_size[0] > 2 + 1e-8 or centre_size[1] > 2 + 1e-8):
                 errors.append(_error("pgs", "center_via_fit", "The central native via stack cannot fit the fixed 2 x 2 um PGS square; select another routing metal.", ["ground_route"]))
-            if ring_size and ring_size[1] > p["ring_width"] + 1e-8:
-                errors.append(_error("ring", "ring_via_fit", "Ring width must be at least {:.3f} um to contain the endpoint via stack.".format(ring_size[1]), ["ring_width", "ground_route", "ring"]))
+            # Normally up the vertical axis to the top of the ring.  A generator
+            # whose centre TAP leaves up that axis reserves it
+            # (metrics.ground_route_side = 'right'): the link then runs along
+            # the horizontal axis to the right flank of the ring instead.
+            side = geometry.get("metrics", {}).get("ground_route_side", "top")
+            across = 0 if side == "right" else 1
+            if ring_size and ring_size[across] > p["ring_width"] + 1e-8:
+                errors.append(_error("ring", "ring_via_fit", "Ring width must be at least {:.3f} um to contain the endpoint via stack.".format(ring_size[across]), ["ring_width", "ground_route", "ring"]))
             if not errors:
-                end_y = b.snap(ri + p["ring_width"] / 2)
-                b.add_path([[0, 0], [0, end_y]], p["ground_route_width"], route, "pgs", "GND", feature="ground_route")
+                end = b.snap(ri + p["ring_width"] / 2)
+                target = [end, 0] if side == "right" else [0, end]
+                b.add_path([[0, 0], target], p["ground_route_width"], route, "pgs", "GND", feature="ground_route")
                 b.add_via_stack([0, 0], layers["pgs"], route, 2.0, "pgs", "GND", 2.0)
-                b.add_via_stack([0, end_y], route, layers["ring"], p["ground_route_width"], "pgs", "GND")
+                b.add_via_stack(target, route, layers["ring"], p["ground_route_width"], "pgs", "GND",
+                                vertical=side == "right")
+                geometry["metrics"]["ground_route_side"] = side
     elif pgs_enabled and ring_enabled:
         b.warnings.append(_error("pgs", "pgs_ground_connection", "PGS and ring are separate physical conductors; connect the two ground pins in the parent layout if required."))
     if pgs_enabled:
@@ -952,3 +1520,9 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
     b.warnings.append(_error("body", "signoff_required", "Generated geometry and native-via coverage were checked; foundry DRC and RF verification are still required."))
     result["ok"] = not errors
     return result
+
+
+def __getattr__(name):
+    # names structure packs install here (structure_packs extend) are looked up after loading the packs
+    import structure_rules
+    return structure_rules.lazy_extension(__name__, name)

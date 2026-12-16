@@ -1,3 +1,20 @@
+# Flux Studio v1.3.0
+
+A headless API, a hand-off format for designs coming from other tools, Passive_TOP assembly and safer native job folders. The open-source edition still builds only the differential inductor.
+
+- **Headless and external-UI API.** `flux_api` / `flux_cli.py` give the structure catalog (with form metadata, option rules and semantics), design check, generation with pins, leg-gap range and an offline sketch on an invented nominal stack. External UIs get `version`, `form_rules` / `form_values`, a reference rule evaluator, TAP capability, `extent` and `feasible_layouts` (`flux_form.py`, `flux_ds.py`, `flux_version.py`). Importing `flux_api` loads no Tk and no native modules.
+- **Design digest and hand-off.** `canonical_design` / `design_digest` give the caller and Flux the same identity for the same geometry. `app.py --design FILE` (and Load JSON) accept `ds.flux_handoff.v1` packages (the hand-off format of VCO Design Studio): the import report lists dropped, converted and filled values, a frequency hint fills the EMX grid once, and every EMX candidate records the hand-off together with the digest of the design that was actually generated.
+- **Passive_TOP assembly.** Several magnetics in one cell, ring context, multi-port EMX and an EM input fingerprint; class-level passive registry and generation with whatever structures are loaded.
+- **Geometry and checks.** TAP leads (auto / routed / lateral / none), per-winding leg gaps and TAP side, projected symmetry, absolute leg-pin points; real-metal connectivity, a dry-run GDS writer, N-port passivity / causality / Q checks; exact and segmented EMX grids, a DC point and single EMX runs.
+- **Native job folders.** Files in job folders are written through descriptors (`jobfiles.py`); when root runs the tools for a design account the jobs never go into the workspace, and skipped locations are recorded. See [docs/PORTABILITY.md](docs/PORTABILITY.md).
+- **Structure-pack API 2.** Packs register a model, its builder and its passive-registry data; API 1 packs keep working.
+- **Changed:** former implicit 1:1 transformer files now open as `coplanar_transformer` (same-side paired) and therefore need the coplanar transformer structure pack. Without the pack Flux says which pack to load.
+- Not included in this edition: the quick-model fitter (`quick_model` reports `fmp_unavailable`), magnet auto-tuning and the interface-file tools; the corresponding entry points return a structured "unavailable" result. `compat()` publishes no development-history commits.
+
+Validation: Flux suite 822 passed and 9 skipped (7 need a second native account, 2 document the legacy-file change), SNPFit suite 161 passed and 3 skipped, example regeneration 0 differences, on Linux with Python 3.11 and a private X display. Tests use synthetic technologies only; native tools remain mocked.
+
+---
+
 # Flux Studio v1.2.0
 
 Leg pins, EMX metrics on chosen pins, and an optional 3D preview.

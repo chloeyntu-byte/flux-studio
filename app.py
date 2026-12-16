@@ -49,7 +49,11 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 from geometry import shielding_parameter_active, shielding_role_active, shielding_state
+from structures import (TAP_SWITCHES, tap_enabled, tap_layer_required, role_required, field_applies, option_issue,
+                        inferred_values, import_default_value, migrate_design, LEGACY_MODEL, LEGACY_MODELS)
+import structure_rules
 import leg_pins
+import runtime_config
 
 ROOT = Path(__file__).resolve().parent
 PIN_LABEL_FONT = ('liberation sans', -8)  # Fixed pixels: discreet at every Tk DPI.
@@ -64,23 +68,39 @@ PARTS = {'body': 'Winding', 'crossing': 'Crossover', 'top_crossing': 'Top crosso
          'ring': 'GND ring', 'via': 'Via', 'library': 'Library', 'cell': 'Cell name',
          'parameters': 'Parameters', 'input': 'Parameters', 'system': 'System',
          'technology': 'PDK', 'pdk': 'PDK', 'ground_route': 'Ground route', 'secondary': 'Secondary',
-         'tap': 'Center TAP'}
-ROLES = ['body', 'secondary', 'crossing', 'tap', 'pgs', 'ring', 'ground_route']
+         'tap': 'Center TAP', 'secondary_tap': 'Secondary center TAP'}
+ROLES = ['body', 'secondary', 'crossing', 'tap', 'secondary_tap', 'pgs', 'ring', 'ground_route']
 DEFAULTS = dict(inner_diameter=100, width=8, spacing=8, turns=2,
                 leg_length=45, terminal_gap=12, center_tap=False, rule_policy='warn',
                 pgs_extent=95, pgs_width=.4, pgs_spacing=4,
                 pgs_spine_width=None, pgs_shape='octagon', ring_extent=103, ring_width=5,
                 ring_shape='square', pgs_connect_ring=False, ground_route_width=1, pgs_enabled=True, ring_enabled=True)
-SHARED_KEYS = ['pgs_enabled', 'ring_enabled', 'pgs_extent', 'pgs_width', 'pgs_spacing', 'pgs_spine_width', 'pgs_shape',
-               'ring_extent', 'ring_width', 'ring_shape', 'pgs_connect_ring', 'ground_route_width']
-SHARED_ROLES = ['pgs', 'ring', 'ground_route']
+from backend import SHARED_KEYS, SHARED_ROLES
 from structures import MODEL_DEFINITIONS as BUILTIN_MODELS
 DEFAULT_MODEL = 'differential_inductor'
 # Until the backend context arrives, show the built-in model with its real schema.
 FALLBACK_MODELS = {item['id']: dict(copy.deepcopy(item), parameters=[f['name'] for f in item['parameter_schema']])
-                   for item in BUILTIN_MODELS if item['id'] == DEFAULT_MODEL}
-LABELS = dict(inner_diameter='Inner opening diameter', width='Winding width', spacing='Turn spacing',
-              turns='Turns', leg_length='Lead extension', terminal_gap='Terminal edge gap',
+                   for item in BUILTIN_MODELS}     # built-in model plus structure packs loaded before the UI
+# Style options of the structure packs that declare them (GUI hooks of structure_rules):
+#   style_fields   enum fields whose choices the structure's option_issue filters (option combinations);
+#   style_inputs   fields whose change re-evaluates those choices (the style fields plus e.g. turns and widths);
+#   style_note(style), style_target(style, wanted), fallback_fields: the note under the fields and the fallback of
+#   an option the other inputs make infeasible; gui_labels: label overrides; tap_note: added to the TAP note.
+
+
+def style_fields(model):
+    return tuple(structure_rules.hook(model, 'style_fields') or ())
+
+
+def style_inputs(model=None):
+    """Inputs that re-evaluate style options: of ``model``, or of every registered structure."""
+    if model is not None:
+        return tuple(structure_rules.hook(model, 'style_inputs') or ())
+    return tuple(dict.fromkeys(name for unused, names in structure_rules.hooks('style_inputs') for name in names))
+
+
+LABELS = dict(inner_diameter='Inner opening diameter', width='Winding width',
+              turns='Turns', leg_length='Lead extension',
               pgs_extent='PGS radius / half-size', pgs_width='Finger width', pgs_spacing='Finger gap',
               pgs_spine_width='Spine width', ring_extent='Ring inner half-size', ring_width='Ring width',
               ground_route_width='Ground route width', center_tap='Include center TAP',
@@ -93,6 +113,20 @@ LEG_SELECTED_COLOR = '#ffe27a'
 LEG_CLICK_COLOR = '#7dfcff'
 RESERVED_PIN_NAMES = ('GND_PGS', 'GND_RING')
 LEG_PIN_MIN_PIXELS = 7
+
+
+def import_fallback(entry, default):
+    """Value for a schema field absent from an imported file or preset.
+
+    ``import_default: True`` only marks a field that is filled on import with its
+    schema default.  Any other value is the value an older file implied, for
+    example ``winding_style: legacy_spiral`` for coplanar transformers saved
+    before the symmetric interwoven winding existed.
+    """
+    value = entry.get('import_default')
+    if value is None or isinstance(value, bool):
+        return default
+    return copy.deepcopy(value)
 
 
 def dim_color(color, keep=0.3, background=CANVAS_BG):
@@ -171,9 +205,40 @@ def leg_point(leg, distance):
     return tuple(leg['centerline'][-1])
 
 
+def editor_pin(leg, pin, grid):
+    """Ratio form of an absolute pin for the editor; ``_source`` keeps the stored pin for saving it unchanged."""
+    shown = leg_pins.as_ratio(leg, pin, grid) or dict(name=pin['name'], ratio=0.0, length=pin['length'])
+    shown['_source'] = copy.deepcopy(pin)
+    shown['_shown'] = dict(name=shown['name'], ratio=shown['ratio'], length=shown['length'])
+    return shown
+
+
+def stored_pin(pin):
+    """The pin to save: the original absolute pin when the editor did not change it, else the edited ratio pin."""
+    source, shown = pin.get('_source'), pin.get('_shown')
+    if source is not None and shown is not None and pin['name'] == shown['name'] and \
+            abs(pin['ratio'] - shown['ratio']) <= 1e-12 and abs(pin['length'] - shown['length']) <= 1e-12:
+        return copy.deepcopy(source)
+    return {key: copy.deepcopy(value) for key, value in pin.items() if not key.startswith('_')}
+
+
+def same_stored(pins, reference):
+    """Whether saved pins equal the default pins in every field (numbers within 1e-9)."""
+    def same(a, b):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+            return abs(a - b) <= 1e-9
+        if isinstance(a, dict) and isinstance(b, dict):
+            return set(a) == set(b) and all(same(a[k], b[k]) for k in a)
+        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return a == b
+    clean = [{k: v for k, v in ref.items() if not str(k).startswith('_')} for ref in reference]
+    return len(pins) == len(clean) and all(same(p, r) for p, r in zip(pins, clean))
+
+
 def same_pins(pins, reference):
     return len(pins) == len(reference) and all(
-        pin['name'] == ref['name'] and abs(pin['ratio'] - ref['ratio']) <= 1e-9 and
+        pin['name'] == ref['name'] and 'ratio' in pin and abs(pin['ratio'] - ref['ratio']) <= 1e-9 and
         abs(pin['length'] - ref['length']) <= 1e-6 for pin, ref in zip(pins, reference))
 
 
@@ -369,6 +434,9 @@ class TransformerApp:
         self.preset_busy = False
         self.preview_errors = []
         self.leg_mode = False
+        self.style_refresh = None
+        self.rendered_fields = None
+        self.style_note = None
         self.leg_lines = []
         self.leg_default = {}
         self.leg_grid = 0.001
@@ -412,6 +480,8 @@ class TransformerApp:
         root.report_callback_exception = self._callback_error
         for name in list(DEFAULTS) + ROLES + ['cell', 'structure']:
             self.vars[name].trace_add('write', self._changed)
+            if name in style_inputs():
+                self.vars[name].trace_add('write', self._style_changed)
         self.suspended = False
         threading.Thread(target=self._worker, name='TransformerLayoutWorker', daemon=True).start()
         self._poll_after = self.root.after(60, self._poll)
@@ -761,6 +831,18 @@ class TransformerApp:
         from emx_adapter import port_contract
         source['port_contract'] = port_contract(self.geometry)
         source['layout_revision'] = self.preview_revision
+        if getattr(self, 'ds_handoff', None) is not None:
+            # DS hand-off: every candidate records it with its own digest and changed keys
+            source['ds_handoff'] = copy.deepcopy(self.ds_handoff)
+            source['ds_handoff_base'] = copy.deepcopy(self.ds_handoff_base)
+            source['ds_given_layers'] = copy.deepcopy(getattr(self, 'ds_given_layers', None))
+            source['ds_given_parameters'] = copy.deepcopy(getattr(self, 'ds_given_parameters', None))
+            source['ds_given_model'] = getattr(self, 'ds_given_model', None)
+            # the saved draft the model switch to the current model used (None: none), for the hand-off baseline
+            import ds_handoff
+            source['ds_switch_draft'] = ds_handoff.switch_baseline_draft(
+                getattr(self, 'ds_import_drafts', None), getattr(self, 'ds_switch_saved', None), self.current_model)
+            source['ds_given_leg_pins'] = copy.deepcopy(getattr(self, 'ds_given_leg_pins', None))
         return source
 
     def toggle_target(self):
@@ -845,6 +927,7 @@ class TransformerApp:
             schema = {entry['name']: dict(entry) for entry in raw if isinstance(entry, dict) and isinstance(entry.get('name'), str)}
         else:
             schema = {}
+        labels = dict(LABELS, **(structure_rules.hook(model or self.current_model, 'gui_labels') or {}))
         keys = definition.get('parameters', FALLBACK_MODELS[DEFAULT_MODEL]['parameters']) + SHARED_KEYS
         for key in keys:
             if key in schema:
@@ -852,7 +935,7 @@ class TransformerApp:
             if raw and key not in SHARED_KEYS:
                 continue
             part = 'pgs' if key.startswith('pgs') else 'ring' if key.startswith('ring') else 'ground_route' if key.startswith('ground_route') else 'body'
-            entry = dict(name=key, label=LABELS.get(key, key.replace('_', ' ').title()), part=part,
+            entry = dict(name=key, label=labels.get(key, key.replace('_', ' ').title()), part=part,
                          type='float', min=0.000001, max=5000, default=DEFAULTS.get(key))
             if key in ('pgs_shape', 'ring_shape'):
                 entry.update(type='enum', options=['square', 'octagon', 'circle'] if key == 'pgs_shape' else ['square', 'octagon'])
@@ -864,7 +947,7 @@ class TransformerApp:
         for name, entry in schema.items():
             kind = entry.get('type') or ('int' if entry.get('integer') else 'enum' if entry.get('options') else 'bool' if isinstance(entry.get('default'), bool) else 'float')
             entry['type'] = {'boolean': 'bool', 'integer': 'int', 'number': 'float'}.get(kind, kind)
-            entry['label'] = LABELS.get(name, entry.get('label', name.replace('_', ' ').title()))
+            entry['label'] = labels.get(name, entry.get('label', name.replace('_', ' ').title()))
         return schema
 
     def model_roles(self, model=None):
@@ -875,12 +958,16 @@ class TransformerApp:
         """Keep optional draft selections while requiring only generated metals."""
         if parameters is None:
             parameters = {}
-            for name, default in (('center_tap', False), ('pgs_enabled', True),
+            for name, default in tuple((switch, False) for switch in TAP_SWITCHES) + (('pgs_enabled', True),
                                   ('ring_enabled', True), ('pgs_connect_ring', False)):
                 value = self.vars.get(name)
                 parameters[name] = boolean_value(value.get()) if value is not None else default
+            # Inputs that decide whether the geometry itself uses the TAP metal.
+            for name in structure_rules.hook(model or self.current_model, 'tap_metal_inputs') or ():
+                if name in self.vars and name in self.schema_for(model):
+                    parameters[name] = self.vars[name].get()
         return [role for role in self.model_roles(model)
-                if (role != 'tap' or parameters.get('center_tap') is True)
+                if role_required(model or self.current_model, role, parameters)
                 and shielding_role_active(role, parameters)]
 
     def ensure_variable(self, name, default=None, kind='float'):
@@ -889,6 +976,8 @@ class TransformerApp:
                                if kind == 'bool' else
                                tk.StringVar(master=self.root, value='' if default is None else str(default)))
             self.vars[name].trace_add('write', self._changed)
+            if name in style_inputs():
+                self.vars[name].trace_add('write', self._style_changed)
 
     def _render_body_fields(self):
         for key in list(self.field_tabs):
@@ -905,7 +994,10 @@ class TransformerApp:
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
         defaults = definition.get('defaults', {})
-        body_entries = [(name, entry) for name, entry in self.schema_for().items() if name not in SHARED_KEYS]
+        style = self.style_parameters()
+        body_entries = [(name, entry) for name, entry in self.schema_for().items()
+                        if name not in SHARED_KEYS and field_applies(entry, style)]
+        self.rendered_fields = tuple(name for name, unused in body_entries)
         for index, (name, entry) in enumerate(body_entries):
             kind = entry.get('type', 'float')
             self.ensure_variable(name, defaults.get(name, entry.get('default')), kind)
@@ -917,16 +1009,21 @@ class TransformerApp:
             ttk.Label(caption, text=entry.get('label', LABELS.get(name, name)), style='Muted.TLabel',
                       wraplength=142, anchor='sw').pack(fill='both', expand=True)
             if kind == 'enum':
-                widget = ttk.Combobox(box, textvariable=self.vars[name], state='readonly', values=entry.get('options', []), width=12)
+                widget = ttk.Combobox(box, textvariable=self.vars[name], state='readonly',
+                                      values=self.enum_choices(name, entry, style), width=12)
             elif kind == 'bool':
-                widget = ttk.Checkbutton(box, variable=self.vars[name], text='Include TAP' if name == 'center_tap' else 'Enabled')
+                widget = ttk.Checkbutton(box, variable=self.vars[name], text='Include TAP' if name in TAP_SWITCHES else 'Enabled')
             else:
                 widget = ttk.Entry(box, textvariable=self.vars[name], width=12)
             widget.pack(fill='x')
             self.field_widgets[name] = widget
             self.field_tabs[name] = 'body'
+        self.style_note = ttk.Label(self.body_content, text=self.style_note_text(style), style='Note.TLabel',
+                                    wraplength=294, justify='left')
+        if structure_rules.hook(self.current_model, 'style_note') is not None:
+            self.style_note.pack(anchor='w', fill='x', pady=(0, 12))
         role_labels = {'body': 'Winding metal', 'secondary': 'Secondary winding metal',
-                       'crossing': 'Underpass metal', 'tap': 'TAP routing metal'}
+                       'crossing': 'Underpass metal', 'tap': 'TAP routing metal', 'secondary_tap': 'SCT routing metal'}
         role_labels.update({key: str(value) for key, value in (definition.get('role_labels') or {}).items()})
         for role in self.model_roles():
             if role in SHARED_ROLES:
@@ -939,8 +1036,9 @@ class TransformerApp:
             widget.pack(fill='x')
             self.field_widgets[role] = widget
             self.field_tabs[role] = 'body'
-        if 'center_tap' in self.schema_for():
-            ttk.Label(self.body_content, text='TAP is a separate winding terminal, not ground. Its routing metal is used only when TAP is enabled.',
+        if any(name in self.schema_for() for name in TAP_SWITCHES):
+            ttk.Label(self.body_content, text='TAP is a separate winding terminal, not ground. Its routing metal is used when a TAP is enabled%s.' % ''.join(
+                          note for unused, note in structure_rules.hooks('tap_note')),
                       style='Note.TLabel', wraplength=294, justify='left').pack(anchor='w', fill='x', pady=(0, 12))
         if 'rule_policy' in self.schema_for():
             ttk.Label(self.body_content, text='Warn retains dimensions with PDK rule warnings. Strict requires the known rules. Shorts, broken windings and invalid native vias always block generation.',
@@ -977,6 +1075,99 @@ class TransformerApp:
             return 'layout'
         return saved if saved in variants else variants[0]
 
+    def style_parameters(self):
+        """Current draft values deciding which style parameters/options apply (style_inputs)."""
+        values = {}
+        fields = style_fields(self.current_model)
+        for name in style_inputs(self.current_model):
+            variable = self.vars.get(name)
+            if variable is None:
+                continue
+            raw = str(variable.get()).strip()
+            try:
+                values[name] = float(raw) if name not in fields else raw
+            except ValueError:
+                values[name] = raw
+        for name, value in inferred_values(self.current_model, values).items():
+            if not values.get(name):
+                values[name] = value
+        return values
+
+    def enum_choices(self, name, entry, style=None):
+        """Selectable values: infeasible style options are left out (reason in the note)."""
+        options = list(entry.get('options', []))
+        if name not in style_fields(self.current_model):
+            return options
+        style = self.style_parameters() if style is None else style
+        current = str(self.vars[name].get()) if name in self.vars else ''
+        if name == 'winding_style':
+            choices = list(entry.get('new_options', options))
+        else:
+            choices = [value for value in options
+                       if option_issue(self.current_model, dict(style, **{name: value})) is None]
+        if current in options and current not in choices:
+            choices.append(current)
+        return choices
+
+    def style_note_text(self, style=None):
+        """Unavailable style options for the current inputs, with reason codes (hook style_note)."""
+        note = structure_rules.hook(self.current_model, 'style_note')
+        if note is None:
+            return ''
+        return note(self.style_parameters() if style is None else style)
+
+    def _style_changed(self, *_args):
+        target_rule = structure_rules.hook(self.current_model, 'style_target')
+        if target_rule is not None and not self.suspended and not getattr(self, 'style_fallback', False):
+            # Inputs that make the selected style option infeasible fall back to
+            # the one the structure implies; the user's own choice is restored as
+            # soon as it is feasible again.  Reasons are in the note.
+            style = self.style_parameters()
+            names = tuple(structure_rules.hook(self.current_model, 'fallback_fields') or ())
+            requested = getattr(self, 'requested_style', {})
+            for name in names:
+                if name in self.vars and style.get(name) != getattr(self, 'fallback_values', {}).get(name):
+                    requested[name] = style.get(name)
+            self.requested_style = requested
+            wanted = dict(style, **{key: value for key, value in requested.items() if value})
+            target = target_rule(style, wanted)
+            if target:
+                self.style_fallback = True
+                try:
+                    self.fallback_values = {}
+                    for name in names:
+                        if name in self.vars and target.get(name) and self.vars[name].get() != target[name]:
+                            self.vars[name].set(target[name])
+                        if name in self.vars and target.get(name) != requested.get(name):
+                            self.fallback_values[name] = target.get(name)
+                finally:
+                    self.style_fallback = False
+        if getattr(self, 'style_refresh', None) is None and not self.closed:
+            self.style_refresh = self.root.after_idle(self.refresh_style_controls)
+
+    def refresh_style_controls(self):
+        """Update option lists and the note; re-render only when the visible parameters change."""
+        self.style_refresh = None
+        if self.closed or not style_fields(self.current_model):
+            return
+        style = self.style_parameters()
+        visible = tuple(name for name, entry in self.schema_for().items()
+                        if name not in SHARED_KEYS and field_applies(entry, style))
+        if visible != getattr(self, 'rendered_fields', None):
+            # The rebuilt metal comboboxes start empty: refill them with the
+            # library metals and restore the enable state at once.
+            self._render_body_fields()
+            self._configure_layer_choices()
+            self.update_controls()
+            return
+        schema = self.schema_for()
+        for name in style_fields(self.current_model):
+            widget = self.field_widgets.get(name)
+            if isinstance(widget, ttk.Combobox) and name in schema:
+                widget.configure(values=self.enum_choices(name, schema[name], style))
+        if getattr(self, 'style_note', None) is not None:
+            self.style_note.configure(text=self.style_note_text(style))
+
     def _save_body_draft(self):
         self.body_drafts[self.current_model] = dict(
             parameters={key: self.vars[key].get() for key in self.schema_for() if key not in SHARED_KEYS and key in self.vars},
@@ -992,6 +1183,7 @@ class TransformerApp:
     def switch_model(self, model, mark_dirty=True):
         if model not in self.models or model == self.current_model:
             return
+        import backend
         self.exit_leg_mode()
         self._save_body_draft()
         was_suspended = self.suspended
@@ -1007,16 +1199,25 @@ class TransformerApp:
             for name, entry in self.schema_for().items():
                 if name in SHARED_KEYS:
                     continue
-                value = saved['parameters'].get(name) if saved else defaults.get(name, entry.get('default'))
+                value = backend.switch_value(saved['parameters'] if saved else None, defaults, name, entry)
+                # Fields the selected style does not render yet still need their variable (later style changes).
+                self.ensure_variable(name, entry.get('default'), entry.get('type', 'float'))
                 self.vars[name].set('' if value is None else value)
             self.vars['structure'].set(self._structure_value(model, saved.get('structure') if saved else None))
             same_library = saved and saved.get('provenance') == library_provenance(self.library)
+            # what this switch took from the saved draft (the hand-off baseline replays it)
+            if not hasattr(self, 'ds_switch_saved'):
+                self.ds_switch_saved = {}
+            self.ds_switch_saved[model] = None if not saved else dict(
+                parameters=copy.deepcopy(saved.get('parameters')),
+                layers=copy.deepcopy(saved.get('layers')) if same_library else {})
             for role in self.model_roles():
                 if role in SHARED_ROLES:
                     continue
                 desired = saved.get('layers', {}).get(role) if same_library else None
                 self.vars[role].set(self._preferred_layer(role, desired, prefer_defaults=True))
             self._configure_layer_choices()
+            self.requested_style, self.fallback_values = {}, {}
         finally:
             self.suspended = was_suspended
         if mark_dirty:
@@ -1115,11 +1316,23 @@ class TransformerApp:
             if not self.closed:
                 self._poll_after = self.root.after(60, self._poll)
 
+    def _ensure_models(self):
+        """Start-up knows only the fallback model until the library context arrives; when that never did (no
+        library found), the model catalog -- local, needs no library -- is installed on first need."""
+        if getattr(self, 'models_loaded', False):
+            return
+        import backend
+        try:
+            self._install_models({'models': backend.models()})
+        except Exception:                       # noqa: BLE001 - the fallback model stays
+            pass
+
     def _install_models(self, context):
         definitions = context.get('models', [])
         if definitions:
             self.models = {entry['id']: entry for entry in definitions[:20]
                            if isinstance(entry, dict) and isinstance(entry.get('id'), str)}
+            self.models_loaded = True
         if self.current_model not in self.models:
             self.current_model = next(iter(self.models))
             self.vars['model'].set(self.current_model)
@@ -1182,6 +1395,7 @@ class TransformerApp:
                         self.context['runtime'] = entry['runtime']
                         self._show_runtime(entry['runtime'])
                     self.library_combo.configure(values=[lib['name'] for lib in self.context['libraries']])
+                    self._ensure_models()
                     self.configure_library(entry['name'], desired_layers=entry.get('model_default_layers', {}).get(self.current_model) or entry.get('default_layers'))
                 available = self.library and self.library.get('available')
                 self.connection.set('PDK connected' if available else 'No usable design PDK')
@@ -1190,6 +1404,11 @@ class TransformerApp:
                 self.invalidate()
                 if available:
                     self.status.set('Edit the draft, then select Apply Parameters. Applied geometry changes only on Apply.')
+                    if getattr(self, 'pending_design', None):
+                        # --design FILE given before a library / technology was bound: apply it now
+                        pending, self.pending_design = self.pending_design, None
+                        if self.load_design_file(pending) is None and not self.pending_design:
+                            self.pending_design = pending      # not applied: keep it for the next library / retry
                 else:
                     detail = (self.library or {}).get('error') or 'Load a mapped design library with an attached PDK.'
                     self.status.set(detail)
@@ -1300,9 +1519,14 @@ class TransformerApp:
     def _show_runtime(self, snapshot):
         if not isinstance(snapshot, dict):
             return
-        self.runtime_info.set('Runtime: {}  ·  {}  ·  user {}'.format(
+        text = 'Runtime: {}  ·  {}  ·  user {}'.format(
             snapshot.get('source', 'automatically identified'), snapshot.get('virtuoso', 'Cadence'),
-            snapshot.get('user', 'current user')))
+            snapshot.get('user', 'current user'))
+        warnings = [w for w in (snapshot.get('warnings') or []) if isinstance(w, str)]
+        if warnings:
+            text += '  ·  {} warning(s): {}{}'.format(len(warnings), warnings[0][:160],
+                                                      ' (+{} more)'.format(len(warnings) - 1) if len(warnings) > 1 else '')
+        self.runtime_info.set(text)
 
     def _configure_layer_choices(self):
         layers = sorted((self.library or {}).get('layers', []), key=lambda layer: layer.get('order', 0))
@@ -1314,32 +1538,12 @@ class TransformerApp:
                 self.vars[role].set(self._preferred_layer(role))
 
     def _preferred_layer(self, role, desired=None, prefer_defaults=False):
-        layers = sorted((self.library or {}).get('layers', []), key=lambda layer: layer.get('order', 0))
-        names = list(dict.fromkeys(layer['name'] for layer in layers if isinstance(layer.get('name'), str) and layer['name']))
-        if desired in names:
-            return desired
-        choices = ((self.library or {}).get('model_default_layers', {}).get(self.current_model)
-                   or (self.library or {}).get('default_layers', {}))
+        import backend
         current = self.vars[role].get() if role in self.vars else None
-        candidates = [choices.get(role), current] if prefer_defaults else [current, choices.get(role)]
-        for candidate in candidates:
-            if candidate in names:
-                return candidate
-        if not names:
-            return ''
-        if role == 'pgs':
-            return names[0]
-        if role == 'ground_route':
-            return names[min(1, len(names) - 1)]
-        if role == 'tap':
-            used = {self.vars[key].get() for key in ('body', 'crossing', 'pgs') if key in self.vars}
-            available = [name for name in names if name not in used]
-            return available[-1] if available else ''
-        offset = {'body': 1, 'secondary': 2, 'crossing': 2}
-        declared = self.models.get(self.current_model, {}).get('default_layers') or {}
-        offset.update({key: value for key, value in declared.items()
-                       if isinstance(value, int) and not isinstance(value, bool) and value >= 1})
-        return names[max(0, len(names) - offset.get(role, 1))]
+        used = {self.vars[key].get() for key in ('body', 'secondary', 'crossing', 'pgs') if key in self.vars}
+        declared = self.models.get(self.current_model, {}).get('default_layers')
+        return backend.preferred_layer(self.library, self.current_model, role, desired, current, used, prefer_defaults,
+                                       declared=declared)
 
     def _library_warnings(self):
         return normalize_messages((self.library or {}).get('warnings'), part='technology')
@@ -1486,6 +1690,9 @@ class TransformerApp:
         if model not in self.models:
             errors.append(dict(part='body', message='Select an available device model.', fields=['model']))
             return errors
+        issue = option_issue(model, design['parameters'])
+        if issue:
+            errors.append(dict(part='body', code=issue['code'], message=issue['message'], fields=issue['fields']))
         for key, entry in self.schema_for(model).items():
             if not shielding_parameter_active(key, design['parameters']):
                 continue
@@ -1630,9 +1837,10 @@ class TransformerApp:
         self.field_widgets['pgs_spine_width'].configure(state='disabled' if frozen or not pgs or self.spine_follow.get() else 'normal')
         self.field_widgets['ground_route_width'].configure(state='disabled' if frozen or not linked else 'normal')
         self.field_widgets['ground_route'].configure(state='disabled' if frozen or not linked else 'readonly')
-        if 'tap' in self.field_widgets:
-            enabled = 'tap' in self.active_model_roles()
-            self.field_widgets['tap'].configure(state='readonly' if enabled and self.library and not frozen else 'disabled')
+        for role in ('tap', 'secondary_tap'):
+            if role in self.field_widgets:
+                enabled = role in self.active_model_roles()
+                self.field_widgets[role].configure(state='readonly' if enabled and self.library and not frozen else 'disabled')
         if getattr(self, 'leg_mode', False):
             # The applied design is edited in place; draft inputs stay locked.
             for widget in self.field_widgets.values():
@@ -1682,8 +1890,9 @@ class TransformerApp:
             self.validation_label.configure(text='Apply parameters to validate geometry and layers.', foreground=COLORS['muted'])
 
     def _callback_error(self, exception_type, value, tb):
-        diagnostic = ROOT / 'ui_diagnostics.log'
+        diagnostic = runtime_config.user_cache_dir() / 'ui_diagnostics.log'
         try:
+            diagnostic.parent.mkdir(parents=True, exist_ok=True)
             with diagnostic.open('a', encoding='utf-8') as stream:
                 stream.write('\n' + datetime.datetime.now().isoformat(timespec='seconds') + '\n')
                 stream.write(''.join(traceback.format_exception(exception_type, value, tb)))
@@ -1725,10 +1934,22 @@ class TransformerApp:
 
     def layer_color(self, layer):
         layers = (self.geometry_design or {}).get('layers', {})
-        for role, color in [('body', COLORS['cyan']), ('secondary', '#b6abd9'), ('crossing', COLORS['gold']), ('tap', '#e6a477'), ('pgs', COLORS['violet']), ('ring', COLORS['green']), ('ground_route', '#849ee0')]:
+        for role, color in [('body', COLORS['cyan']), ('secondary', '#b6abd9'), ('crossing', COLORS['gold']), ('tap', '#e6a477'), ('secondary_tap', '#d98fb0'), ('pgs', COLORS['violet']), ('ring', COLORS['green']), ('ground_route', '#849ee0')]:
             if layers.get(role) == layer:
                 return color
         return '#95b3cb'
+
+    def polygon_color(self, polygon):
+        # A TAP or ring may share its metal with another role (a coplanar TAP
+        # often uses the ring metal); colour those parts by role, not metal.
+        part = polygon.get('part')
+        if part == 'pgs':
+            return '#877aab'
+        if part == 'tap':
+            return '#e6a477'
+        if part == 'ring' and (self.geometry_design or {}).get('layers', {}).get('tap') == polygon['layer']:
+            return COLORS['green']
+        return self.layer_color(polygon['layer'])
 
     def refresh_legend(self):
         for widget in self.legend.winfo_children():
@@ -1996,7 +2217,7 @@ class TransformerApp:
             if not self.layer_visible.get(layer, True):
                 continue
             points = [value for point in polygon['points'] for value in self.xy(*point)]
-            color = '#877aab' if polygon.get('part') == 'pgs' else self.layer_color(layer)
+            color = TransformerApp.polygon_color(self, polygon)  # also used on lightweight test doubles
             if leg_mode:
                 # Legs are redrawn at full brightness by the leg overlay.
                 color = dim_color(color)
@@ -2213,6 +2434,15 @@ class TransformerApp:
             callback()
         setattr(self, slot, self.root.after(delay, run))
 
+    def cancel_pending_callbacks(self):
+        """Cancel queued idle callbacks (style refresh) before the window is destroyed."""
+        handle, self.style_refresh = getattr(self, 'style_refresh', None), None
+        if handle is not None:
+            try:
+                self.root.after_cancel(handle)
+            except tk.TclError:
+                pass
+
     def _cancel_3d_callbacks(self):
         for slot in ('_pin3d_after', '_check3d_after'):
             handle = getattr(self, slot, None)
@@ -2347,16 +2577,26 @@ class TransformerApp:
     def _working_layout(self, stored):
         layout = copy.deepcopy(getattr(self, 'leg_default', {}) or {})
         for leg, pins in (stored or {}).items():
-            layout[leg] = copy.deepcopy(pins)
+            line = self._leg(leg)
+            # The editor works on ratios: pins given from the leg root or at a point are shown at their
+            # placed position (a pin that does not fit keeps ratio 0 and is reported by the checks).
+            layout[leg] = [copy.deepcopy(pin) if 'ratio' in pin or line is None else
+                           editor_pin(line, pin, self.leg_grid) for pin in pins]
         for pins in layout.values():
             pins.sort(key=lambda pin: pin['ratio'])
         return layout
 
     def _stored_layout(self, layout):
-        """Only legs that differ from their default pin are stored."""
+        """Only legs that differ from their default pin are stored.
+
+        A pin given from the leg root or at a point keeps that position field unless it was edited."""
         default = getattr(self, 'leg_default', {}) or {}
-        stored = {leg: copy.deepcopy(pins) for leg, pins in layout.items()
-                  if leg not in default or not same_pins(pins, default[leg])}
+        stored = {}
+        for leg, pins in layout.items():
+            rows = [stored_pin(pin) for pin in pins]
+            # omitted only when every field of every pin (positioning, contact ...) is the default's.
+            if leg not in default or not same_stored(rows, default[leg]):
+                stored[leg] = rows
         return stored or None
 
     def _leg(self, leg_id):
@@ -2958,7 +3198,15 @@ class TransformerApp:
         schema = source.get('schema')
         if schema not in (None, 'tfgen.design.v1', 'tfgen.design.v2') or source.get('version') not in (None, 1, 2):
             raise ValueError('Unsupported design file version.')
-        design = source.get('design', source)
+        self.import_notice = ''
+        minimal = schema is None and 'design' not in source and isinstance(source.get('model'), str)
+        if minimal:
+            if not self.context:
+                raise ValueError('Load a target library and technology first.')
+            design, cell_missing = self._minimal_import(source)
+        else:
+            cell_missing = False
+            design = source.get('design', source)
         if not isinstance(design, dict) or not isinstance(design.get('parameters'), dict) or not isinstance(design.get('layers'), dict):
             raise ValueError('Missing complete parameters / layers fields.')
         if not self.context:
@@ -2966,35 +3214,57 @@ class TransformerApp:
         if schema == 'tfgen.design.v2' and 'model' not in design:
             raise ValueError('A v2 design must explicitly identify its model.')
         legacy = schema == 'tfgen.design.v1' or 'model' not in design
-        # Legacy v1 files predate model ids; they always describe transformer_implicit,
+        # Legacy v1 files predate model ids; they always describe LEGACY_MODEL,
         # which is now provided by a structure pack rather than built in.
-        model = design.get('model', 'transformer_implicit')
+        model = design.get('model', LEGACY_MODEL)
         design = dict(design, model=model)
-        if legacy and model != 'transformer_implicit':
-            raise ValueError('Legacy v1 files only support transformer_implicit.')
-        if model not in self.models:
+        if legacy and model != LEGACY_MODEL:
+            raise ValueError('Legacy v1 files only support %s.' % LEGACY_MODEL)
+        if model not in self.models and LEGACY_MODELS.get(model) not in self.models:
             raise ValueError('The design model %r is not available. Load the structure pack that provides it '
                              '(FLUX_PACKS or the packs/ folder) and restart Flux.' % model)
         design = copy.deepcopy(design)
+        migrated = model in LEGACY_MODELS
+        if migrated:
+            # A former model id: the structure that draws it now migrates it (its pack's migrate_design).
+            # Completeness is checked against the former schema first.
+            for name in ('pgs_enabled', 'ring_enabled'):
+                design['parameters'].setdefault(name, True)
+            legacy_required = structure_rules.hook(LEGACY_MODELS[model], 'legacy_required')
+            if legacy and legacy_required is not None:
+                required = list(legacy_required(design['parameters']))
+            else:
+                import geometry
+                required = [field['name'] for field in geometry.PARAMETER_SCHEMA if not field.get('optional')]
+            required = [name for name in required if shielding_parameter_active(name, design['parameters'])]
+            missing = [name for name in required if name not in design['parameters']]
+            if missing:
+                raise ValueError('Missing required parameters: ' + ', '.join(missing))
+            design = migrate_design(design, strict=True)
+            if design.get('model') in LEGACY_MODELS:
+                raise ValueError('Unsupported implicit-transformer routing variant.')
+            model = design['model']
+            notice = structure_rules.hook(model, 'migration_notice')
+            self.import_notice = notice(design) if notice else ''
+        if model not in self.models:
+            raise ValueError('The design model is not available in this generator.')
         for name in ('pgs_enabled', 'ring_enabled'):
             design['parameters'].setdefault(name, True)
-        if not legacy:
-            defaults = self.models[model].get('defaults', {})
-            for name in ('center_tap', 'rule_policy'):
-                entry = self.schema_for(model).get(name)
-                if entry is not None and name not in design['parameters']:
-                    design['parameters'][name] = defaults.get(name, entry.get('default'))
-        if legacy:
-            required = ['inner_diameter', 'inner_width', 'outer_width', 'gap', 'leg_length',
-                        'center_leg_gap', 'pair_leg_gap', 'pgs_extent', 'pgs_width', 'pgs_spacing', 'pgs_shape', 'ring_width']
-            if 'ring_extent' not in design['parameters']:
-                required.append('ring_gap')
-        else:
-            required = [name for name, entry in self.schema_for(model).items() if not entry.get('optional')]
-        required = [name for name in required if shielding_parameter_active(name, design['parameters'])]
-        missing = [name for name in required if name not in design['parameters']]
-        if missing:
-            raise ValueError('Missing required parameters: ' + ', '.join(missing))
+        defaults = self.models[model].get('defaults', {})
+        for name, entry in self.schema_for(model).items():
+            if name in SHARED_KEYS or not (entry.get('import_default') or name in TAP_SWITCHES + ('rule_policy',)):
+                continue
+            if name not in design['parameters']:
+                design['parameters'][name] = import_default_value(
+                    model, entry, design['parameters'], defaults.get(name, entry.get('default')))
+        if not migrated:
+            # Only the parameters the selected style/placement uses are required.
+            required = [name for name, entry in self.schema_for(model).items()
+                        if not entry.get('optional') and field_applies(entry, design['parameters'])]
+            required = [name for name in required if shielding_parameter_active(name, design['parameters'])]
+            missing = [name for name in required if name not in design['parameters']]
+            if missing:
+                raise ValueError('Missing required parameters: ' + ', '.join(missing))
         if legacy:
             library = next((entry for entry in self.context['libraries'] if entry['name'] == design.get('library')), {})
             defaults = library.get('model_default_layers', {}).get(model, library.get('default_layers', {}))
@@ -3003,15 +3273,118 @@ class TransformerApp:
                     design['layers'][role] = defaults[role]
         import backend
         normalized = backend.normalize_design(design)
-        errors = self.local_errors(normalized)
+        errors = [error for error in self.local_errors(normalized) if not (cell_missing and error.get('part') == 'cell')]
         if errors:
             raise ValueError(errors[0]['message'])
         return normalized
 
+    def _minimal_import(self, source):
+        """Accept {"model", "parameters", "layers"} (µm), e.g. a joint-optimization result.
+
+        No schema/library/cell is required: a missing library uses the current one, a missing cell is
+        left for the user, missing parameters take the model defaults (listed), unknown ones are errors.
+        """
+        model = source['model']
+        if model in LEGACY_MODELS:
+            # A former model id -> the structure that draws it now (its pack migrates it).
+            source = migrate_design(copy.deepcopy(source), strict=True)
+            model = source['model']
+        if model not in self.models:
+            raise ValueError('The design model is not available in this generator: ' + model)
+        parameters = source.get('parameters')
+        layers = source.get('layers', {})
+        if not isinstance(parameters, dict) or not isinstance(layers, dict):
+            raise ValueError('Parameters and layers must be JSON objects.')
+        schema = self.schema_for(model)
+        unknown = sorted(name for name in parameters if name not in schema)
+        if unknown:
+            raise ValueError('Unknown parameters for {}: {}'.format(model, ', '.join(unknown)))
+        roles = set(self.model_roles(model))
+        unknown_roles = sorted(role for role in layers if role not in roles)
+        if unknown_roles:
+            raise ValueError('Unknown layer roles for {}: {}'.format(model, ', '.join(unknown_roles)))
+        library = source.get('library') or (self.vars['library'].get() if 'library' in self.vars else '')
+        if not library:
+            raise ValueError('Select a target library before importing parameters.')
+        if not any(entry['name'] == library for entry in self.context.get('libraries', [])):
+            raise ValueError('The target library {} is not loaded.'.format(library))
+        defaults = self.models[model].get('defaults', {})
+        design = dict(model=model, library=library, cell=source.get('cell') or '',
+                      parameters=copy.deepcopy(parameters), layers=copy.deepcopy(layers))
+        if source.get('leg_pins') is not None:
+            # custom leg pins are part of the design (EMX ports): kept, validated by backend.normalize_design
+            design['leg_pins'] = copy.deepcopy(source['leg_pins'])
+        filled = []
+        for name, entry in schema.items():
+            if name not in design['parameters']:
+                design['parameters'][name] = copy.deepcopy(import_default_value(
+                    model, entry, design['parameters'], defaults.get(name, entry.get('default'))))
+                filled.append(name)
+        entry = next(item for item in self.context.get('libraries', []) if item['name'] == library)
+        import backend
+        # Same function as preview/API/campaign: the metals follow the leg
+        # placement (same-side paired keeps the former implicit defaults).
+        filled_map = backend.fill_layers(entry, model, design['parameters'], design['layers'], self.model_roles(model))
+        design['layers'].update(filled_map)
+        filled_layers = ['{}={}'.format(role, metal) for role, metal in filled_map.items()]
+        notes = ['Imported {} parameters into {}.'.format(len(parameters), library)]
+        if filled:
+            notes.append('Defaults used for: ' + ', '.join(filled) + '.')
+        if filled_layers:
+            notes.append('Library default metals: ' + ', '.join(filled_layers) + '.')
+        if not source.get('cell'):
+            notes.append('Enter a cell name, then select Apply Parameters.')
+        self.import_notice = ' '.join(notes)
+        return design, not source.get('cell')
+
+    def _handoff_source(self, source):
+        """ds.flux_handoff.v1 -> (minimal design source for validate_imported, original design, ds_handoff).
+
+        Only ``design`` draws geometry.  Parameters / roles the model does not have are left out here and listed in
+        the import report (``dropped``); a suggested library that is not loaded gives way to the current one."""
+        import ds_handoff
+        design, handoff = ds_handoff.unwrap(source)
+        model = design['model']
+        if model not in self.models:
+            raise ValueError('The design model is not available in this generator: ' + model)
+        schema = self.schema_for(model)
+        roles = set(self.model_roles(model))
+        parameters = {}
+        for key, value in design['parameters'].items():
+            if key not in schema:
+                continue
+            if isinstance(value, str) and schema[key].get('type', 'float') in ('float', 'int'):
+                try:
+                    number = float(value)           # "7.5" from a JSON writer: the number (reported as coerced)
+                    value = int(number) if schema[key].get('type') == 'int' and number.is_integer() else number
+                except ValueError:
+                    pass
+            parameters[key] = value
+        minimal = dict(model=model, parameters=parameters,
+                       layers={r: m for r, m in (design.get('layers') or {}).items() if r in roles})
+        loaded = [entry['name'] for entry in (self.context or {}).get('libraries', [])]
+        if design.get('library') in loaded:
+            minimal['library'] = design['library']
+        if design.get('cell'):
+            minimal['cell'] = design['cell']
+        if design.get('leg_pins') is not None:
+            minimal['leg_pins'] = copy.deepcopy(design['leg_pins'])
+        return minimal, design, handoff
+
     def apply_design(self, source):
-        """Load a single-model preset into draft controls; never commit geometry."""
+        """Load a single-model preset into draft controls; never commit geometry.
+
+        Also takes a DS hand-off package (ds.flux_handoff.v1, docs/FLUX_API.md 12.3).  ``self.import_report`` lists
+        what the draft did not take as given (dropped / coerced / filled) and the digest of the loaded design."""
         if self.generating:
             raise ValueError('Wait for generation to finish before loading a design.')
+        import ds_handoff
+        handoff = None
+        if ds_handoff.is_handoff(source):
+            source, original, handoff = self._handoff_source(source)
+        else:
+            original = source.get('design', source) if isinstance(source, dict) else {}
+            original = original if isinstance(original, dict) else {}
         design = self.validate_imported(source)
         was_suspended = self.suspended
         self.suspended = True
@@ -3025,10 +3398,34 @@ class TransformerApp:
             self.vars['cell'].set(design['cell'])
             self.vars['structure'].set(self._structure_value(design['model'], design.get('structure')))
             self.leg_pins_draft = copy.deepcopy(design.get('leg_pins'))
+            self.requested_style, self.fallback_values = {}, {}
             self._save_body_draft()
         finally:
             self.suspended = was_suspended
         self.invalidate()
+        applied = self.collect_design()
+        model = design['model']
+        self.import_report = ds_handoff.import_report(original, set(self.schema_for(model)),
+                                                      set(self.model_roles(model)), design, applied)
+        # the hand-off travels with this draft into candidate.json / job.json; a plain design file ends it
+        self.ds_handoff = handoff
+        self.ds_handoff_base = copy.deepcopy(applied) if handoff is not None else None
+        # everything DS gave, whatever the model: a later model switch reads the roles / parameters it has
+        self.ds_given_layers = copy.deepcopy(original.get('layers') or {}) if handoff is not None else None
+        self.ds_given_parameters = copy.deepcopy(original.get('parameters') or {}) if handoff is not None else None
+        self.ds_given_model = original.get('model') if handoff is not None else None
+        self.ds_given_leg_pins = copy.deepcopy(original.get('leg_pins')) if handoff is not None else None
+        # the saved drafts of the models as they are when DS's design arrives: immutable (deep copies), so that edits
+        # made later in the session never become the hand-off baseline
+        self.ds_import_drafts = ({m: dict(parameters=copy.deepcopy(d.get('parameters')),
+                                          layers=copy.deepcopy(d.get('layers')) if d.get('provenance') ==
+                                          library_provenance(self.library) else {},
+                                          leg_pins=copy.deepcopy(d.get('leg_pins')))
+                                  for m, d in self.body_drafts.items() if m != model} if handoff is not None else None)
+        if handoff is not None:
+            self.import_report['ds_handoff'] = dict(id=handoff.get('id'), magnet=handoff.get('magnet'),
+                                                    realized_design_sha256=handoff.get('realized_design_sha256'))
+        return self.import_report
 
     def export_design(self):
         design = self.collect_design()
@@ -3055,14 +3452,84 @@ class TransformerApp:
         filename = filedialog.askopenfilename(parent=self.root, title='Load RF layout parameters', initialdir=str(ROOT), filetypes=[('JSON design files', '*.json')])
         if not filename:
             return
+        self.load_design_file(filename)
+
+    def _show_waiting_design(self, data, name):
+        """A design / hand-off file arrived before a library with a PDK is bound: show its parameters in the draft
+        first, then say what is missing.  Layers and the layout are applied when the library is loaded (the file is
+        kept as ``pending_design`` and loaded then)."""
+        import ds_handoff
+        design = data
+        try:
+            if ds_handoff.is_handoff(data):
+                design, _ = ds_handoff.unwrap(data)
+            elif isinstance(data, dict) and isinstance(data.get('design'), dict):
+                design = data['design']
+        except ValueError:
+            design = None
+        params = design.get('parameters') if isinstance(design, dict) else None
+        model = design.get('model') if isinstance(design, dict) else None
+        shown = []
+        if isinstance(params, dict):
+            self._ensure_models()
+            was_suspended = self.suspended
+            self.suspended = True
+            try:
+                try:
+                    if model in self.models and model != self.current_model:
+                        self.switch_model(model, mark_dirty=False)
+                except Exception:                 # noqa: BLE001 - the form stays as it is; the summary below still names it
+                    pass
+                schema = self.schema_for()
+                for key, value in params.items():
+                    if key in schema and key in self.vars:
+                        try:
+                            self.vars[key].set('' if value is None else value)
+                            shown.append(key)
+                        except Exception:         # noqa: BLE001
+                            pass
+            finally:
+                self.suspended = was_suspended
+        missing = []
+        if not self.context or not self.library:
+            missing.append('a design library (Load library)')
+        if not (self.library or {}).get('available'):
+            missing.append('its PDK technology')
+        text = ('Design {}: {} parameter(s) of {} shown in the draft. Missing: {}. Bind them (Load library); layers '
+                'and the layout are applied then.').format(
+            name, len(shown), model or 'the design', ' and '.join(missing) or 'a usable library')
+        self.status.set(text)
+        try:
+            self.render_messages([], [dict(part='library', message='Waiting for ' + ' and '.join(missing), fields=['library'])])
+        except Exception:                          # noqa: BLE001
+            pass
+        self.waiting_design_shown = shown
+
+    def load_design_file(self, filename):
+        """Menu Load JSON and ``app.py --design FILE``: one path (apply_design).  Returns the import report or None."""
         try:
             source = Path(filename)
             if source.stat().st_size > 524288:
                 raise ValueError('The design file exceeds 512 KB.')
-            self.apply_design(json.loads(source.read_text(encoding='utf-8'), parse_constant=reject_constant))
-            self.status.set('Design loaded into the draft. Select Apply Parameters to validate it.')
+            data = json.loads(source.read_text(encoding='utf-8'), parse_constant=reject_constant)
+            if not self.context or not (self.library or {}).get('available'):
+                # no library / technology bound yet: keep the file, apply it once a library is loaded
+                self.pending_design = str(source)
+                self._show_waiting_design(data, source.name)
+                return None
+            report = self.apply_design(data)
+            notice = getattr(self, 'import_notice', '')
+            extra = []
+            if report and report.get('dropped'):
+                extra.append('Not used: ' + ', '.join(report['dropped']) + '.')
+            if report and report.get('coerced'):
+                extra.append('Adjusted: ' + ', '.join(sorted(report['coerced'])) + '.')
+            self.status.set(' '.join([notice] + extra + ['Design loaded into the draft. Select Apply Parameters to '
+                                                         'validate it.']).strip())
+            return report
         except Exception as exc:
             self.status.set('Load failed: ' + str(exc))
+            return None
 
     def render_presets(self, presets):
         names = [preset if isinstance(preset, str) else preset.get('name', '') for preset in presets if isinstance(preset, (str, dict))]
@@ -3123,6 +3590,7 @@ class TransformerApp:
                 return
             emx_page.destroy()
         self._cancel_3d_callbacks()
+        self.cancel_pending_callbacks()
         self.closed = True
         for timer in (getattr(self, '_poll_after', None), self.preview_after, self.redraw_after):
             if timer is not None:
@@ -3158,6 +3626,8 @@ def main(argv=None):
     parser.add_argument('--example', action='store_true', help='Preview the fictional generic technology without EDA tools.')
     parser.add_argument('--technology', metavar='JSON', help='Load an offline user technology profile.')
     parser.add_argument('--context', metavar='JSON', help='Bind the source library and cell from a Virtuoso layout context file.')
+    parser.add_argument('--design', metavar='FILE', help='Load a design file (tfgen.design.v1/v2, minimal JSON or a DS '
+                        'hand-off ds.flux_handoff.v1) into the draft, as Load JSON does; applied once a library is bound.')
     args = parser.parse_args(argv)
     context = None
     if args.context:
@@ -3169,6 +3639,8 @@ def main(argv=None):
     application = TransformerApp(root, launch_context=context, technology_path=args.technology)
     if args.example:
         root.after(180, application.load_example)
+    if args.design:
+        root.after(0, application.load_design_file, args.design)
     root.mainloop()
 
 

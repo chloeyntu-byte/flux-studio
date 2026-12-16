@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import backend
 import emx_adapter
+import geometry
+from structures import structure_options
 import emx_search
 
 _NATIVE_LOCK = threading.Lock()
@@ -96,6 +98,13 @@ def _metrics(summary):
         for key in ('requested_frequency_hz', 'reported_frequency_hz', 'frequency_token', 'frequency_resolution_hz'):
             if key in sample:
                 row[key] = sample[key]
+        if sample.get('untrusted') or sample.get('skipped'):
+            # An ill-conditioned (or singular) open-circuit Z gives no metric at this point: the row
+            # keeps its frequency and the reason, and is not scored.
+            row.update(untrusted=True, cond_open_z=sample.get('cond_open_z'), untrusted_reason=sample.get('skipped') or
+                       'cond_1(I - S) %.3g above %g' % (sample.get('cond_open_z') or 0, emx_adapter.COND_LIMIT))
+            rows.append(row)
+            continue
         windings = sample['windings']
         for name, prefix in (('L', ''), ('P', 'p'), ('S', 's')):
             if name in windings:
@@ -150,6 +159,148 @@ def _snp_name(source, row, port_count):
     return '{}.s{}p'.format('_'.join(pieces), port_count)
 
 
+_PUBLIC_FIELD_KEYS = ('name', 'label', 'unit', 'type', 'part', 'min', 'max', 'minimum', 'maximum', 'step',
+                      'value_step', 'grid_origin', 'options', 'choices', 'optional', 'integer', 'default')
+_ROLE_BY_LABEL = {'L1': 'P', 'L2': 'N', 'CTAP': 'CT', 'TAP': 'CT'}
+
+
+def _field_kind(field):
+    kind = str(field.get('type') or ('enum' if field.get('options') or field.get('choices') else 'float')).lower()
+    return {'bool': 'boolean', 'number': 'float', 'integer': 'int', 'choice': 'enum', 'select': 'enum'}.get(kind, kind)
+
+
+def parameter_schema(fields):
+    """Public parameter descriptors (source['fields'] without drafts or private context)."""
+    result = []
+    for field in fields or []:
+        if not isinstance(field, dict) or not isinstance(field.get('name'), str):
+            continue
+        entry = {key: copy.deepcopy(field[key]) for key in _PUBLIC_FIELD_KEYS if key in field}
+        entry['type'] = _field_kind(field)
+        if field['name'].startswith('layers.'):
+            entry.setdefault('part', 'layers')
+        result.append(entry)
+    return result
+
+
+def _design_fields(fields):
+    return [f for f in fields or [] if isinstance(f, dict) and isinstance(f.get('name'), str)
+            and f['name'] != 'structure' and not f['name'].startswith('layers.') and f.get('part') != 'layers']
+
+
+def _tap_names(fields):
+    return [f['name'] for f in _design_fields(fields) if _field_kind(f) == 'boolean' and f['name'].endswith('center_tap')]
+
+
+def complete_parameters(design, fields):
+    """Write every design parameter explicitly; absent shield switches mean ON (geometry.shielding_state)."""
+    parameters = design.setdefault('parameters', {})
+    if not isinstance(parameters, dict):
+        return design
+    for field in _design_fields(fields):
+        name = field['name']
+        if name in parameters:
+            continue
+        if name in ('pgs_enabled', 'ring_enabled'):
+            parameters[name] = True
+        elif _field_kind(field) == 'boolean':
+            parameters[name] = field.get('current', field.get('default', False)) is True
+        elif 'current' in field:
+            parameters[name] = copy.deepcopy(field['current'])
+        elif 'default' in field:
+            parameters[name] = copy.deepcopy(field['default'])
+    for name in ('pgs_enabled', 'ring_enabled'):
+        parameters.setdefault(name, True)
+    for name in ['center_tap'] + _tap_names(fields):
+        if name in parameters and not isinstance(parameters[name], bool):
+            continue
+        parameters[name] = parameters.get(name) is True
+    return design
+
+
+def design_options(parameters, fields=None):
+    """Effective PGS / ring / TAP switches (R3); every boolean *center_tap parameter is reported."""
+    parameters = parameters or {}
+    pgs, ring, linked = geometry.shielding_state(parameters)
+    options = dict(pgs=pgs, ring=ring, center_tap=parameters.get('center_tap', False) is True, pgs_connect_ring=linked)
+    names = set(_tap_names(fields)) | {k for k, v in parameters.items() if k.endswith('center_tap') and isinstance(v, bool)}
+    for name in sorted(names):
+        options[name] = parameters.get(name, False) is True
+    return options
+
+
+def port_role(label):
+    base = str(label).split(':')[0]
+    return _ROLE_BY_LABEL.get(base, base)
+
+
+def snp_port_order(ports):
+    """File-order labels of the Touchstone: driven definitions in included order (TAP included)."""
+    ports = ports or {}
+    definitions = ports.get('definitions')
+    if isinstance(definitions, list) and definitions:
+        included = ports.get('included')
+        by_solver = {d.get('solver_name'): d for d in definitions if isinstance(d, dict)}
+        if isinstance(included, list) and included and all(name in by_solver for name in included):
+            chosen = [by_solver[name] for name in included]
+        else:
+            chosen = [d for d in definitions if isinstance(d, dict) and d.get('driven', True)]
+        return [str(d.get('label') or d.get('pin')) for d in chosen]
+    return [str(name) for name in ports.get('signals') or []]
+
+
+def guess_process(technology):
+    """Process key for the model-pack launcher: FLUX_FMP_PROCESS (no built-in guess in this edition)."""
+    import os
+    return os.environ.get('FLUX_FMP_PROCESS') or None
+
+
+def classify_failure(stage, message='', errors=None):
+    """R7: {stage, code} for a failed/rejected/cancelled candidate."""
+    if isinstance(errors, list):
+        for error in errors:
+            if isinstance(error, dict) and isinstance(error.get('code'), str) and error['code']:
+                return dict(stage=stage, code=error['code'])
+    text = str(message or '').lower()
+    for needle, code in (('cancel', 'cancelled'), ('timed out', 'timeout'), ('timeout', 'timeout'),
+                         ('touchstone', 'snp_invalid'), ('permission', 'permission'), ('not writable', 'permission'),
+                         ('already exists', 'cell_exists'), ('license', 'license')):
+        if needle in text:
+            return dict(stage=stage, code=code)
+    default = {'preview': 'layout_invalid', 'generate': 'generation_failed', 'export': 'export_failed',
+               'solver': 'solver_failed'}.get(stage, 'failed')
+    return dict(stage=stage, code=default)
+
+
+def _manifest(rows, meta=None):
+    meta = meta or {}
+    reserved = ['file', 'id', 'model', 'structure', 'ports', 'port_roles', 'technology', 'library', 'layers',
+                'options', 'structure_options', 'snp_sha256']
+    records = []
+    for row in rows:
+        if row.get('status') != 'completed' or not row.get('snp_path'):
+            continue
+        design = row.get('design') or {}
+        network = row.get('network') or {}
+        record = dict(file=Path(row['snp_path']).name, id=row.get('id'), model=design.get('model'),
+                      structure=design.get('structure'))
+        for name, value in (design.get('parameters') or {}).items():
+            if name not in reserved:
+                record[name] = copy.deepcopy(value)
+        record.update(ports=list(network.get('snp_port_order') or snp_port_order(network.get('ports'))),
+                      port_roles=list(network.get('snp_port_roles') or []),
+                      technology=row.get('technology'), library=row.get('library') or design.get('library'),
+                      layers=copy.deepcopy(design.get('layers') or {}),
+                      options=copy.deepcopy(row.get('options') or design_options(design.get('parameters'))),
+                      structure_options=copy.deepcopy(row.get('structure_options') or
+                                                      structure_options(design.get('model'), design.get('parameters'))),
+                      snp_sha256=network.get('snp_sha256'))
+        records.append(record)
+    return dict(schema='flux.emx.manifest.v1', run_id=meta.get('run_id'), units={'length': 'um'},
+                technology=meta.get('technology'), library=meta.get('library'), model=meta.get('model'),
+                reserved_keys=reserved, records=records)
+
+
 class Campaign:
     def __init__(self, source, config):
         self.source = copy.deepcopy(source)
@@ -180,8 +331,9 @@ class Campaign:
         frequencies = self.emx.get('frequencies_hz', [])
         if not isinstance(frequencies, (list, tuple)) or not frequencies:
             raise ValueError('Provide at least one EMX frequency.')
-        if any(isinstance(f, bool) or not isinstance(f, (float, int)) or not math.isfinite(f) or f <= 0 for f in frequencies):
-            raise ValueError('EMX frequencies must be finite and positive.')
+        if (any(isinstance(f, bool) or not isinstance(f, (float, int)) or not math.isfinite(f) or f < 0 for f in frequencies)
+                or all(f == 0 for f in frequencies)):
+            raise ValueError('EMX frequencies must be finite and non-negative (0 Hz allowed), with at least one positive value.')
         if len(frequencies) > 256:
             raise ValueError('At most 256 EMX frequencies are supported.')
         for spec in self.config.get('objectives', []) + self.config.get('constraints', []):
@@ -295,19 +447,110 @@ class Campaign:
         finally:
             os.close(descriptor)
         self.output_dir = str(directory)
+        self._campaign_meta = self._campaign_metadata()
+        self._write_campaign()
+
+    def _campaign_metadata(self):
         public_config = copy.deepcopy(self.config)
         public_config['emx'] = {k: v for k, v in self.emx.items() if k != 'environment'}
-        _atomic(directory / 'campaign.json', dict(schema='flux.emx.campaign.v1', run_id=self.run_id,
-                identity=self.source['identity'], design=self.source['design'], config=public_config,
-                effective_settings=self.settings, warnings=self._preflight_warnings,
-                metric_definition='Differential winding impedance with other signals open; L in nH, Q dimensionless, k signed.'))
+        identity = self.source.get('identity') or {}
+        library = self.source.get('library') if isinstance(self.source.get('library'), dict) else {}
+        tech = library.get('_tech') if isinstance(library.get('_tech'), dict) else {}
+        layers = tech.get('layers') or library.get('layers') or []
+        stack = [item.get('name') for item in sorted((x for x in layers if isinstance(x, dict) and x.get('name')),
+                                                       key=lambda x: (x.get('order') is None, x.get('order') or 0))]
+        process_file = self.emx.get('process_file') or self.settings.get('process_file') or None
+        process = dict(id=guess_process(identity.get('technology')), technology=identity.get('technology'),
+                       library=identity.get('library') or (self.source.get('design') or {}).get('library'),
+                       emx_proc=process_file, proc_sha256=None, layer_stack=stack)
+        axes = []
+        for dimension, axis in enumerate(getattr(self.space, '_axes', [])):
+            for name, values in axis:
+                axes.append(dict(name=name, values=copy.deepcopy(values), dimension=dimension, count=len(values)))
+        space = dict(mode=self.config.get('mode', 'sweep'), axes=axes, dimensions=self.space.dimensions,
+                     size=self.space.size)
+        return dict(schema='flux.emx.campaign.v1', metadata_version=2, run_id=self.run_id,
+                    identity=identity, design=self.source['design'], config=public_config,
+                    structure_options=structure_options((self.source.get('design') or {}).get('model'),
+                                                        (self.source.get('design') or {}).get('parameters')),
+                    effective_settings=self.settings, warnings=self._preflight_warnings,
+                    parameter_schema=parameter_schema(self.source.get('fields')), units={'length': 'um'},
+                    process=process, space=space,
+                    metric_definition='Differential winding impedance with other signals open; L in nH, Q dimensionless, k signed.')
+
+    def _write_campaign(self):
+        meta = getattr(self, '_campaign_meta', None)
+        if meta and self.output_dir:
+            _atomic(Path(self.output_dir) / 'campaign.json', meta)
+
+    def _note_process(self, job):
+        meta = getattr(self, '_campaign_meta', None)
+        proc = ((job or {}).get('inputs') or {}).get('process_file') or {}
+        if not meta or not proc.get('path') or meta['process'].get('proc_sha256'):
+            return
+        meta['process'].update(emx_proc=proc['path'], proc_sha256=proc.get('sha256'))
+        try:
+            self._write_campaign()
+        except OSError:
+            pass
+
+    def _finalize_row(self, row):
+        """Fitting metadata (R3/R4/R5/R7) for every row, whatever produced it."""
+        identity = self.source.get('identity') or {}
+        design = row.get('design') if isinstance(row.get('design'), dict) else None
+        row.setdefault('technology', (row.get('source') or {}).get('technology') or identity.get('technology'))
+        row.setdefault('library', (design or {}).get('library') or identity.get('library'))
+        if design is not None:
+            complete_parameters(design, self.source.get('fields'))
+            row['options'] = design_options(design.get('parameters'), self.source.get('fields'))
+            measured = (((row.get('geometry') or {}).get('metrics') or {}).get('symmetry_measured')
+                        if isinstance(row.get('geometry'), dict) else None)
+            row['structure_options'] = structure_options(design.get('model'), design.get('parameters'), measured)
+        network = row.get('network')
+        if isinstance(network, dict) and network.get('ports') and 'snp_port_order' not in network:
+            network['snp_port_order'] = snp_port_order(network['ports'])
+            network['snp_port_roles'] = [port_role(label) for label in network['snp_port_order']]
+        if row.get('status') == 'completed':
+            row['failure'] = None
+        elif not row.get('failure'):
+            stage = 'solver' if row.get('job_dir') else 'preview'
+            row['failure'] = classify_failure(stage, row.get('error') or row.get('status'), row.get('errors'))
+        return row
+
+    def _cleanup_job_dir(self, row):
+        """R9: config.cleanup_intermediates removes a successful candidate's job folder (results/ keeps the SNP)."""
+        if not self.config.get('cleanup_intermediates') or row.get('status') != 'completed' or not row.get('job_dir'):
+            return
+        if row.get('retention', {}).get('state') not in ('deleted', 'not_created', None):
+            return  # keep native receipts while a cell cleanup handle is outstanding
+        job_dir = Path(row['job_dir'])
+        try:
+            if job_dir.parent.resolve() != Path(self.output_dir).resolve() or job_dir.name != row['id'] or job_dir.is_symlink():
+                return
+            if job_dir.is_dir():
+                shutil.rmtree(str(job_dir))
+        except OSError as exc:
+            row['warnings'] = _merge_warnings(row.get('warnings'), ['Could not remove intermediates: ' + str(exc)])
+            return
+        row['intermediates'] = 'removed'
+        if row.get('log_path') and str(row['log_path']).startswith(str(job_dir) + os.sep):
+            row['log_path'] = None
+
+    def _save_manifest(self):
+        identity = self.source.get('identity') or {}
+        meta = dict(run_id=self.run_id, technology=identity.get('technology'),
+                    library=identity.get('library') or (self.source.get('design') or {}).get('library'),
+                    model=(self.source.get('design') or {}).get('model'))
+        results = Path(self.output_dir) / 'results'
+        if results.is_dir():
+            _atomic(results / 'manifest.json', _manifest(self.rows, meta))
 
     def _save(self):
         directory = Path(self.output_dir)
         _atomic(directory / 'index.json', self.rows)
         temp = directory / ('index.csv.tmp-' + uuid.uuid4().hex)
         with temp.open('x', newline='', encoding='utf-8') as out:
-            fields = ['id', 'index', 'generation', 'status', 'values', 'source', 'job_dir', 'log_path', 'snp_path', 'metrics', 'objectives', 'objective_values', 'violation', 'feasible', 'error', 'errors', 'network', 'retention']
+            fields = ['id', 'index', 'generation', 'status', 'values', 'source', 'job_dir', 'log_path', 'snp_path', 'metrics', 'objectives', 'objective_values', 'violation', 'feasible', 'error', 'errors', 'network', 'retention', 'technology', 'library', 'options', 'structure_options', 'failure', 'geometry']
             writer = csv.DictWriter(out, fieldnames=fields, extrasaction='ignore')
             writer.writeheader()
             for row in self.rows:
@@ -325,23 +568,59 @@ class Campaign:
                    objectives=[], objective_values=[], violation=None, feasible=False, warnings=[], error=None, errors=[], elapsed_seconds=0,
                    retention={'state': 'not_created'})
         job = None
+        stage = 'preview'
         try:
             if self.cancel_event.is_set():
                 row['status'] = 'cancelled'
                 return row, None, started
-            design = emx_search.apply_values(self.source['design'], values)
+            design = complete_parameters(emx_search.apply_values(self.source['design'], values), self.source.get('fields'))
+            # Record the metals this candidate actually uses (a filled-in TAP
+            # metal follows the candidate's own turns and TAP switches).
+            design = backend.resolve_candidate_layers(design, self.source, values)
             design['cell'] = 'F_{}_{}'.format(_slug(design.get('model', 'device'), 32), identifier)
             row['design'] = design
+            handoff = None
+            if self.source.get('ds_handoff') is not None:
+                # DS hand-off (docs/FLUX_API.md 12.3): carried unchanged, completed with this candidate's digest; kept
+                # out of the design the generator sees (no effect on geometry or its hashes)
+                import ds_handoff
+                baseline = None
+                if self.source.get('ds_given_parameters') is not None:
+                    try:
+                        baseline = ds_handoff.baseline_design(
+                            backend._frozen_entry(self.source, design.get('library')), design.get('model'),
+                            design.get('parameters'), self.source.get('ds_given_model'),
+                            self.source.get('ds_given_parameters'), self.source.get('ds_given_layers'),
+                            self.source.get('ds_given_leg_pins'),
+                            self.source.get('ds_switch_draft'),
+                            (self.source.get('design') or {}).get('parameters'))
+                    except ValueError:
+                        baseline = None
+                handoff = ds_handoff.record(self.source['ds_handoff'], self.source.get('ds_handoff_base'), design,
+                                            self.source.get('ds_given_layers'),
+                                            self.source.get('ds_given_parameters'), baseline,
+                                            self.source.get('ds_given_model'), self.source.get('ds_given_leg_pins'))
+                row['design'] = dict(design, ds_handoff=handoff)
             self._event('state', stage='preview', message='{}: validating layout'.format(identifier))
             preview = backend.preview_in_context(design, self.source)
             row['warnings'] = _merge_warnings(row['warnings'], preview.get('warnings'))
+            extent = ((preview.get('geometry') or {}).get('metrics') or {}).get('body_extent')
+            if isinstance(extent, (int, float)) and not isinstance(extent, bool) and math.isfinite(extent):
+                # Coil outer half-width (um); lets fitters express PGS/ring sizes as gaps.
+                row['geometry'] = {'metrics': {'body_extent': float(extent)}}
+            measured = (((preview.get('geometry') or {}).get('metrics') or {}).get('symmetry') or {}).get('measured')
+            if measured:
+                # Symmetry of the drawn candidate (structure_options.symmetry).
+                row.setdefault('geometry', {}).setdefault('metrics', {})['symmetry_measured'] = measured
             if not preview.get('ok'):
                 row['errors'] = copy.deepcopy(preview.get('errors', []))
                 row['error'] = 'Layout validation failed: ' + str(preview.get('errors', []))
+                row['failure'] = classify_failure('preview', row['error'], row['errors'])
                 return row, None, started
             if self.cancel_event.is_set():
                 row['status'] = 'cancelled'
                 return row, None, started
+            stage = 'generate'
             self._event('state', stage='generate', message='{}: generating and verifying layout'.format(identifier))
             row['retention'] = dict(state='generation_in_progress', library=design.get('library'), cell=design['cell'])
             generated = backend.generate_in_context(design, self.source)
@@ -350,6 +629,7 @@ class Campaign:
                 row['retention']['state'] = 'generation_unverified'
                 row['errors'] = copy.deepcopy(generated.get('errors', []))
                 row['error'] = 'Layout generation failed: ' + str(generated.get('errors', []))
+                row['failure'] = classify_failure('generate', row['error'], row['errors'])
                 row['log_path'] = generated.get('run_dir')
                 return row, None, started
             row['source'] = dict(self.source['identity'], cell=design['cell'], view='layout')
@@ -365,9 +645,13 @@ class Campaign:
             if self.cancel_event.is_set():
                 row['status'] = 'cancelled'
                 return row, None, started
+            stage = 'export'
             self._event('state', stage='export', message='{}: verifying source and exporting layout'.format(identifier))
             job_dir = Path(self.output_dir) / identifier
             job = backend.prepare_emx_job(generated, overrides=self.emx, run_dir=job_dir, source_context=self.source)
+            if handoff is not None:
+                job['inputs']['ds_handoff'] = copy.deepcopy(handoff)
+            self._note_process(job)
             job['metric_specs'] = emx_search.metric_specs(self.config.get('objectives', []), self.config.get('constraints', []))
             row['source'] = {k: job['source'][k] for k in ('library', 'cell', 'view', 'technology', 'workspace', 'cds_lib', 'library_path')}
             row['job_dir'] = str(job_dir)
@@ -377,6 +661,7 @@ class Campaign:
         except Exception as exc:
             row['status'] = 'cancelled' if self.cancel_event.is_set() else 'failed'
             row['error'] = str(exc)
+            row['failure'] = classify_failure(stage, 'cancelled' if row['status'] == 'cancelled' else str(exc))
             if row.get('retention', {}).get('state') == 'generation_in_progress':
                 row['retention']['state'] = 'generation_unverified'
                 row['retention']['error'] = 'Generation did not return a verified write receipt; inspect the cell and native logs.'
@@ -407,7 +692,9 @@ class Campaign:
             import hashlib
             with destination.open('rb') as stream:
                 snp_hash = hashlib.sha256(stream.read()).hexdigest()
-            row['network'] = dict(ports=copy.deepcopy(job['ports']), frequencies_hz=copy.deepcopy(job['frequencies_hz']), snp_sha256=snp_hash)
+            order = snp_port_order(job['ports'])
+            row['network'] = dict(ports=copy.deepcopy(job['ports']), frequencies_hz=copy.deepcopy(job['frequencies_hz']), snp_sha256=snp_hash,
+                                  snp_port_order=order, snp_port_roles=[port_role(label) for label in order])
             if self.config.get('objectives') or self.config.get('constraints'):
                 evaluation = emx_search.evaluate_response(row['metrics'], self.config.get('objectives', []), self.config.get('constraints', []))
                 row.update(evaluation)
@@ -421,6 +708,7 @@ class Campaign:
         except Exception as exc:
             row['status'] = 'cancelled' if self.cancel_event.is_set() else 'failed'
             row['error'] = str(exc)
+            row['failure'] = classify_failure('solver', 'cancelled' if row['status'] == 'cancelled' else str(exc))
         finally:
             stages = job.get('stages', [])
             if stages:
@@ -515,6 +803,7 @@ class Campaign:
                     for row, future in pending:
                         if future is not None:
                             row = future.result()
+                        self._finalize_row(row)
                         # Persist the SNP contract and retry handle before native deletion.
                         _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), row)
                         retention = row.get('retention', {})
@@ -528,10 +817,13 @@ class Campaign:
                                 retention['error'] = str(exc)
                                 row['warnings'].append('Cell cleanup failed; retry handle retained: ' + str(exc))
                         self._record_failure(row)
+                        self._cleanup_job_dir(row)
                         self.rows.append(row)
                         batch_rows.append(row)
                         _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), row)
                         self._save()
+                        if row.get('status') == 'completed':
+                            self._save_manifest()
                         self._event('candidate', row=copy.deepcopy(row))
                         self._event('progress', completed=len(self.rows), total=total_visible, total_expected=str(total_expected), generation=generation)
                     if optimizer is not None and not self.cancel_event.is_set():
@@ -541,6 +833,10 @@ class Campaign:
             status = ('cancelled' if self.cancel_event.is_set() else
                       'failed' if not any(r['status'] == 'completed' for r in self.rows) else
                       'partial' if any(r['status'] != 'completed' for r in self.rows) else 'completed')
+            try:
+                self._save_manifest()
+            except (OSError, ValueError) as exc:
+                self._event('log', message='Could not write results/manifest.json: ' + str(exc))
             successful = [dict(r, ok=True) for r in self.rows if r['status'] == 'completed']
             frontier = emx_search.pareto(successful) if self.config.get('objectives') else []
             counts = _counts(self.rows)

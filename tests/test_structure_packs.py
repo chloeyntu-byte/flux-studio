@@ -209,7 +209,7 @@ class ExamplePackTests(PackTestCase):
         for attribute in ('api_version', 'build_builtin', 'builtin_definitions', 'geometry', 'pack_path',
                           'register_model', 'screen_parameters', 'technology'):
             self.assertIn(attribute, names.split(','))
-        self.assertEqual(tail, '1|probe.py')
+        self.assertEqual(tail, '2|probe.py')
 
 
 class VariantContractTests(PackTestCase):

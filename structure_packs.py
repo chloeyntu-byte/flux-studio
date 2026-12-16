@@ -25,14 +25,30 @@ import sys
 import threading
 import traceback
 
-API_VERSION = 1
+API_VERSION = 2
+SUPPORTED_API_VERSIONS = (1, 2)
 PACK_DIR = Path(__file__).resolve().parent / 'packs'
 _LOCK = threading.RLock()
 _STATE = {'loaded': False, 'packs': []}
 
 
+# Module attributes and sys.modules entries added by packs (API 2), so reset() can take them back.
+_EXTENSIONS = []   # (module, name, previous value or _MISSING)
+_MODULES = []      # names added to sys.modules
+_MISSING = object()
+
+
 class PackAPI(object):
-    """The object handed to a pack's ``register(flux)``."""
+    """The object handed to a pack's ``register(flux)``.
+
+    API 1: ``register_model(definition, builder)`` -- a complete model with its own builder
+    (``builder(parameters, layers, technology, variant)``).
+    API 2 adds ``register_structure(definition, builder, registry=None)`` -- a structure drawn after the shared
+    parameter screening and TAP-lead resolution (``builder(result, layers, technology, model)``), optionally with
+    its passive-class registry data -- plus ``extend(module, names)`` and ``provide_module(name, module)`` for
+    names that existing callers look up on core modules, and ``register_rules(model, rules)`` for the structure
+    rules the core dispatches to (structure_rules.py).
+    """
     api_version = API_VERSION
 
     def __init__(self, path):
@@ -52,6 +68,34 @@ class PackAPI(object):
     def register_model(self, definition, builder):
         self._backend.register_model(definition, builder)
         self.registered.append(definition['id'])
+
+    def register_structure(self, definition, builder, registry=None):
+        import passive_registry
+        import structures
+        self._backend._validate_definition(definition)
+        structures.register_structure(definition, builder)
+        self.registered.append(definition['id'])
+        if registry is not None:
+            passive_registry.register_structure_data(definition['id'], registry)
+
+    def register_rules(self, model, rules):
+        import structure_rules
+        if model not in self.registered:
+            raise ValueError('Register the structure %r before its rules.' % (model,))
+        structure_rules.register(model, rules)
+
+    def extend(self, module, names):
+        target = sys.modules.get(module) or importlib.import_module(module)
+        for name, value in names.items():
+            if hasattr(target, name):
+                continue          # an earlier pack (or the core) already provides it
+            _EXTENSIONS.append((target, name))
+            setattr(target, name, value)
+
+    def provide_module(self, name, module):
+        if name not in sys.modules:
+            sys.modules[name] = module
+            _MODULES.append(name)
 
 
 def search_paths(environ=None):
@@ -136,8 +180,8 @@ def load_pack(path):
         spec.loader.exec_module(module)
         entry['name'] = str(getattr(module, 'PACK_NAME', entry['name']))
         entry['version'] = getattr(module, 'PACK_VERSION', None)
-        required = getattr(module, 'FLUX_PACK_API', API_VERSION)
-        if required != API_VERSION:
+        required = getattr(module, 'FLUX_PACK_API', 1)
+        if required not in SUPPORTED_API_VERSIONS:
             raise ImportError('Pack needs structure-pack API %r; this Flux provides %r.' % (required, API_VERSION))
         register = getattr(module, 'register', None)
         if not callable(register):
@@ -149,13 +193,24 @@ def load_pack(path):
         entry['models'] = list(api.registered)
     except Exception as exc:
         for model in (api.registered if api else []):
-            backend.unregister_model(model)
+            _unregister(model)
         sys.modules.pop(name, None)
         entry['error_detail'] = '%s: %s' % (type(exc).__name__, exc)
         entry['error'] = _public_error(entry['error_detail'])
         entry['traceback'] = traceback.format_exc(limit=4)
         entry['models'] = []
     return entry
+
+
+def _unregister(model):
+    import backend
+    import passive_registry
+    import structure_rules
+    import structures
+    structure_rules.unregister(model)
+    backend.unregister_model(model)
+    structures.unregister_structure(model)
+    passive_registry.unregister_structure_data(model)
 
 
 def ensure_loaded(environ=None):
@@ -186,6 +241,12 @@ def reset():
     with _LOCK:
         for entry in _STATE['packs']:
             for model in entry.get('models', []):
-                backend.unregister_model(model)
+                _unregister(model)
+        while _EXTENSIONS:
+            target, name = _EXTENSIONS.pop()
+            if hasattr(target, name):
+                delattr(target, name)
+        while _MODULES:
+            sys.modules.pop(_MODULES.pop(), None)
         _STATE['packs'] = []
         _STATE['loaded'] = False

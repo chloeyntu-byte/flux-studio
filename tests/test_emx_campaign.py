@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import emx_adapter
 import emx_campaign
+from native_access import native_tempdir
 
 
 class SettingsTests(unittest.TestCase):
@@ -340,7 +341,7 @@ class CampaignTests(unittest.TestCase):
             user = pwd.getpwnam('nobody')
         except KeyError:
             self.skipTest('native test account unavailable')
-        with tempfile.TemporaryDirectory() as tmp:
+        with native_tempdir(self) as tmp:
             Path(tmp).chmod(0o700)
             os.chown(tmp, user.pw_uid, user.pw_gid)
             source = dict(fields=[], design={}, identity={'library': 'L'}, runtime={'user': user.pw_name})
@@ -381,7 +382,7 @@ class CampaignTests(unittest.TestCase):
         if os.geteuid() != 0: self.skipTest('requires root and native test user')
         try: user = pwd.getpwnam('nobody')
         except KeyError: self.skipTest('native test account unavailable')
-        with tempfile.TemporaryDirectory() as tmp:
+        with native_tempdir(self) as tmp:
             os.chown(tmp, user.pw_uid, user.pw_gid); os.chmod(tmp, 0o700)
             source = dict(fields=[], design={}, identity={}, runtime={'user':user.pw_name})
             out = Path(tmp) / 'new' / 'deep' / 'campaign'

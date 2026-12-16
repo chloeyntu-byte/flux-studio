@@ -22,7 +22,7 @@ _ROLE_COLORS = (
     ('ground_route', '#849ee0'),
 )
 _MODEL_NAMES = {
-    'transformer_implicit': 'Implicit coplanar transformer',
+    'transformer_implicit': 'Coplanar transformer (same-side paired 1:1)',  # former id in old campaigns
     'coplanar_transformer': 'Coplanar transformer',
     'stacked_transformer': 'Stacked transformer',
     'octagonal_inductor': 'Octagonal inductor',
@@ -86,6 +86,7 @@ def index_legacy_receipts(rows, cancel_event=None):
     export. The match does not depend on which library is currently open.
     """
     wanted = {}
+    workspaces = []
     for row in rows:
         _check_cancel(cancel_event)
         if (row.get('retention') or {}).get('handle') or not row.get('job_dir'):
@@ -102,15 +103,23 @@ def index_legacy_receipts(rows, cancel_event=None):
                     or not isinstance(digest, str) or not _SHA256.fullmatch(digest)):
                 continue
             wanted.setdefault(identity + (digest,), []).append(str(row['id']))
+            for source in (candidate_source, job_source):       # job.json also names the workspace of its job
+                if isinstance(source.get('workspace'), str) and source['workspace']:
+                    workspaces.append(source['workspace'])
         except (OSError, ValueError, TypeError, KeyError):
             continue
     if not wanted:
         return {}
     indexed = {}
-    runtime = ROOT / 'runtime'
-    if runtime.is_symlink() or not runtime.is_dir():
-        return indexed
-    for directory in runtime.iterdir():
+    # Job folders live in the workspace's <application>_runtime/jobs; older ones in the application's own runtime.
+    roots = [ROOT / 'runtime']
+    for workspace in workspaces:
+        roots.append(Path(workspace) / (ROOT.name + '_runtime') / 'jobs')
+    directories = []
+    for runtime in dict.fromkeys(roots):
+        if not runtime.is_symlink() and runtime.is_dir():
+            directories.extend(runtime.iterdir())
+    for directory in directories:
         _check_cancel(cancel_event)
         if not _GENERATION_DIR.fullmatch(directory.name) or directory.is_symlink():
             continue

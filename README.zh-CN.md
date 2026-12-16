@@ -16,15 +16,17 @@
 - 在 2D 编辑器旁边用 **3D** 查看已应用的版图（可选，依赖 [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)）。
 - 使用用户 technology JSON 离线生成几何；原生模式读取用户 OA 设计库实际附着的技术。
 - 配置 EMX、扫描类型化参数、多目标优化，查看候选表、热图、曲面及保留的 SNP 结果。
+- 不开界面也能用：`flux_api` / `flux_cli.py` 提供结构目录、检查、生成、引脚间距范围、离线草图和外部界面用的表单规则；Passive_TOP 把多个磁性器件装配进一个单元并做一次多端口 EMX；真实金属连通性检查（`magconn`）和 N 端口结果的无源性/因果性检查（`nport_checks`）。
+- 接收其他工具的设计：`app.py --design FILE` 载入设计文件或 `ds.flux_handoff.v1` 交接包；`flux_api.design_digest` 让双方对同一几何算出同一摘要，每个 EMX 候选都记录交接信息和实际生成设计的摘要。迁移到其他机器或以 root 运行，见 [docs/PORTABILITY.md](docs/PORTABILITY.md)。
 - 从选中结果打开内置 **SNPFit Studio**，也可单独启动，用明确的 RLC(K) 电路拟合 Touchstone 数据，导出数值结果与 SPICE 模型。
 
 ## 内置结构与结构包
 
-开源版只内置**一种**结构：对称**差分电感**（可选中心抽头）。Flux 用过的其他电感/变压器结构，即隐式共面变压器（直连与交叉引线）、单端八边形电感、共面变压器、叠层变压器，每一种都是**独立的结构包**，不随本仓库提供。如需使用，请通过 [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues) 联系维护者。也可以自己编写结构包，见下文[结构包](#结构包)。
+开源版只内置**一种**结构：对称**差分电感**（可选中心抽头）。Flux 用过的其他电感/变压器结构，即单端**八边形电感**、**共面变压器**（含原隐式 1:1 直连与交叉引线）、**叠层变压器**，每一种都是**独立的结构包**，不随本仓库提供。如需使用，请通过 [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues) 联系维护者。也可以自己编写结构包，见下文[结构包](#结构包)。
 
 ![结构一览：内置差分电感与五种结构包版图](docs/screenshots/flux-structures.png)
 
-*左上为内置差分电感。其余均为**结构包**（不随仓库提供）：隐式共面 1:1 直连引线与交叉引线、带抽头八边形电感、共面变压器、叠层变压器。*
+*左上为内置差分电感。其余均为**结构包**（不随仓库提供）：共面 1:1 直连/交叉引线与共面变压器（共面变压器包）、带抽头八边形电感（八边形电感包）、叠层变压器（叠层变压器包）。*
 
 ![同一组结构的 3D 预览](docs/screenshots/flux-structures-3d.png)
 
@@ -221,6 +223,8 @@ SNPFit 原生设置接收工作区、库/cell、现有库路径、Virtuoso、Oce
 ## 面向 agent 的 CLI
 
 ```sh
+python3 -B flux_cli.py catalog --json
+python3 -B flux_cli.py check --json --design design.json
 python3 -B flux_cli.py models
 python3 -B flux_cli.py packs
 python3 -B flux_cli.py preview --technology examples/generic_technology.json \
@@ -239,7 +243,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 506 项测试，SNPFit 164 项（3 项跳过）。
+复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 822 项通过、9 项跳过（7 项需要第二个原生账户，2 项记录 v1.3 旧文件迁移的变化）；SNPFit 161 项通过、3 项跳过。
 
 ## 限制
 

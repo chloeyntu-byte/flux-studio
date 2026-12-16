@@ -9,14 +9,22 @@ import threading
 
 import geometry
 import leg_pins
-from cadence import ROOT, NAME, write_cell
-from structures import MODEL_DEFINITIONS, generate_model
-from technology import load_technology, drawing_grid, missing_rule_warnings
+import structure_rules
+from structures import (MODEL_DEFINITIONS, generate_model, apply_import_defaults, tap_layer_required, role_required,
+                        migrate_design, inferred_values, field_applies, pack_required, LEGACY_MODEL)
+from technology import load_technology, drawing_grid, missing_rule_warnings, NAME
+
+# cadence (OA writer / Virtuoso runner) is imported on first native use only: the offline API stays free of it.
+ROOT = Path(__file__).resolve().parent          # = cadence.ROOT
+
+
+def write_cell(*args, **kwargs):
+    from cadence import write_cell as native_write_cell
+    return native_write_cell(*args, **kwargs)
 
 DEFAULT_MODEL = 'differential_inductor'
-# Design files written before model ids existed always describe this model,
-# which is now supplied by a structure pack rather than built in.
-LEGACY_MODEL = 'transformer_implicit'
+# LEGACY_MODEL (structures): design files written before model ids existed always describe this model, which is
+# now supplied by a structure pack rather than built in.
 EXTRA_MODELS = []
 MODEL_BUILDERS = {}
 LIBRARIES = {}
@@ -28,6 +36,8 @@ GENERATE_LOCK = threading.Lock()
 PRESET_LOCK = threading.Lock()
 PRESETS = ROOT / 'presets'
 SHARED_ROLES = ['pgs', 'ring', 'ground_route']
+SHARED_KEYS = ['pgs_enabled', 'ring_enabled', 'pgs_extent', 'pgs_width', 'pgs_spacing', 'pgs_spine_width', 'pgs_shape',
+               'ring_extent', 'ring_width', 'ring_shape', 'pgs_connect_ring', 'ground_route_width']
 SOURCE_PROVENANCE_FIELDS = ('schema', 'library', 'cell', 'view', 'workspace',
                             'cds_lib', 'library_path', 'view_path', 'technology')
 
@@ -137,27 +147,256 @@ def unregister_model(model):
     MODEL_BUILDERS.pop(model, None)
 
 
+def contract_stack(tech):
+    """Metal names bottom -> top, aligned so that index -2 is the contract anchor (the thick inductor metal).
+
+    Flux writes structure metals relative to the top of the stack (-1 = the top metal, -2 = the one below).
+    A technology with ``contract_anchor`` (a stack with nothing above its thick metal) is aligned to the same
+    convention: the metals above the anchor are cut to one and a missing one is ``None`` (that role is unavailable).
+    Without ``contract_anchor`` the plain ordered stack is returned (unchanged behaviour).
+    """
+    names = [item['name'] for item in sorted(tech['layers'], key=lambda item: item.get('order', 0))]
+    anchor = tech.get('contract_anchor')
+    if not anchor or anchor not in names:
+        return names
+    index = names.index(anchor)
+    return names[:index + 1] + (names[index + 1:index + 2] or [None])
+
+
 def layer_defaults(tech, model=DEFAULT_MODEL):
+    if tech.get('contract_anchor'):
+        return _anchored_layer_defaults(tech, model)
     stack = sorted(tech['layers'], key=lambda item: item['order'])
     if not stack:
         raise ValueError('No identified PDK metal layers are available.')
     count = len(stack)
-    result = {'body': stack[-min(2, count)]['name'], 'crossing': stack[-min(3, count)]['name'],
+    result = {'body': stack[-min(2, count)]['name'], 'crossing': stack[-1]['name'],
               'secondary': stack[-min(2, count)]['name'],
               'pgs': stack[0]['name'], 'ring': stack[-1]['name'],
               'ground_route': stack[min(1, count - 1)]['name'], 'tap': stack[-min(4, count)]['name']}
+    if model == 'differential_inductor':
+        result['crossing'] = stack[-min(3, count)]['name']
+    rule = structure_rules.hook(model, 'layer_defaults')
+    if rule is not None:
+        # a pack structure's own metals: pick(n) = the n-th metal from the top (the bottom one in a short stack)
+        rule(tech, result, lambda position: stack[-min(position, count)]['name'], None)
     source = _model_source(model) or {}
-    for role, position in (source.get('default_layers') or {}).items():
-        if isinstance(position, int) and not isinstance(position, bool) and position >= 1:
-            result[role] = stack[-min(position, count)]['name']
+    if any(item is source for item in EXTRA_MODELS):
+        # Structure-pack API v1 models: underpass two metals below the winding unless they declare their default
+        # metals as positions from the top metal.
+        result['crossing'] = stack[-min(3, count)]['name']
+        for role, position in (source.get('default_layers') or {}).items():
+            if isinstance(position, int) and not isinstance(position, bool) and position >= 1:
+                result[role] = stack[-min(position, count)]['name']
     return result
+
+
+def _anchored_layer_defaults(tech, model):
+    """layer_defaults for a technology with ``contract_anchor``: same relative positions as the reference stack, a role that
+    would land above the anchor where no metal exists falls back to the anchor (ring, crossing of the implicit
+    transformer) or to the explicit ``contract_roles`` of the technology.
+
+    ``contract_roles`` uses the Flux contract use names of the layout generator roles file (top_thick, crossing, tap, ring,
+    pgs, ground_route; ``flux_roles.technology_with_roles`` fills them from a roles file); top_thick is the body."""
+    try:
+        import flux_roles
+        design_roles = flux_roles.DESIGN_ROLES
+    except ImportError:       # editions without the roles-file reader: contract_roles names the design roles directly
+        design_roles = {use: use for use in ('crossing', 'tap', 'ring', 'pgs', 'ground_route')}
+        design_roles['top_thick'] = 'body'
+    stack = contract_stack(tech)
+    roles = {design_roles[use]: value for use, value in (tech.get('contract_roles') or {}).items()
+             if use in design_roles}
+    anchor = tech['contract_anchor']
+
+    def at(position):
+        return stack[position] if -len(stack) <= position < len(stack) else None
+
+    result = {'body': anchor, 'crossing': at(-1) or anchor, 'pgs': stack[0], 'ring': roles.get('ring') or at(-1) or anchor,
+              'ground_route': stack[min(1, len(stack) - 1)], 'tap': at(-4)}
+    if model == 'differential_inductor':
+        result['crossing'] = at(-3)
+    rule = structure_rules.hook(model, 'layer_defaults')
+    if rule is not None:
+        # a pack structure's own metals: pick(n) = the n-th metal from the top of the aligned stack (None: no metal)
+        rule(tech, result, lambda position: at(-position), anchor)
+    fixed = structure_rules.hook(model, 'fixed_contract_roles')       # roles the contract roles do not override
+    for role, value in roles.items():
+        if role in result and isinstance(value, str) and not fixed:
+            result[role] = value
+    return {role: value for role, value in result.items() if value is not None}
+
+
+def distinct_tap(tech, body, crossing):
+    """Default TAP metal that differs from the body and underpass metals.
+
+    Prefers the nearest metal above both (a TAP stack then never lands on the
+    underpass metal), otherwise the highest remaining metal; None if the
+    stack has no third metal.
+    """
+    stack = sorted(tech['layers'], key=lambda item: item['order'])
+    order = {item['name']: item['order'] for item in stack}
+    others = [item for item in stack if item['name'] not in (body, crossing)]
+    if not others:
+        return None
+    top = max(order.get(body, -1), order.get(crossing, -1))
+    above = [item for item in others if item['order'] > top]
+    return (above[0] if above else others[-1])['name']
+
+
+def default_tap(model, parameters, layers, tech):
+    """TAP metal to fill for a design that names none; None when it uses none.
+
+    Decided from this design's own parameters (tap_layer_required) and
+    selected body/underpass metals, so every path that fills layers (preview,
+    campaign candidates, minimal JSON import) picks the same, non-colliding
+    metal.
+    """
+    if not tap_layer_required(model, parameters):
+        return None
+    candidate = layers.get('tap')
+    if candidate and candidate not in (layers.get('body'), layers.get('crossing')):
+        return candidate
+    return distinct_tap(tech, layers.get('body'), layers.get('crossing')) or candidate
+
+
+def layer_defaults_model(model, parameters):
+    """The model whose library default metals a design takes: its own, or the one a pack structure names for some of
+    its designs (hook ``layer_defaults_model``, e.g. a former model id whose metals stored designs keep)."""
+    rule = structure_rules.hook(model, 'layer_defaults_model')
+    return (rule(parameters or {}) if rule else None) or model
+
+
+def model_layer_defaults(entry, model, parameters=None):
+    """Library default metals of a design: the one function every path uses.
+
+    Preview/generate (effective_layers), flux_api, campaign candidates, the
+    F4 minimal-JSON import and the UI defaults all call this.  The metals
+    follow the model and, where a pack structure says so, its parameters
+    (layer_defaults_model: e.g. designs that keep the metals of a former
+    model id, so migrated files without explicit metals are unchanged).
+    ``entry`` is a library entry: the
+    backend's own (with ``_tech``) or the public one the UI holds (with the
+    ordered ``layers``).
+    """
+    tech = entry.get('_tech') or {'layers': entry.get('layers') or []}
+    alias = layer_defaults_model(model, parameters)
+    if alias != model:
+        return layer_defaults(tech, alias)
+    return dict((entry.get('model_default_layers') or {}).get(model) or layer_defaults(tech, model))
+
+
+def switch_default(defaults, name, schema_entry):
+    """Value of a parameter after a model switch without a saved draft: the model's default, else the field's."""
+    return (defaults or {}).get(name, (schema_entry or {}).get('default'))
+
+
+def switch_value(saved_parameters, defaults, name, schema_entry):
+    """A parameter after a model switch: the saved draft of that model's when there is one (``saved_parameters`` not
+    None), else switch_default.  The GUI's model switch and the hand-off baseline both read it here."""
+    if saved_parameters is not None:
+        return saved_parameters.get(name)
+    return switch_default(defaults, name, schema_entry)
+
+
+def preferred_layer(library, model, role, desired=None, current=None, used=(), prefer_defaults=False, declared=None):
+    """The metal a role takes in a draft (no Tk): ``desired`` when the library has it, else the library default of
+    the model (``prefer_defaults``: before the ``current`` value, else after it), else a position in the stack.
+    ``used``: the metals the body / secondary / crossing / pgs roles hold now.  The one function behind the GUI's
+    model switch, library change and flux_ds' baseline."""
+    layers = sorted((library or {}).get('layers', []), key=lambda layer: layer.get('order', 0))
+    names = list(dict.fromkeys(layer['name'] for layer in layers if isinstance(layer.get('name'), str) and layer['name']))
+    if desired in names:
+        return desired
+    choices = ((library or {}).get('model_default_layers', {}).get(model) or (library or {}).get('default_layers', {}))
+    candidates = [choices.get(role), current] if prefer_defaults else [current, choices.get(role)]
+    for candidate in candidates:
+        if candidate in names:
+            return candidate
+    if not names:
+        return ''
+    if role == 'pgs':
+        return names[0]
+    if role == 'ground_route':
+        return names[min(1, len(names) - 1)]
+    if role in ('tap', 'secondary_tap'):
+        available = [name for name in names if name not in set(used)]
+        return available[-1] if available else ''
+    offset = {'body': 1, 'secondary': 2, 'crossing': 2}
+    if declared is None:     # positions a structure-pack model declares (role -> position from the top metal)
+        declared = next((item.get('default_layers') for item in MODEL_DEFINITIONS + EXTRA_MODELS
+                         if item['id'] == model), None)
+    declared = declared or {}
+    offset.update({key: value for key, value in declared.items()
+                   if isinstance(value, int) and not isinstance(value, bool) and value >= 1})
+    return names[max(0, len(names) - offset.get(role, 1))]
+
+
+def role_active(model, role, parameters):
+    """Whether a draft / hand-off carries a metal for ``role``: the shared PGS / ring roles always, the optional TAP
+    roles (tap, secondary_tap, lead) only when the design uses them -- the rule collect_design applies."""
+    return role in SHARED_ROLES or role_required(model, role, parameters)
+
+
+def fill_layers(entry, model, parameters, given, roles):
+    """The metals the library adds to a design that names ``given`` (role -> metal): the library default of every
+    active role in ``roles`` it did not name (``tap`` only when the design uses a TAP metal, then never the body /
+    underpass metal).  One function for the minimal-JSON import (app), flux_api.default_layers and the DS hand-off
+    record; roles the design does not use (role_active) are not filled."""
+    defaults = model_layer_defaults(entry, model, parameters)
+    given = given or {}
+    filled = {}
+    for role in roles:
+        if role == 'tap' or role in given or not defaults.get(role) or not role_active(model, role, parameters):
+            continue
+        filled[role] = defaults[role]
+    if 'tap' in roles and 'tap' not in given:
+        tap = default_tap(model, parameters, dict(defaults, **given), entry)
+        if tap:
+            filled['tap'] = tap
+    return filled
+
+
+def final_layers(entry, model, parameters, given, roles):
+    """The layers of the design a draft holds after the import: ``given`` plus fill_layers, without the roles the
+    design does not use."""
+    merged = dict(given or {}, **fill_layers(entry, model, parameters, given, roles))
+    return {role: metal for role, metal in merged.items() if role in roles and role_active(model, role, parameters)}
+
+
+def effective_layers(normalized, entry):
+    """Library default metals completed by the design's explicit selections.
+
+    When the design needs a TAP metal (tap_layer_required) but did not name one,
+    the default must not collide with the selected body/underpass metals.
+    """
+    layers = dict(model_layer_defaults(entry, normalized['model'], normalized['parameters']))
+    layers.update(normalized['layers'])
+    if 'lead' not in normalized['layers']:
+        # stacked: no lead lift unless the design names a lead metal; the default (= crossing, no lift) is not
+        # written into the layers, so a design without one keeps the layers -- and em_dep (contract 27.7) -- it had
+        # before the role existed
+        layers.pop('lead', None)
+    if 'tap' not in normalized['layers']:
+        tap = default_tap(normalized['model'], normalized['parameters'], layers, entry['_tech'])
+        if tap:
+            layers['tap'] = tap
+    return layers
 
 
 def normalize_design(design):
     """Pure one-model normalization, including one-time legacy ring migration."""
     if not isinstance(design, dict):
         raise ValueError('Design parameters must be a JSON object.')
+    # A design stored under a former model id becomes the structure that draws it now (its pack migrates it).
+    design = migrate_design(copy.deepcopy(design), strict=True)
     model = design.get('model', LEGACY_MODEL)
+    models()                    # structure packs register on first use
+    missing = pack_required(model)
+    if missing is not None:
+        raise missing
+    if model == LEGACY_MODEL:
+        raise ValueError('Unsupported implicit-transformer routing variant.')
     definition = next((item for item in models() if item['id'] == model), None)
     if definition is None:
         raise ValueError('Unsupported body model %r. If it comes from a structure pack, load that pack first.' % (model,))
@@ -168,19 +407,17 @@ def normalize_design(design):
     parameters = copy.deepcopy(definition['defaults'])
     names = {field['name'] for field in definition['parameter_schema']}
     parameters.update({name: copy.deepcopy(value) for name, value in supplied.items() if name in names})
+    for name, value in inferred_values(model, parameters).items():
+        if name not in supplied:
+            parameters[name] = value
     if 'ring_extent' not in supplied and 'ring_gap' in supplied and geometry.shielding_state(parameters)[1]:
-        if not {'inner_width', 'gap', 'outer_width'} <= set(parameters):
-            raise ValueError('Legacy ring-gap migration is only supported for two-winding coplanar models.')
-        try:
-            extent = (float(parameters['inner_diameter']) / 2 + float(parameters['inner_width']) +
-                      float(parameters['gap']) + float(parameters['outer_width']) + float(supplied['ring_gap']))
-            if not math.isfinite(extent):
-                raise ValueError()
-        except (ValueError, TypeError, OverflowError):
-            raise ValueError('The legacy ring dimensions are invalid.')
-        parameters['ring_extent'] = extent
+        raise ValueError('Legacy ring-gap migration is only supported for transformer_implicit.')
     # Save one body only. Obsolete parameters from another model never survive.
     parameters.pop('ring_gap', None)
+    # tap_lead_end 0 (the default) means "with the legs": dropped, so designs without it normalize -- and hash --
+    # exactly as before the parameter existed (em_dep v6, contract 27.7).
+    if not parameters.get('tap_lead_end'):
+        parameters.pop('tap_lead_end', None)
     variants = [item['id'] for item in definition.get('structures') or []]
     structure = design.get('structure', variants[0]) if variants else 'layout'
     if variants and structure not in variants:
@@ -217,7 +454,7 @@ def register_library(name, workspace, cds_lib=None):
             LIBRARIES.clear()
             LIBRARY_SCOPE = scope
         RUNTIME = snapshot
-        tech = load_technology(name, str(workspace), job_dir('technology'), cds_lib=str(mapping))
+        tech = load_technology(name, str(workspace), job_dir('technology', runtime=snapshot), cds_lib=str(mapping), runtime=snapshot)
         if same_source:
             if (LAUNCH_CONTEXT.get('library_path') and
                     Path(tech['library_path']).resolve() != Path(LAUNCH_CONTEXT['library_path']).resolve()):
@@ -227,7 +464,7 @@ def register_library(name, workspace, cds_lib=None):
         permission = {'library': name, 'library_path': tech['library_path'],
                       'workspace': str(workspace), 'cds_lib': str(mapping)}
         permitted_library(tech['library_path'], str(workspace), tech,
-                          context=LAUNCH_CONTEXT if same_source else permission)
+                          context=LAUNCH_CONTEXT if same_source else permission, runtime=snapshot)
         tech['_permission_context'] = permission
         definitions = models()
         entry = {'name': name, 'workspace': str(workspace), 'cds_lib': str(mapping),
@@ -272,12 +509,12 @@ def load_context(launch_context=None, workspace=None, cds_lib=None):
         sources = [(source.get('library', ''), actual_workspace, mapping)]
     else:
         sources = []
-        for item in list_libraries(actual_workspace, cds_lib=mapping):
+        for item in list_libraries(actual_workspace, cds_lib=mapping, runtime=snapshot):
             if item.get('is_technology') or not item.get('technology') or not NAME.fullmatch(item.get('name', '')):
                 continue
             identity = dict(item, library=item['name'], cds_lib=mapping)
             try:
-                permitted_library(item['library_path'], actual_workspace, identity)
+                permitted_library(item['library_path'], actual_workspace, identity, runtime=snapshot)
             except ValueError:
                 continue
             sources.append((item['name'], actual_workspace, mapping))
@@ -316,19 +553,50 @@ def load_file_context(filename):
                 parameter_schema=copy.deepcopy(geometry.PARAMETER_SCHEMA), presets=[], selected_library=name)
 
 
-def _preview_entry(normalized, entry):
+def annotate_symmetry(model, parameters, result, grid):
+    """Record the symmetry of the drawn geometry next to the design intent.
+
+    ``metrics.symmetry = {intent, measured, label}``: intent is the tag of the
+    combination (structures.symmetry_tag, as listed by the catalog), measured
+    comes from the drawn centrelines (symmetry.measure, the criterion the
+    tests use) and label is the intent degraded to what was measured.  A label
+    below the intent (a TAP moved off its axis, say) adds the warning
+    ``symmetry_degraded``.
+    """
+    from structures import symmetry_tag
+    import symmetry
+    geometry_ = result.get('geometry') or {}
+    if not result.get('ok') or not geometry_.get('polygons'):
+        return None
+    intent = symmetry_tag(model, parameters)
+    measured = symmetry.measure(geometry_, grid) if intent != 'none' else 'none'
+    label = symmetry.combine(intent, measured)
+    geometry_.setdefault('metrics', {})['symmetry'] = dict(intent=intent, measured=measured, label=label)
+    if label != intent:
+        result.setdefault('warnings', []).append({
+            'part': 'body', 'code': 'symmetry_degraded',
+            'message': 'The drawn geometry is {} symmetric, not {} as this combination intends (a TAP or lead left '
+                       'its symmetric position); the reported symmetry is {}.'.format(measured, intent, label),
+            'fields': ['primary_center_tap', 'secondary_center_tap', 'pgs_connect_ring']})
+    return label
+
+
+def _preview_entry(normalized, entry, recorded_tap_landings=None):
     if not entry or not entry.get('available'):
         raise ValueError('Load an available target library first.')
-    layers = dict(entry['model_default_layers'].get(normalized['model']) or layer_defaults(entry['_tech'], normalized['model']))
-    layers.update(normalized['layers'])
+    layers = effective_layers(normalized, entry)
     source = _model_source(normalized['model']) or {}
     builder = MODEL_BUILDERS.get(normalized['model'], generate_model)
     variant = normalized['structure'] if source.get('structures') else normalized['model']
-    result = builder(copy.deepcopy(normalized['parameters']), layers, entry['_tech'], variant)
+    params = normalized['parameters']
+    if recorded_tap_landings:
+        params = dict(params, _recorded_tap_landings=recorded_tap_landings)
+    result = builder(params, layers, entry['_tech'], variant)
     if not isinstance(result, dict) or not isinstance(result.get('geometry'), dict):
         raise ValueError('The %s geometry builder returned an invalid result.' % normalized['model'])
     if normalized.get('leg_pins') and result.get('ok'):
         leg_pins.apply_layout(result, normalized['leg_pins'], drawing_grid(entry['_tech']))
+    annotate_symmetry(normalized['model'], normalized['parameters'], result, drawing_grid(entry['_tech']))
     selected = {metal for role, metal in layers.items() if geometry.shielding_role_active(role, normalized['parameters'])}
     for warning in entry.get('warnings', missing_rule_warnings(entry['_tech'], selected)):
         if warning.get('layer') and warning['layer'] not in selected:
@@ -373,10 +641,9 @@ def capture_generation_context(design, expected_library=None):
                 raise ValueError('The layout library binding changed. Reload and apply it again.')
         definition = next(item for item in models() if item['id'] == normalized['model'])
         definition['emx_metrics'] = list(definition.get('emx_metrics') or ['L', 'Q'])
-        layers = dict(entry['model_default_layers'].get(normalized['model']) or
-                      layer_defaults(entry['_tech'], normalized['model']))
-        layers.update(normalized['layers'])
-        normalized['layers'] = {role: layers[role] for role in definition['layer_roles'] if role in layers}
+        # Metals the design did not name were filled from library defaults; a
+        # filled TAP metal is re-derived per candidate (resolve_candidate_layers).
+        normalized['layers'], filled_layers = complete_layers(normalized, entry, definition['layer_roles'])
         fields = []
         for field in definition['parameter_schema']:
             field = copy.deepcopy(field)
@@ -387,7 +654,11 @@ def capture_generation_context(design, expected_library=None):
             field['type'] = {'number': 'float', 'integer': 'int', 'boolean': 'bool'}.get(kind, kind)
             if field.get('integer'):
                 field['type'] = 'int'
+            if name == 'turns' and not field.get('integer') and field.get('step') == 0.5:
+                field['value_step'] = 0.5          # half-turn windings
             field['current'] = copy.deepcopy(normalized['parameters'].get(name))
+            # Parameters the selected style/placement does not use stay listed but inactive.
+            field['active'] = field_applies(field, normalized['parameters'])
             fields.append(field)
         if definition.get('structures'):
             fields.append(dict(name='structure', label='Lead routing', type='enum',
@@ -407,7 +678,7 @@ def capture_generation_context(design, expected_library=None):
         return copy.deepcopy(dict(schema='flux.emx.source.v1', design=normalized,
                                   pins=pins, custom_pins=leg_pins.requires_pin_mapping(layout),
                                   definition=definition, fields=fields, library=entry,
-                                  runtime=RUNTIME, identity=identity))
+                                  runtime=RUNTIME, identity=identity, filled_layers=filled_layers))
     finally:
         CONTEXT_LOCK.release()
 
@@ -421,6 +692,53 @@ def _frozen_entry(source_context, library):
     if not entry or not entry.get('available'):
         raise ValueError('The frozen design library is unavailable.')
     return entry
+
+
+def resolve_candidate_layers(design, source_context, values=None):
+    """Campaign candidate with the TAP metal it would get in a direct preview.
+
+    The TAP metal is the user's choice only when the source design named it
+    (it is not in ``source_context['filled_layers']``) or when it is a swept
+    axis (``layers.tap`` in this candidate's ``values``); it is then kept as is.
+    Otherwise it is derived for this candidate from its own final parameters
+    and layers (swept body/underpass included) by exactly the function a
+    direct preview of the same candidate without a TAP metal uses
+    (effective_layers), so both paths build the same geometry.
+    """
+    if not isinstance(design, dict) or not isinstance(design.get('layers'), dict):
+        return design
+    filled = (source_context or {}).get('filled_layers') or ()
+    if 'tap' not in filled or 'layers.tap' in (values or {}):
+        return design
+    return derive_tap_layer(design, _frozen_entry(source_context, design.get('library')))
+
+
+def complete_layers(normalized, entry, roles):
+    """(layers, filled roles) of a campaign source: the draft's layers completed by effective_layers and restricted to
+    the model's roles; ``filled`` are the roles the draft did not hold.  capture_generation_context and the hand-off
+    baseline (ds_handoff.baseline_design) build the source's layers here."""
+    explicit = set(normalized['layers'])
+    layers = effective_layers(normalized, entry)
+    layers = {role: layers[role] for role in roles if role in layers}
+    return layers, sorted(role for role in layers if role not in explicit)
+
+
+def draft_layers(model, values, parameters, roles):
+    """The layers a GUI draft holds (collect_design): the metal of every shared role and of every optional role the
+    design uses with ``parameters``, nothing for the others.  ``values``: the metal each role's field has."""
+    return {role: values[role] for role in roles
+            if values.get(role) and (role in SHARED_ROLES or role_active(model, role, parameters))}
+
+
+def derive_tap_layer(design, entry):
+    """The design with the TAP metal a direct preview without one would give it (effective_layers); shared by
+    resolve_candidate_layers and the hand-off baseline."""
+    candidate = copy.deepcopy(design)
+    candidate['layers'].pop('tap', None)
+    layers = effective_layers(normalize_design(candidate), entry)
+    if 'tap' in layers:
+        candidate['layers']['tap'] = layers['tap']
+    return candidate
 
 
 def preview_in_context(design, source_context):
@@ -443,7 +761,8 @@ def generate_in_context(design, source_context, allow_existing_cell=False):
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise ValueError('Candidate cell names must be valid and at most 80 characters.')
         library_path = permitted_library(entry['_tech']['library_path'], entry['workspace'], entry['_tech'],
-                                         context=entry['_tech'].get('_permission_context'))
+                                         context=entry['_tech'].get('_permission_context'),
+                                         runtime=source_context['runtime'])
         if (library_path / name).exists() and (not allow_existing_cell or (library_path / name / 'layout').exists()):
             raise ValueError('The candidate cell/layout already exists. Existing layout views are never overwritten.')
         options = dict(runtime=source_context['runtime'])
@@ -471,7 +790,8 @@ def prepare_emx_job(generated, overrides=None, run_dir=None, source_context=None
     saved = Path(generated.get('run_dir', '')) / 'geometry.json'
     if saved.is_symlink() or not saved.is_file():
         raise ValueError('The saved generation geometry contract is unavailable.')
-    geometry = json.loads(saved.read_text(encoding='utf-8'))['geometry']
+    import jobfiles
+    geometry = json.loads(jobfiles.read_text_file(saved))['geometry']
     digest = hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
     if digest != generated.get('geometry_hash'):
         raise ValueError('The saved geometry differs from the verified generation.')
@@ -497,18 +817,35 @@ def preset_list():
             for file in sorted(PRESETS.glob('*.json'))]
 
 
+def _same_source(entry, runtime):
+    """The library entry and the runtime snapshot name the same workspace and mapping."""
+    return all(Path(entry[key]).resolve() == Path(runtime[key]).resolve() for key in ('workspace', 'cds_lib'))
+
+
 def generate(design):
     from runtime_config import permitted_library
     if not GENERATE_LOCK.acquire(blocking=False):
         raise RuntimeError('Another cell is being generated. Wait for it to finish.')
     try:
         normalized = normalize_design(design)
-        result = preview(normalized)
+        # The snapshot and the library entry are taken together, first; the preview, the authorization and the write
+        # all use these two, and a context refreshed meanwhile is refused instead of mixing two workspaces.
+        runtime, entry = RUNTIME, LIBRARIES.get(normalized['library'])
+        stale = dict(ok=False, part='library', code='context_changed', fields=['library'],
+                     message='The library context changed between the preview and the write (another workspace or '
+                             'mapping). Preview the design again.')
+
+        def refused():
+            return dict(ok=False, errors=[{k: v for k, v in stale.items() if k != 'ok'}], warnings=[])
+        result = _preview_entry(normalized, entry)
         if not result['ok']:
-            return result
-        entry = LIBRARIES[normalized['library']]
+            return result                    # no such / unusable library: the preview says so
         if entry.get('offline'):
             raise ValueError('Offline technology supports JSON geometry export only. Connect a native workspace to write OA.')
+        if not runtime or not _same_source(entry, runtime):
+            return refused()
+        if RUNTIME is not runtime or LIBRARIES.get(normalized['library']) is not entry:
+            return refused()
         name = normalized['cell']
         if not isinstance(name, str) or not NAME.fullmatch(name):
             result['ok'] = False
@@ -516,7 +853,8 @@ def generate(design):
             return result
         try:
             library_path = permitted_library(entry['_tech']['library_path'], entry['workspace'],
-                                             entry['_tech'], context=entry['_tech'].get('_permission_context'))
+                                             entry['_tech'], context=entry['_tech'].get('_permission_context'),
+                                             runtime=runtime)
         except ValueError as exc:
             result['ok'] = False
             result['errors'].append({'part': 'library', 'code': 'protected_library', 'message': str(exc), 'fields': ['library']})
@@ -525,7 +863,8 @@ def generate(design):
             result['ok'] = False
             result['errors'].append({'part': 'cell', 'code': 'cell_exists', 'message': 'The target cell already exists. Choose a new cell name.', 'fields': ['cell']})
             return result
-        return write_cell(normalized['library'], name, entry['workspace'], entry['_tech'], result, normalized)
+        return write_cell(normalized['library'], name, entry['workspace'], entry['_tech'], result, normalized,
+                          runtime=runtime)
     finally:
         GENERATE_LOCK.release()
 
@@ -547,4 +886,7 @@ def load_preset(name):
     value = json.loads(preset_path(name).read_text(encoding='utf-8'))
     if not isinstance(value, dict) or value.get('schema') not in ('tfgen.design.v1', 'tfgen.design.v2'):
         raise ValueError('Unsupported parameter file version.')
-    return {'schema': 'tfgen.design.v2', 'design': normalize_design(value.get('design'))}
+    # A preset saved before a field existed keeps the meaning it had then
+    # (import_default), e.g. a legacy coplanar winding.
+    design = copy.deepcopy(value.get('design'))
+    return {'schema': 'tfgen.design.v2', 'design': normalize_design(apply_import_defaults(design))}

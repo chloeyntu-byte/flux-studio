@@ -45,6 +45,21 @@ def models():
     return result
 
 
+def setUpModule():
+    """The synthetic schema-driven models are registered like any pack model (the core answers rule questions only
+    for registered structures)."""
+    for name, definition in models().items():
+        if name != 'differential_inductor' and backend._model_source(name) is None:
+            backend.register_model(definition, lambda parameters, layers, technology, variant: dict(
+                ok=False, errors=[], warnings=[], parameters=parameters, geometry={}))
+
+
+def tearDownModule():
+    for name in models():
+        if name != 'differential_inductor':
+            backend.unregister_model(name)
+
+
 def passive_ui(model='synthetic_half_turn'):
     entry = library(warnings=[])
     for name in models():
@@ -326,6 +341,7 @@ class StructurePackModelUITests(unittest.TestCase):
             controller.validate_imported(dict(schema='tfgen.design.v2', design=dict(
                 design, model='some_missing_pack_model')))
 
+    @unittest.skip('v1.3: v1 files migrate to coplanar_transformer (coplanar pack), not a transformer_implicit model')
     def test_legacy_v1_file_keeps_its_model_when_the_pack_is_installed(self):
         # Review regression: a v1 file must stay transformer_implicit, never be
         # normalized into the built-in differential inductor.

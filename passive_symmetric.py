@@ -59,11 +59,11 @@ def generate_differential(parameters, layers, technology):
         b.rule_issue('legs','terminal_spacing','Terminal gap must be at least %.4f um.'%(clearance+2*grid),['terminal_gap'])
     pad=(w,w)
     if n>1:
-        pad=b.landing_size(layers['body'],layers['crossing'],w)
+        pad=b.landing_size(layers['body'],layers['crossing'],w,winding=True)
         if pad and max(pad)>w+1e-8:
             b.errors.append(_error('crossing','via_width','Winding width is too small for a square native-via landing.',['width']))
     if p['center_tap']:
-        tap_pad=b.landing_size(layers['body'],layers['tap'],w)
+        tap_pad=b.landing_size(layers['body'],layers['tap'],w,winding=True)
         if tap_pad and max(tap_pad)>w+1e-8:
             b.errors.append(_error('tap','via_width','Winding width is too small for a square tap-via landing.',['width']))
     if b.errors or pad is None: return result
@@ -74,11 +74,22 @@ def generate_differential(parameters, layers, technology):
                               corner-drop/2+math.sqrt(2)*(w/2+space+4*grid))-1e-9)/grid)*grid
     safe, preferred=needed(clearance),needed(max(p['spacing'],clearance))
     cap=math.floor((factor*radii[0]-w*factor/2-2*grid)/grid)*grid
-    h=min(preferred,cap) if n>1 else min((p['terminal_gap']+w)/2,cap)
-    hp=(p['terminal_gap']+w)/2
-    if cap < (safe if n>1 else hp)-1e-8 or hp>cap+1e-8:
+    # Legs: exact terminal_gap, rounded up to the grid (never down).  They
+    # leave the outermost turn, so its flat edge bounds them (n = 1: the only
+    # turn; n >= 2 no crossover lies on the outermost turn's leg side).
+    import leg_gaps
+    legacy=leg_gaps.legacy_quantization(p)
+    hp=(p['terminal_gap']+w)/2 if legacy else leg_gaps.pair_centre(p['terminal_gap'],w,grid)
+    hw=leg_gaps.drawn_half(w,grid); pin_half=leg_gaps.pin_half(w,grid,legacy)
+    leg_cap=math.floor((factor*radii[-1]-w*factor/2-2*grid)/grid+1e-9)*grid
+    h=min(preferred,cap) if n>1 else min(hp,cap)
+    if n>1 and cap < safe-1e-8:
         b.errors.append(_error('body','crossover_room','Insufficient flat-edge space for the crossover landing or terminals; increase inner diameter.',['inner_diameter','spacing','width','terminal_gap']))
         return result
+    records={'L':leg_gaps.record('L','terminal_gap',p['terminal_gap'],'terminal_gap',round(2*hp-2*hw,9),
+                                 2*leg_cap-2*hw,grid,clearance+2*grid)}
+    leg_gaps.store(g,records)
+    if leg_gaps.check(b,records): return result
     if n>1 and h+1e-8<preferred:
         b.warnings.append(_error('crossing','target_gap_clamped','Crossover span was reduced to fit the available flat; PDK clearance is still required.',['inner_diameter','spacing']))
     # Keep same-net sections independent for the additional shortcut screen.
@@ -103,7 +114,14 @@ def generate_differential(parameters, layers, technology):
             sections.append((poly,frozenset(nodes),feature))
     def via(point,lower,upper,nodes,feature):
         before=len(g['polygons'])
-        b.add_via_stack(point,lower,upper,w,'crossing','L')
+        count=len(g['vias'])
+        tap=feature=='tap_mid'
+        if tap:
+            from structures import TAP_SHARE_GRIDS, record_tap_stack
+        # The CTAP contact stack shares a misaligned array only at the contact itself (structures.TAP_SHARE_GRIDS).
+        b.add_via_stack(point,lower,upper,w,'crossing','L',share_limit=(TAP_SHARE_GRIDS*grid) if tap else None)
+        if tap:
+            record_tap_stack(b,g,'CTAP',lower,upper,w,w,list(b.last_stack_vias),count)
         for poly in g['polygons'][before:]:
             poly.update(section=feature)
             sections.append((poly,frozenset(nodes),feature))
@@ -130,11 +148,34 @@ def generate_differential(parameters, layers, technology):
     for side,name,endpoint in [(-1,'L1','positive'),(1,'L2','negative')]:
         ns=[node(n-1,side,'bottom'),'port_'+name]
         add([[side*h,-radii[-1]],[side*hp,-radii[-1]],[side*hp,leg_end]],layers['body'],'legs','signal_lead',ns,terminal_route=name)
-        g['ports'].append(dict(name=name,layer=layers['body'],bbox=[[b.snap(side*hp-w/2),b.snap(leg_end)],[b.snap(side*hp+w/2),b.snap(leg_end+port_depth)]],net='L',part='legs',kind='signal',winding='L',endpoint=endpoint,access_direction='bottom'))
-    if p['center_tap']:
+        g['ports'].append(dict(name=name,layer=layers['body'],bbox=[[b.snap(side*hp-pin_half),b.snap(leg_end)],[b.snap(side*hp+pin_half),b.snap(leg_end+port_depth)]],net='L',part='legs',kind='signal',winding='L',endpoint=endpoint,access_direction='bottom'))
+    if p['center_tap'] and p.get('tap_lead')=='none':
+        # Pin directly on the TAP stack (no lead): rectangle inside the via enclosure on the TAP metal.
+        from structures import tap_pin_rect
         via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
-        top=extent+p['leg_length']
-        exit_x=b.tap_exit_x(mid,w)
+        box=tap_pin_rect(b,layers['tap'],mid,w,list(b.last_stack_vias))
+        if b.ground_conflict([box[0][0],box[0][1],box[1][0],box[1][1]],layers['tap'],w,'top'):
+            b.errors.append(dict(_error('tap','tap_ground_conflict','The CTAP landing would touch the PGS-to-ring ground link or its centre via stack.',['tap','ground_route','pgs_connect_ring']),tap_shape='stack'))
+        g['ports'].append(dict(name='CTAP',layer=layers['tap'],bbox=box,net='L',part='tap',kind='tap',winding='L',endpoint='center',access_direction='internal'))
+    elif p['center_tap'] and p.get('tap_lead')=='lateral':
+        # Lateral lead (user sketch): stub to the horizontal axis, out to both sides, same-name pin at each end.
+        import tap_lateral
+        before=len(g['polygons'])
+        via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
+        own=g['polygons'][before:]
+        tap_spacing=common._spacing(rules[layers['tap']],w,length,True)
+        virtual=b.ground_link_obstacles('top')
+        tap_lateral.place(b,g,layers,technology,layers['tap'],[dict(name='CTAP',net='L',midpoint=mid,width=w,own=own,
+                          record=dict(path_fraction=.5))],tap_spacing+2*grid,1.5*grid+1e-8,virtual,
+                          lambda layer,width:common._spacing(rules[layer],width,length,True))
+    elif p['center_tap']:
+        if p.get('tap_lead')=='auto':
+            # Legs only at the bottom: auto leaves vertically at the top (the former CTAP lead).
+            g['metrics']['tap_lead_resolved']={'CTAP':dict(lead='vertical',side='top',reason='the only side without legs')}
+        via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
+        from structures import tap_lead_end
+        top=tap_lead_end(p,extent+p['leg_length'],b,extent)
+        exit_x=b.tap_exit_x(mid,w,reserve_axis=abs(mid[0])<b.grid/2,span=(mid[1],top))
         add([mid,[exit_x,mid[1]],[exit_x,top]],layers['tap'],'tap','tap_route',['mid','port_CTAP'])
         g['ports'].append(dict(name='CTAP',layer=layers['tap'],bbox=[[b.snap(exit_x-w/2),b.snap(top-port_depth)],[b.snap(exit_x+w/2),b.snap(top)]],net='L',part='tap',kind='tap',winding='L',endpoint='center',access_direction='top'))
     # No unrelated conductive section may touch, even on the same net. Sections
@@ -144,7 +185,7 @@ def generate_differential(parameters, layers, technology):
         if not poly.get('points'): continue
         for other,onodes,ofeature in sections[:idx]:
             if poly['layer']!=other['layer'] or nodes & onodes or not other.get('points'): continue
-            if common.polygon_distance(poly['points'],other['points'])<=1e-8:
+            if common.polygons_touch(poly['points'],other['points']):
                 key=tuple(sorted((feature,ofeature)))
                 if key not in seen:
                     seen.add(key)

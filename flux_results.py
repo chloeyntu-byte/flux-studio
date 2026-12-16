@@ -48,7 +48,8 @@ def _selected(row,source):
     r=hydrate_row(row)
     if r.get('data_error'):raise ValueError(r['data_error'])
     if not r.get('metrics'):raise ValueError('The retained SNP has no usable original metrics.')
-    design=copy.deepcopy(r.get('design') or {})
+    from structures import apply_import_defaults
+    design=apply_import_defaults(copy.deepcopy(r.get('design') or {}))
     identity=copy.deepcopy(r.get('source') or {})
     fallback=source.get('identity') or {}
     for key in ('library','cell','workspace','cds_lib','library_path','technology'):

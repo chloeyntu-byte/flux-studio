@@ -44,3 +44,9 @@
 # holding PyOpenGL 3.1.7 and pyopengltk 0.0.4 for the Python that runs Flux.
 export FLUX_VL3D_ROOT="${FLUX_VL3D_ROOT:-}"
 export FLUX_VL3D_PYTHONPATH="${FLUX_VL3D_PYTHONPATH:-}"
+
+# Optional parametric-model fitter (a separate tool) used by "Fit parametric model" on the
+# Sweep & Optimization page; started as: $FMP_APP <campaign_dir> --from-flux [--process ...].
+# Default: fmp-app on PATH. The button is disabled
+# when the path is missing or not executable.
+# export FMP_APP="/path/to/fmp-app"

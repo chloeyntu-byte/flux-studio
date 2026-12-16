@@ -1,0 +1,284 @@
+"""Lateral TAP leads (tap_lead 'lateral', and the fallback of tap_lead 'auto').
+
+User sketch (2-turn differential inductor): the TAP leaves its contact
+(the electrical midpoint, unchanged) along a short vertical stub to the
+coil's horizontal axis, then runs along that axis out of the coil to both
+sides; each end carries a pin of the same name (CTAP / PCT / SCT).
+
+* Stub and lateral line are on the TAP metal; every candidate is screened
+  against every shape already on that metal (crossover landings, hop, the
+  other TAP, paired inner leads ...), against the ground link that
+  postprocess_geometry draws later, and, when the ring is on the TAP metal,
+  the line drops to the winding metal before the ring (as routed TAPs do).
+* The line stays on the horizontal axis when it is free; otherwise it moves
+  to the nearest free height y on the grid (coarse steps of width/4 locate
+  the first free height, grid bisection then finds the nearest one; the line
+  always spans -X..+X, so its left and right halves are mirror images).  The shift and what blocked the axis are
+  reported (warning tap_lateral_offset, metrics.center_taps.<name>).
+* Two lateral TAPs (PCT and SCT) never share a height: they sit at -d and +d
+  (P below, S above), the smallest d for which both lines are free.
+* The ends reach past the outermost turn by leg_length (as the legs do) and,
+  with a ring, past the ring; pins have the same name and metal, mirrored,
+  access_direction 'left' / 'right'.
+"""
+import math
+
+import geometry as common
+import leg_gaps
+
+
+def _error(part, code, message, fields=None):
+    return {'part': part, 'code': code, 'message': message, 'fields': fields or []}
+
+
+def _nearest(free, blocked, found, grid):
+    """Grid point nearest to ``blocked`` (not free) that is free, between it and ``found`` (free); bisection."""
+    lo, hi = blocked, found
+    while abs(hi - lo) > 1.5 * grid:
+        middle = round(round((lo + hi) / 2 / grid) * grid, 9)
+        if middle in (lo, hi):
+            break
+        if free(middle):
+            hi = middle
+        else:
+            lo = middle
+    return round(hi, 9)
+
+
+def place(builder, geometry, layers, technology, tap_layer, entries, margin, tolerance, virtual, required_spacing,
+          pair_spacing=None):
+    """Draw lateral leads and pins for ``entries``; returns {name: [shapes]} (empty on error).
+
+    entries: [{'name', 'net', 'midpoint', 'width', 'own': [shapes of its stack / joined hop]}].
+    virtual: [(metals, [x0, y0, x1, y1])] ground shapes drawn later (TAP-metal ones).
+    """
+    grid = builder.grid
+    p = builder.parameters
+    if not entries:
+        return {}
+    width = max(entry['width'] for entry in entries)
+    coil = 0.0
+    for poly in geometry['polygons']:
+        if poly.get('points') and poly.get('net') != 'GND':
+            coil = max(coil, max(abs(x) for x, y in poly['points']))
+    pgs, ring, linked = common.shielding_state(p)
+    ring_on_tap = ring and layers.get('ring') == tap_layer
+    outer = coil
+    if ring:
+        outer = max(outer, float(p.get('ring_extent', 0)) + float(p.get('ring_width', 0)))
+    end = builder.grid_ceil(max(coil + float(p.get('leg_length', 30)), outer + margin + width) if ring
+                            else coil + float(p.get('leg_length', 30)))
+    drop_pad = None
+    drop_metals = set()
+    reach = end
+    if ring_on_tap:
+        # The line cannot cross the ring on its own metal: drop to the winding metal before it.
+        drop_pad = builder.landing_size(tap_layer, layers['body'], width)
+        if drop_pad is None:
+            return {}
+        drop_metals = {metal for via in common._chain(technology, tap_layer, layers['body'])
+                       for metal in (via['lower'], via['upper'])}
+        reach = builder.grid_ceil(coil + margin + drop_pad[0] / 2)
+        if reach + drop_pad[0] / 2 + margin > float(p.get('ring_extent', 0)) - 1e-9:
+            builder.errors.append(_error('tap', 'tap_lateral_blocked',
+                'A lateral TAP lead on the ring metal must drop to the winding metal between the coil and the ring, '
+                'but there is no room; increase ring_extent or choose another TAP metal.', ['ring_extent', 'tap']))
+            return {}
+
+    own_ids = {id(shape) for entry in entries for shape in entry['own']}
+    obstacles = []
+    for poly in geometry['polygons']:
+        if not poly.get('points') or id(poly) in own_ids:
+            continue
+        if poly['layer'] == tap_layer or (ring_on_tap and poly['layer'] in drop_metals | {layers['body']}):
+            obstacles.append((poly, common._bbox(poly['points'])))
+
+    def drawn(w):
+        return 2 * leg_gaps.drawn_half(w, grid)
+
+    def shapes_for(entry, y):
+        """[(layer, points, width)] of one TAP's lateral lead at height y.
+
+        The width is the one the grid path is drawn with (an odd number of grid steps draws one grid
+        wider or narrower), so every check sees the conductor that will exist.
+        """
+        w = drawn(entry['width'])
+        mx, my = entry['midpoint']
+        out = []
+        if abs(my - y) > grid / 2:
+            out.append((tap_layer, [[mx, my], [mx, y]], w))
+        out.append((tap_layer, [[-reach, y], [reach, y]], w))
+        if ring_on_tap:
+            for sign in (-1, 1):
+                out.append((layers['body'], [[sign * reach, y], [sign * end, y]], w))
+        return out
+
+    def conflicts(entry, y, others=()):
+        found = []
+        for layer, points, w in shapes_for(entry, y):
+            stroke = common._stroke(points, w)
+            box = common._bbox(stroke)
+            for metals, area in virtual:
+                # Exact PDK spacing (no grid tolerance): the nearest height is computed against it.
+                if layer in metals and common.polygon_distance(stroke, common._rect(area)) + 1e-9 < \
+                        required_spacing(layer, w):
+                    found.append('ground link')
+            for poly, pbox in obstacles:
+                if layer == tap_layer and poly['layer'] != tap_layer:
+                    continue
+                if layer != tap_layer and poly['layer'] not in drop_metals | {layer}:
+                    continue
+                if pbox[0] > box[2] + margin or pbox[2] < box[0] - margin or \
+                        pbox[1] > box[3] + margin or pbox[3] < box[1] - margin:
+                    continue
+                needed = required_spacing(poly['layer'], max(w, poly.get('width', 0)))
+                if common.polygon_distance(stroke, poly['points']) + 1e-9 < needed:
+                    found.append(poly.get('feature') or poly.get('part') or poly['layer'])
+        # The other lateral TAP: every shape of both leads (stubs and lines) at least lateral_tap_spacing
+        # apart (the PDK spacing when no pair spacing applies).
+        apart = max(margin, pair_spacing or 0.0)
+        for other_entry, other_y in others:
+            for unused_layer, a_points, a_w in shapes_for(entry, y):
+                for unused_layer2, b_points, b_w in shapes_for(other_entry, other_y):
+                    if common.polygon_distance(common._stroke(a_points, a_w), common._stroke(b_points, b_w)) + \
+                            1e-9 < apart:
+                        found.append('the other lateral TAP' if apart == margin else 'lateral_tap_spacing')
+        return sorted(set(found))
+
+    step = max(grid, builder.grid_ceil(width / 4))
+    limit = coil * 0.75
+
+    def blocked_intervals(w):
+        """Open y-intervals where a full-width line of width w would come too close to a TAP-metal shape.
+
+        The line spans the whole coil in x, so its distance to a shape inside that span is the vertical gap
+        to the shape's y-extent: each shape blocks (ymin - w/2 - spacing, ymax + w/2 + spacing).
+        """
+        out = []
+        for poly, pbox in obstacles:
+            if poly['layer'] != tap_layer or pbox[2] < -reach or pbox[0] > reach:
+                continue
+            needed = required_spacing(poly['layer'], max(w, poly.get('width', 0)))
+            out.append((pbox[1] - w / 2 - needed, pbox[3] + w / 2 + needed))
+        for metals, area in virtual:
+            if tap_layer in metals and not (area[2] < -reach or area[0] > reach):
+                needed = required_spacing(tap_layer, w)
+                out.append((area[1] - w / 2 - needed, area[3] + w / 2 + needed))
+        return out
+
+    def free_points(intervals, low, high):
+        """Grid points in [low, high] outside the intervals, nearest to 0 first: per free gap, its point nearest 0."""
+        cuts = sorted((a, b) for a, b in intervals if b > low and a < high)
+        gaps, start = [], low
+        for a, b in cuts:
+            # Open blocked intervals: a gap may be a single point (exactly the spacing on both sides).
+            if a >= start - 1e-9:
+                gaps.append((start, a))
+            start = max(start, b)
+        if start <= high:
+            gaps.append((start, high))
+        points = []
+        for a, b in gaps:
+            if a <= 0 <= b:
+                point = 0.0
+            elif a > 0:
+                point = leg_gaps.grid_ceil(a, grid)
+            else:
+                point = -leg_gaps.grid_ceil(-b, grid)
+            if a - 1e-9 <= point <= b + 1e-9:
+                points.append(round(point, 9))
+        return sorted(set(points), key=lambda y: (abs(y), -y))
+
+    def coarse(free, start, signs):
+        """Former coarse steps + grid bisection (only when the interval candidates all fail, e.g. stubs)."""
+        k = 0
+        while start + k * step <= limit:
+            hits = [sign * (start + k * step) for sign in signs if free(sign * (start + k * step))]
+            if hits:
+                if k:
+                    hits = [_nearest(free, (start + (k - 1) * step) * (1 if y > 0 else -1), y, grid) for y in hits]
+                return min(hits, key=lambda y: (abs(y), -y))
+            k += 1
+        return None
+
+    chosen = {}
+    blocked_axis = {}
+    ordered = sorted(entries, key=lambda entry: (entry['midpoint'][1], entry['name']))
+    if len(ordered) == 1:
+        entry = ordered[0]
+        blocked_axis[entry['name']] = conflicts(entry, 0.0)
+        free = lambda y: not conflicts(entry, y)
+        found = next((y for y in free_points(blocked_intervals(drawn(entry['width'])), -limit, limit) if free(y)), None)
+        if found is None:
+            found = coarse(free, 0.0, (1, -1))
+        if found is not None:
+            chosen[entry['name']] = round(found, 9)
+    else:
+        first, second = ordered
+        # Edge-to-edge distance of the two leads >= lateral_tap_spacing (default: the wider width, never below
+        # the PDK spacing); the lines sit at -d and +d.  Either TAP may take either line: whether a stub
+        # crosses the other line is decided on the drawn shapes, not assumed.
+        gap = max(pair_spacing if pair_spacing is not None else width, margin - 2 * grid)
+        d_min = builder.grid_ceil((gap + (drawn(first['width']) + drawn(second['width'])) / 2) / 2)
+
+        def assignment(d):
+            for low_entry, high_entry in ((first, second), (second, first)):
+                if not conflicts(low_entry, -d) and not conflicts(high_entry, d, ((low_entry, -d),)):
+                    return {low_entry['name']: -d, high_entry['name']: d}
+            return None
+        both = blocked_intervals(max(drawn(first['width']), drawn(second['width'])))
+        mirrored = both + [(-b, -a) for a, b in both]
+        candidates = [d for d in free_points(mirrored, d_min, limit) if d >= d_min - 1e-9]
+        for d in candidates:
+            chosen = assignment(d) or {}
+            if chosen:
+                break
+        if not chosen:
+            d = coarse(lambda value: assignment(abs(value)) is not None, d_min, (1,))
+            chosen = assignment(abs(d)) or {} if d is not None else {}
+        for entry in ordered:
+            blocked_axis[entry['name']] = ['the other lateral TAP (two TAPs never share the axis)']
+    if len(chosen) != len(ordered):
+        builder.errors.append(_error('tap', 'tap_lateral_blocked',
+            'No free height near the horizontal axis for a lateral TAP lead of %s on %s (axis blocked by %s).' % (
+                ', '.join(entry['name'] for entry in ordered), tap_layer,
+                ', '.join(sorted({item for items in blocked_axis.values() for item in items})) or 'nothing'),
+            ['tap', 'tap_lead', 'inner_diameter']))
+        return {}
+
+    created = {}
+    for entry in ordered:
+        name, net, w, y = entry['name'], entry['net'], entry['width'], chosen[entry['name']]
+        before = len(geometry['polygons'])
+        for layer, points, unused_w in shapes_for(entry, y):
+            builder.add_path(points, w, layer, 'tap', net, feature='tap_lateral', terminal_route=name, tap_terminal=name)
+        if ring_on_tap:
+            for sign in (-1, 1):
+                builder.add_via_stack([sign * reach, y], tap_layer, layers['body'], w, 'tap', net)
+        created[name] = geometry['polygons'][before:]
+        for shape in created[name]:
+            if not shape.get('landing'):
+                shape['tap_terminal'] = name      # lead landings stay untagged (only contact stacks carry it)
+        pin_layer = layers['body'] if ring_on_tap else tap_layer
+        half = leg_gaps.pin_half(w, grid, leg_gaps.legacy_quantization(p))
+        depth = min(w, 5.0)
+        for sign, direction in ((-1, 'left'), (1, 'right')):
+            x_outer, x_inner = sign * end, sign * (end - depth)
+            geometry['ports'].append({'name': name, 'layer': pin_layer, 'net': net, 'part': 'tap', 'kind': 'tap',
+                                      'winding': net, 'endpoint': 'center', 'access_direction': direction,
+                                      'lateral': True,
+                                      'bbox': [[builder.snap(min(x_outer, x_inner)), builder.snap(y - half)],
+                                               [builder.snap(max(x_outer, x_inner)), builder.snap(y + half)]]})
+        if abs(y) > grid / 2:
+            builder.warnings.append(_error('tap', 'tap_lateral_offset',
+                'The lateral lead of %s runs %.3f um %s the horizontal axis (axis blocked by %s); left and right '
+                'halves stay mirror images.' % (name, abs(y), 'above' if y > 0 else 'below',
+                                                ', '.join(blocked_axis.get(name) or ['nothing'])),
+                ['tap_lead', 'tap']))
+        record = entry.get('record') or {}
+        metrics = geometry['metrics'].setdefault('center_taps', {}).setdefault(name, {})
+        metrics.update(record)
+        metrics.update(winding=net, midpoint=entry['midpoint'], tap_lead='lateral', lateral_y=y,
+                       lateral_offset=y, lateral_blocked_by=blocked_axis.get(name) or [], lateral_reach=end,
+                       route_layer=tap_layer, pin_layer=pin_layer, exit_x=None, access_direction=['left', 'right'])
+    return created

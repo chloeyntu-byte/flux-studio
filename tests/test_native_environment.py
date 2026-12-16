@@ -317,18 +317,19 @@ class NativeChildIntegrationTests(unittest.TestCase):
 
                 def popen(args, **kwargs):
                     received.append(kwargs['env'])
-                    return SimpleNamespace(returncode=0, communicate=lambda **ignored: ('TFGEN_PDK_SUCCESS\n', None))
+                    return SimpleNamespace(returncode=0, pid=1, wait=lambda **ignored: 0)
 
+                run_dir = directory / ('run-' + str(len(list(directory.iterdir()))))
+                run_dir.mkdir()
                 captured = dict((key, value) for key in KEYS)
                 gui = dict((key, 'gui-only-fixture') for key in KEYS)
                 with self.subTest(value=value), patch.dict(os.environ, gui), \
-                        patch.object(cadence, 'ensure_runtime', return_value={'helper_dirs': []}), \
-                        patch.object(cadence, 'RUNTIME_ENV', captured), \
-                        patch.object(cadence, 'VIRTUOSO', '/inert/virtuoso'), \
-                        patch.object(cadence, 'ENV_FILE', None), \
+                        patch.object(cadence, 'ensure_runtime', return_value={
+                            'helper_dirs': [], 'environment': captured, 'virtuoso': '/inert/virtuoso', 'env_file': None,
+                            'user': 'designer', 'workspace': str(directory)}), \
                         patch.object(cadence.os, 'geteuid', return_value=1234), \
                         patch.object(cadence.subprocess, 'Popen', side_effect=popen):
-                    cadence.run_skill('printf("TFGEN_PDK_SUCCESS\\n")\n', directory, directory)
+                    cadence.run_skill('printf("TFGEN_PDK_SUCCESS\\n")\n', directory, run_dir)
                 self.assertEqual(len(received), 1)
                 child = received[0]
                 self.assertNotIn(None, child.values())

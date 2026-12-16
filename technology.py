@@ -10,9 +10,26 @@ import os
 from pathlib import Path
 import pwd
 import re
+import jobfiles
 
-import cadence
-from cadence import NAME, job_dir, run_skill, skill
+# cadence (the OA / Virtuoso runner) is imported only when a live PDK is probed: the offline API
+# (flux_api catalog / check / generate / sketch) loads this module without it.
+NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,79}$')      # = cadence.NAME (tests/test_ds_ui_api.py)
+
+
+def skill(value):
+    import cadence
+    return cadence.skill(value)
+
+
+def job_dir(*args, **kwargs):
+    import cadence
+    return cadence.job_dir(*args, **kwargs)
+
+
+def run_skill(*args, **kwargs):
+    import cadence
+    return cadence.run_skill(*args, **kwargs)
 
 
 _TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[()]|[^\s()]+')
@@ -251,7 +268,7 @@ def _normalize(records, workspace):
     info = {'layers': [], 'vias': [], 'constraint_groups': [], 'warnings': []}
     layer_data, functions, function_order, resistance = {}, {}, {}, {}
     raw_vias, constraints = [], []
-    for line in records.read_text(encoding='utf-8').splitlines():
+    for line in jobfiles.read_text(records.parent, records.name).splitlines():
         fields = line.split('\t')
         kind = fields.pop(0)
         values = [parse_skill(v) for v in fields]
@@ -494,7 +511,7 @@ def load_profile(filename):
     return tech
 
 
-def load_technology(library, workspace, run_dir=None, cds_lib=None):
+def load_technology(library, workspace, run_dir=None, cds_lib=None, runtime=None):
     """Discover a library's live attached technology in the requested workspace."""
     if not isinstance(library, str) or not NAME.fullmatch(library):
         raise ValueError('Library names must start with a letter and contain only letters, digits and underscores (up to 80 characters).')
@@ -503,10 +520,11 @@ def load_technology(library, workspace, run_dir=None, cds_lib=None):
         if workspace.name != 'cds.lib':
             raise ValueError('The workspace file must be cds.lib.')
         workspace = workspace.parent
+    import cadence
     mapping = cadence.runtime_config.resolve_mapping(workspace, cds_lib)
     if not mapping.is_file():
         raise ValueError('The selected workspace has no cds.lib.')
-    directory = Path(run_dir).resolve() if run_dir is not None else job_dir('technology')
+    directory = Path(run_dir).resolve() if run_dir is not None else job_dir('technology', runtime=runtime)
     if not directory.exists():
         directory.mkdir(parents=True, exist_ok=False)
         directory.chmod(0o755)
@@ -514,11 +532,12 @@ def load_technology(library, workspace, run_dir=None, cds_lib=None):
             account = pwd.getpwnam(cadence.OWNER)
             os.chown(directory, account.pw_uid, account.pw_gid)
     records = directory / 'technology.tsv'
-    stdout = run_skill(_probe_source(library, records), workspace, directory, cds_lib=str(mapping) if cds_lib else None)
+    extra = {'runtime': runtime} if runtime is not None else {}
+    stdout = run_skill(_probe_source(library, records), workspace, directory, cds_lib=str(mapping) if cds_lib else None, **extra)
     if 'TFGEN_PDK_SUCCESS' not in stdout or not records.is_file():
         raise RuntimeError('The PDK query returned no success marker. See this task\'s logs.')
     result = _normalize(records, workspace)
     result['run_dir'] = str(directory)
     result['cds_lib'] = str(mapping)
-    (directory / 'technology.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    jobfiles.write_new(directory, 'technology.json', json.dumps(result, ensure_ascii=False, indent=2), 0o644)
     return result

@@ -132,7 +132,7 @@ class PlacementTests(LegPinTestCase):
                 self.assertIn(code, [e['code'] for e in result['errors']])
 
     def test_rectangles_overlapping_at_a_bend_are_rejected(self):
-        # Review T-0192: distinct path intervals can still overlap physically at a corner.
+        # Review: distinct path intervals can still overlap physically at a corner.
         plain = self.preview('differential_inductor')
         leg = next(l for l in leg_pins.legs(plain['geometry']) if l['id'] == 'L1')
         segments = leg_pins._segments_from_end(leg['centerline'])

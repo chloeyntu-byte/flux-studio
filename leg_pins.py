@@ -17,6 +17,19 @@ legs:
   divided by the leg length.  When a sweep changes the leg length, every pin
   keeps its relative position, so pin spacings scale with the leg.
 * ``length`` is the pin length along the leg in um; the width is the leg width.
+* Instead of ``ratio`` a pin may give its absolute position (one of the three):
+
+  - ``from_root_um``: distance in um along the leg centreline from the leg
+    *root* (where the leg leaves the coil, the first centreline point) to the
+    pin *centre*.  It does not scale with the leg length, so a longer leg
+    (sweep or extension) keeps the pin at the same physical point.
+  - ``at``: ``[x, y]`` in um, the pin centre in the design's own frame.  The
+    point must lie on the leg metal (at most half the leg width from the
+    centreline); the pin is centred on its projection onto the centreline.
+
+  A position past the free end is the error ``leg_pin_beyond_leg``; it carries
+  ``required_extension_um`` so a caller may lengthen the leg
+  (``flux_api.generate(..., extend_legs=True)``) instead.
 * A leg missing from the layout keeps its default pin (for example a TAP leg
   that appears only after the TAP is enabled).  An empty list removes it.
 
@@ -34,6 +47,12 @@ DEFAULT_LENGTH = 1.0
 LEG_PARTS = ('legs', 'tap')
 SHIELD_PARTS = ('pgs', 'ring', 'ground_route')
 MAX_PINS_PER_LEG = 32
+POSITION_KEYS = ('ratio', 'from_root_um', 'at')
+# How the outside world connects to the pin (EMX port type).  None: the former behaviour (a one-direction
+# pin facing the free end; EMX snaps its label to the nearest edge).  'bottom': a landing from below (a via
+# stack of the Active side): a four-direction pin, an EMX internal port of the pin's size on the conductor
+# bottom.  'edge': a connection through the leg's end cross-section: only at the free end.
+CONTACTS = (None, 'bottom', 'edge')
 _EPS = 1e-9
 
 
@@ -63,7 +82,8 @@ def _final_run(line):
 
 
 def _is_leg_port(port):
-    return (port.get('kind', 'signal') in ('signal', 'tap') and port.get('net') != 'GND' and
+    # Lateral TAP pins (two same-name pins at the ends of one lead) stay where they are drawn.
+    return (port.get('kind', 'signal') in ('signal', 'tap') and port.get('net') != 'GND' and not port.get('lateral') and
             port.get('part', 'legs') in LEG_PARTS and isinstance(port.get('bbox'), list))
 
 
@@ -145,15 +165,41 @@ def normalize_layout(layout):
             name = pin.get('name')
             if not isinstance(name, str) or not NAME.fullmatch(name):
                 raise ValueError('Pin names start with a letter and use letters, digits and underscores (%r).' % (name,))
+            modes = [key for key in POSITION_KEYS if pin.get(key) is not None]
+            if len(modes) > 1:
+                raise ValueError('Pin %s gives its position twice (%s); use one of ratio, from_root_um, at.'
+                                 % (name, ', '.join(modes)))
+            mode = modes[0] if modes else 'ratio'
+            contact = pin.get('contact')
+            if contact not in CONTACTS:
+                raise ValueError('Pin %s: contact must be one of %s.' % (name, ', '.join(str(c) for c in CONTACTS)))
             try:
-                ratio = float(pin.get('ratio', 0.0))
                 length = float(pin.get('length', DEFAULT_LENGTH))
             except (TypeError, ValueError):
-                raise ValueError('Pin %s needs numeric ratio and length.' % name)
-            if isinstance(pin.get('ratio'), bool) or isinstance(pin.get('length'), bool) or \
-                    not math.isfinite(ratio) or not 0 <= ratio <= 1 or not math.isfinite(length) or length <= 0:
-                raise ValueError('Pin %s needs 0 <= ratio <= 1 and a positive length.' % name)
-            rows.append(dict(name=name, ratio=ratio, length=length))
+                raise ValueError('Pin %s needs a numeric length.' % name)
+            if isinstance(pin.get('length'), bool) or not math.isfinite(length) or length <= 0:
+                raise ValueError('Pin %s needs a positive length.' % name)
+            if mode == 'ratio':
+                try:
+                    ratio = float(pin.get('ratio', 0.0))
+                except (TypeError, ValueError):
+                    raise ValueError('Pin %s needs numeric ratio and length.' % name)
+                if isinstance(pin.get('ratio'), bool) or not math.isfinite(ratio) or not 0 <= ratio <= 1:
+                    raise ValueError('Pin %s needs 0 <= ratio <= 1 and a positive length.' % name)
+                rows.append(dict(name=name, ratio=ratio, length=length))
+            elif mode == 'from_root_um':
+                value = pin['from_root_um']
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError('Pin %s needs from_root_um >= 0 (um from the leg root to the pin centre).' % name)
+                rows.append(dict(name=name, from_root_um=float(value), length=length))
+            else:
+                value = pin['at']
+                if (not isinstance(value, (list, tuple)) or len(value) != 2 or
+                        any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in value)):
+                    raise ValueError('Pin %s needs at = [x, y] in um (the pin centre).' % name)
+                rows.append(dict(name=name, at=[float(value[0]), float(value[1])], length=length))
+            if contact is not None:
+                rows[-1]['contact'] = contact
         clean[leg] = rows
     return clean
 
@@ -167,6 +213,8 @@ def is_default(layout, geometry, grid=0.001):
         if expected is None or len(pins) != len(expected):
             return False
         for pin, reference in zip(pins, expected):
+            if 'ratio' not in pin:
+                return False
             if pin['name'] != reference['name'] or abs(pin['ratio']) > 1e-9 or abs(pin['length'] - reference['length']) > 1e-6:
                 return False
     return True
@@ -188,21 +236,87 @@ def _snap(value, grid):
     return round(round(value / grid) * grid, 9)
 
 
+def project(leg, point):
+    """Distance from the leg root of the centreline point nearest ``point``.
+
+    Returns ``(distance_from_root, offset, beyond)``: ``offset`` is the
+    distance of ``point`` from the centreline; ``beyond`` > 0 when the point
+    lies past the free end on the extension of the final straight run (then
+    ``distance_from_root`` = leg length + beyond and ``offset`` is measured from
+    that extension).
+    """
+    line = leg['centerline']
+    best, walked = None, 0.0
+    for a, b in zip(line, line[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        span = math.hypot(dx, dy)
+        if span <= _EPS:
+            continue
+        t = max(0.0, min(span, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / span))
+        x, y = a[0] + dx * t / span, a[1] + dy * t / span
+        offset = math.hypot(point[0] - x, point[1] - y)
+        if best is None or offset < best[1] - 1e-9:
+            best = (walked + t, offset, 0.0)
+        walked += span
+    a, b = line[-2], line[-1]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    span = math.hypot(dx, dy)
+    if span > _EPS:
+        t = ((point[0] - b[0]) * dx + (point[1] - b[1]) * dy) / span
+        if t > _EPS:
+            x, y = b[0] + dx * t / span, b[1] + dy * t / span
+            offset = math.hypot(point[0] - x, point[1] - y)
+            if best is None or offset < best[1] - 1e-9:
+                best = (walked + t, offset, t)
+    return best
+
+
+def _grid_up(value, grid):
+    return round(math.ceil(value / grid - 1e-6) * grid, 9)
+
+
 def place(leg, pin, grid=0.001):
     """Physical placement of one pin on one leg.
 
-    Returns ``(port, problem)``; ``problem`` is an error dict or None.  The pin
-    starts ``ratio * leg length`` from the free end, is pushed back inside the
-    leg, and is kept within one straight segment.
+    Returns ``(port, problem)``; ``problem`` is an error dict or None.  A
+    ``ratio`` pin starts ``ratio * leg length`` from the free end and is pushed
+    back inside the leg; a ``from_root_um`` / ``at`` pin is centred at its exact
+    distance from the leg root and is never moved (``leg_pin_beyond_leg`` with
+    ``required_extension_um`` when it lies past the free end).  Every pin is
+    kept within one straight segment.
     """
     length = pin['length']
     total = leg['length']
     if length > total + _EPS:
         return None, _error('legs', 'leg_pin_too_long', 'Pin %s (%.4g um) is longer than leg %s (%.4g um).'
                             % (pin['name'], length, leg['id'], total))
-    # Only the leg end clamps the pin (a pin at the end stays at the end); a pin
-    # is never moved silently, so its stored ratio is its real position.
-    start = min(max(0.0, pin['ratio'] * total), total - length)
+    mode = next((key for key in POSITION_KEYS if pin.get(key) is not None), 'ratio')
+    from_root = None
+    if mode == 'ratio':
+        # Only the leg end clamps the pin (a pin at the end stays at the end); a pin
+        # is never moved silently, so its stored ratio is its real position.
+        start = min(max(0.0, pin['ratio'] * total), total - length)
+    else:
+        if mode == 'at':
+            from_root, offset, beyond = project(leg, pin['at'])
+            if offset > leg['width'] / 2 + max(grid, 1e-6):
+                return None, _error('legs', 'leg_pin_off_leg', 'Pin %s at (%.4f, %.4f) is %.4g um from the centreline of leg %s '
+                                    '(half width %.4g um); put it on the leg metal.'
+                                    % (pin['name'], pin['at'][0], pin['at'][1], offset, leg['id'], leg['width'] / 2))
+        else:
+            from_root = pin['from_root_um']
+        if from_root - length / 2 < -_EPS:
+            return None, _error('legs', 'leg_pin_before_root', 'Pin %s (centre %.4g um from the root of leg %s, %.4g um long) '
+                                'reaches into the coil; move it at least %.4g um from the root.'
+                                % (pin['name'], from_root, leg['id'], length, length / 2))
+        start = total - from_root - length / 2
+        if start < -_EPS:
+            need = _grid_up(-start, grid)
+            problem = _error('legs', 'leg_pin_beyond_leg', 'Pin %s (centre %.4g um from the root) lies past the free end of leg %s '
+                             '(%.4g um long); the leg needs %.4g um more.' % (pin['name'], from_root, leg['id'], total, need))
+            problem.update(leg=leg['id'], pin=pin['name'], required_extension_um=need, leg_length_um=round(total, 9))
+            return None, problem
+        start = max(0.0, start)
     segments = _segments_from_end(leg['centerline'])
     chosen = next((row for row in segments if row[0] - _EPS <= start < row[1] - _EPS), segments[-1])
     s0, s1, a, b = chosen
@@ -231,12 +345,23 @@ def place(leg, pin, grid=0.001):
     own_name = pin['name'] == leg['id']
     # A pin keeping its leg's default name keeps the default winding role, so
     # the built-in L/Q/k pairs still apply; any other pin is role-free.
+    contact = pin.get('contact')
+    if contact == 'edge' and start > _EPS:
+        return None, _error('legs', 'leg_pin_edge_contact', 'Pin %s has an edge contact but lies %.4g um from the free end of leg %s; '
+                            'an edge port needs the leg end (or use contact bottom).' % (pin['name'], start, leg['id']))
+    if contact == 'bottom':
+        direction = 'internal'
     port = dict(name=pin['name'], layer=leg['layer'], bbox=box, net=leg['net'], part=leg['part'],
                 kind='tap' if leg['kind'] == 'tap' else 'signal',
                 winding=default.get('winding') if own_name else None,
                 endpoint=default.get('endpoint') if own_name else None,
-                access_direction=direction, leg=leg['id'], leg_ratio=pin['ratio'],
+                access_direction=direction, leg=leg['id'],
+                leg_ratio=pin['ratio'] if mode == 'ratio' else round(start / total, 9),
                 leg_distance=round(start, 9), custom_leg_pin=True)
+    if mode != 'ratio':
+        port.update(position_mode=mode, leg_from_root=round(from_root, 9))
+    if contact is not None:
+        port.update(contact=contact, emx_contact=contact)
     return port, None
 
 
@@ -317,17 +442,21 @@ def apply_layout(result, layout, grid=0.001):
     geometry['ports'] = placed + ports
     geometry.setdefault('metrics', {})['leg_pins'] = dict(
         custom=True, legs={leg_id: round(leg['length'], 9) for leg_id, leg in found.items()},
-        pins=[dict(name=p['name'], leg=p['leg'], distance=p['leg_distance']) for p in placed])
+        pins=[dict(name=p['name'], leg=p['leg'], distance=p['leg_distance'],
+                   **({'from_root': p['leg_from_root'], 'mode': p['position_mode']} if 'position_mode' in p else {}))
+              for p in placed])
     result.setdefault('warnings', []).extend(warning for warning in warnings if warning not in result['warnings'])
     return result
 
 
-def overlaps(ports):
+def overlaps(ports, allow_same_terminal=False):
     """Errors for pins whose snapped rectangles overlap on the same layer."""
     problems = []
     for i, a in enumerate(ports):
         for b in ports[:i]:
             if a['layer'] != b['layer']:
+                continue
+            if allow_same_terminal and all(a.get(key) == b.get(key) for key in ('name', 'leg', 'net', 'contact')):
                 continue
             (ax0, ay0), (ax1, ay1) = a['bbox']
             (bx0, by0), (bx1, by1) = b['bbox']
@@ -374,3 +503,25 @@ def layout_pin_names(layout, default_names=()):
             if pin['name'] not in names:
                 names.append(pin['name'])
     return names
+
+
+def as_ratio(leg, pin, grid=0.001):
+    """The ratio form of a pin (any position mode) on this leg, or None if it does not fit."""
+    if 'ratio' in pin:
+        return dict(pin)
+    port, problem = place(leg, pin, grid)
+    if problem:
+        return None
+    out = dict(name=pin['name'], ratio=round(min(1.0, port['leg_distance'] / leg['length']), 9), length=pin['length'])
+    if pin.get('contact') is not None:
+        out['contact'] = pin['contact']
+    return out
+
+
+def extension_requests(errors):
+    """``{leg: um}`` the legs must grow by, from ``leg_pin_beyond_leg`` errors (largest per leg)."""
+    need = {}
+    for error in errors or []:
+        if error.get('code') == 'leg_pin_beyond_leg' and error.get('leg'):
+            need[error['leg']] = max(need.get(error['leg'], 0.0), float(error['required_extension_um']))
+    return need

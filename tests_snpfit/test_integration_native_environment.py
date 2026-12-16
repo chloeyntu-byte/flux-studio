@@ -25,7 +25,7 @@ class NativeEnvironmentIntegrationTest(unittest.TestCase):
             self.assertIn('LD=<native-only> PY=<> TK_SET=<>',text)
             self.assertNotIn('gui-only',text)
             self.assertIn(str(bindir),text)
-            self.assertNotIn('/opt/eda/cadence/IC618',json.dumps(receipt))
+            self.assertNotIn('/install/cadence/IC',json.dumps(receipt))
             self.assertEqual(receipt['argv'][4], '')
 
     def test_tools_discovered_only_from_supplied_runtime(self):

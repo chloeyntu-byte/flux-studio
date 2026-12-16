@@ -62,24 +62,33 @@ def verify_readback(readback, geometry, grid):
     actual_vias = [row for row in rows if row[0] == 'VIA']
     if len(actual_vias) != len(geometry['vias']):
         raise RuntimeError('OA native via count does not match the applied geometry.')
-    expected_vias = sorted(geometry['vias'], key=lambda v: (v['via_def'], tuple(v['origin'])))
-    actual_vias.sort(key=lambda r: (sexpr(r[1]), tuple(sexpr(r[2]))))
     via_figures = [r for r in rows if r[0] == 'VIAFIG']
+    # Newer readbacks carry an instance number on VIA (column 6) and VIAFIG (column 5):
+    # two arrays of one definition at one origin (same net, different shape) are checked one by one.
+    by_instance = all(len(r) > 6 for r in actual_vias) and all(len(r) > 5 for r in via_figures)
     total_cuts = 0
-    for via, row in zip(expected_vias, actual_vias):
-        if sexpr(row[1]) != via['via_def'] or not close_numbers(sexpr(row[2]), via['origin'], grid/2):
-            raise RuntimeError('OA native via definition or origin does not match the applied geometry.')
-        if sexpr(row[5]) != via['net']:
-            raise RuntimeError('OA native via net does not match the applied geometry.')
+    unused = list(actual_vias)
+    for via in sorted(geometry['vias'], key=lambda v: (v['via_def'], tuple(v['origin']))):
         span = [via['columns'] * via['cut_size'][0] + (via['columns']-1) * via['cut_spacing'][0],
                 via['rows'] * via['cut_size'][1] + (via['rows']-1) * via['cut_spacing'][1]]
         enc = [max(via['lower_enclosure'][k], via['upper_enclosure'][k]) for k in (0, 1)]
         predicted = [[via['origin'][k] - span[k]/2 - enc[k] for k in (0, 1)],
                      [via['origin'][k] + span[k]/2 + enc[k] for k in (0, 1)]]
+        placed = [r for r in unused if sexpr(r[1]) == via['via_def'] and close_numbers(sexpr(r[2]), via['origin'], grid/2)]
+        if not placed:
+            raise RuntimeError('OA native via definition or origin does not match the applied geometry.')
+        fits = [r for r in placed if close_numbers(sexpr(r[3]), predicted, grid/2 + 1e-6)]
+        row = next((r for r in fits if sexpr(r[5]) == via['net']), fits[0] if fits else placed[0])
+        unused.remove(row)
+        if sexpr(row[5]) != via['net']:
+            raise RuntimeError('OA native via net does not match the applied geometry.')
         if not close_numbers(sexpr(row[3]), predicted, grid/2 + 1e-6):
             raise RuntimeError('OA native via enclosure dimensions do not match the calculated rules.')
-        master_figures = [r for r in via_figures
-                          if sexpr(r[2]) == via['via_def'] and close_numbers(sexpr(r[1]), via['origin'])]
+        if by_instance:
+            master_figures = [r for r in via_figures if r[5] == row[6]]
+        else:
+            master_figures = [r for r in via_figures
+                              if sexpr(r[2]) == via['via_def'] and close_numbers(sexpr(r[1]), via['origin'])]
         # Master figures are local to the via origin. Check both conductor
         # layers: the combined via bbox only exposes the larger enclosure.
         for side in ('lower', 'upper'):
@@ -129,9 +138,29 @@ def verify_readback(readback, geometry, grid):
         wanted = sorted(port['access_direction'] for port in ports if port.get('access_direction'))
         if wanted:
             directions = pin_access.get(name, [])
+
+            def access(value):
+                # An internal pin (tap_lead none) is written with all four directions.
+                value = sexpr(value)
+                if isinstance(value, list) and sorted(map(str, value)) == ['bottom', 'left', 'right', 'top']:
+                    return 'internal'
+                return str(value[0]) if value else ''
             if (len(directions) != len(ports) or any(sexpr(d[3]) != 'inputOutput' for d in directions) or
-                    sorted(str(sexpr(d[2])[0]) if sexpr(d[2]) else '' for d in directions) != wanted):
+                    sorted(access(d[2]) for d in directions) != wanted):
                 raise RuntimeError('OA native pin access direction or terminal direction does not match the extraction contract.')
+            # Pin by pin (as the EMX source readback matches GDS pins): each expected pin needs a read-back pin
+            # with the same rectangle, layer and access direction.  Rows without a rectangle (older readbacks)
+            # fall back to the per-terminal comparison above.
+            if all(len(d) >= 6 for d in directions):
+                remaining = list(directions)
+                for port in ports:
+                    found = next((d for d in remaining if close_numbers(sexpr(d[4]), port['bbox'], grid / 2) and
+                                  str(sexpr(d[5])) == str([port['layer'], 'drawing']) and
+                                  access(d[2]) == port.get('access_direction', access(d[2]))), None)
+                    if found is None:
+                        raise RuntimeError('OA pin %s: no read-back pin with the same rectangle, layer and access '
+                                           'direction.' % name)
+                    remaining.remove(found)
     expected_groups = Counter()
     for figures in (geometry['polygons'], geometry['vias'], geometry['ports']):
         for figure in figures:

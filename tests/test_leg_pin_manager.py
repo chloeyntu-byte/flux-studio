@@ -440,7 +440,7 @@ class LegPinManagerTests(unittest.TestCase):
         self.assertNotEqual(self.app.view, view)                    # empty space still pans
 
     def test_tiny_drag_delete_during_drag_and_cancel_refresh_leave_no_stale_state(self):
-        # Review T-0193.
+        # Review.
         self.enter()
         self.click_leg('L1', 20.0)
         self.app.add_leg_pin()
@@ -498,7 +498,7 @@ class LegPinManagerTests(unittest.TestCase):
         self.assertEqual(self.app._stored_layout(self.app.leg_layout), before)
 
     def test_restoring_the_applied_model_keeps_another_models_draft_pins(self):
-        # Review T-0192: restore must touch only the applied model's pins.
+        # Review: restore must touch only the applied model's pins.
         self.enter()
         self.click_leg('L1', 20.0)
         self.app.add_leg_pin()

@@ -58,9 +58,9 @@ class PortableRuntimeTests(unittest.TestCase):
 
     def test_path_resolution_uses_selected_installation_helpers_and_no_env_file(self):
         discovered = self.discover()
-        self.assertEqual(discovered['virtuoso'], str(self.binary.resolve()))
+        self.assertEqual(discovered['virtuoso'], str(self.link))   # PATH symlink kept, not resolved
         self.assertEqual(discovered['helper_dirs'], [str(self.install / 'tools/bin'),
-                        str(self.install / 'tools.lnx86/bin'), str(self.install / 'tools.lnx86/dfII/bin'), str(self.binary.parent)])
+                        str(self.install / 'tools.lnx86/bin'), str(self.install / 'tools.lnx86/dfII/bin'), str(self.binary.parent), str(self.link.parent)])
         self.assertIsNone(discovered['env_file'])
         self.assertEqual(discovered['source'], 'launch PATH')
         self.assertEqual(discovered['user'], 'design_user')
@@ -136,7 +136,7 @@ class PortableRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'design user'):
                 self.discover()
         with patch.object(runtime.os, 'geteuid', return_value=0), patch.dict(os.environ, {'TFGEN_RUN_USER': 'root'}):
-            with self.assertRaisesRegex(ValueError, 'design user'):
+            with self.assertRaisesRegex(ValueError, 'not owned by the running account'):
                 self.discover()
 
     def test_root_can_resolve_exact_source_owner_without_fixed_username(self):
@@ -212,8 +212,12 @@ class ExactLibraryTests(unittest.TestCase):
         self.environment.stop()
         self.temp.cleanup()
 
-    def permit(self, path=None, record=None, context=None):
-        return runtime.permitted_library(str(path or self.library), str(self.workspace), record or self.record, context)
+    def permit(self, path=None, record=None, context=None, snapshot=None):
+        snapshot = snapshot or {'virtuoso': str(self.root / 'bin/virtuoso'), 'user': 'design_user',
+                                'workspace': str(self.workspace), 'cds_lib': str(self.mapping),
+                                'design_root': os.environ.get('TFGEN_DESIGN_ROOT') or None}   # as discover_runtime records it
+        return runtime.permitted_library(str(path or self.library), str(self.workspace), record or self.record, context,
+                                         runtime=snapshot)
 
     def test_exact_probed_design_library_in_tmp_is_permitted(self):
         self.assertEqual(self.permit(), self.library)
@@ -255,9 +259,8 @@ class ExactLibraryTests(unittest.TestCase):
         target = install / 'share/cdssetup/vendor_library'
         target.mkdir(parents=True)
         record = dict(self.record, library_path=str(target))
-        with patch.object(runtime, 'LAST_RUNTIME', {'virtuoso': str(binary)}):
-            with self.assertRaisesRegex(ValueError, 'Cadence installation'):
-                self.permit(path=target, record=record)
+        with self.assertRaisesRegex(ValueError, 'Cadence installation'):
+            self.permit(path=target, record=record, snapshot={'virtuoso': str(binary), 'user': 'design_user'})
 
     def test_missing_workspace_mapping_is_refused(self):
         self.mapping.unlink()

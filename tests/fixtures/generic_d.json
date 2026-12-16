@@ -310,5 +310,18 @@
         1.1
       ]
     }
-  ]
+  ],
+  "contract_constraints": {
+    "leg_layers": [
+      "M9"
+    ],
+    "leg_shadow_layers": [
+      "M1",
+      "M2",
+      "M3",
+      "M4",
+      "M5",
+      "M6"
+    ]
+  }
 }
