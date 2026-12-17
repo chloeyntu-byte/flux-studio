@@ -14,7 +14,7 @@ Parametric RF inductor and transformer layouts, EMX campaigns, and equivalent-ci
 - Load further structures — transformers, single-ended or tapped inductors, baluns, your own variants — as [structure packs](docs/STRUCTURE_PACKS.md). Pack models get the same parameter panel, rule checks, native generation, EMX, optimization and SNPFit hand-off as the built-in inductor.
 - Place your own pins along the terminal leads with the **Leg Pin manager**, and point every EMX objective or constraint at the pins it should be measured between.
 - Look at the applied layout in **3D** next to the 2D editor (optional, through [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)).
-- Read user technology JSON for offline geometry, or discover the technology attached to a user-owned OA design library for native layout generation.
+- Read user technology JSON for offline geometry, or discover the technology attached to a user-owned OA design library for native layout generation; bind one workspace library from its `cds.lib` (dialog or `TFGEN_LIBRARY`) and lock the session to its technology.
 - Configure EMX, sweep typed parameters, optimize multiple objectives, inspect candidate tables, heatmaps, surfaces and retained SNP results.
 - Drive Flux without the GUI: `flux_api` / `flux_cli.py` catalog, check, generate, leg-gap range, offline sketch and form rules for external UIs; Passive_TOP assembly of several magnetics in one cell with one multi-port EMX; real-metal connectivity (`magconn`) and passivity / causality checks of N-port results (`nport_checks`).
 - Take designs from another tool: `app.py --design FILE` loads a design file or a `ds.flux_handoff.v1` package; `flux_api.design_digest` gives both sides the same geometry identity, and every EMX candidate records the hand-off with the digest of the design it actually generated. Running Flux on another machine or as root: [docs/PORTABILITY.md](docs/PORTABILITY.md).
@@ -243,7 +243,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md). Current counts: Flux 822 passed, 9 skipped (7 need a second native account, 2 document the v1.3 legacy-file change); SNPFit 161 passed, 3 skipped.
+Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md). Current counts: Flux 855 passed, 9 skipped (7 need a second native account, 2 document the v1.3 legacy-file change); SNPFit 161 passed, 3 skipped.
 
 ## Limitations
 

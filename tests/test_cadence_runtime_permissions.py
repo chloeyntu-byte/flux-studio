@@ -97,6 +97,30 @@ if __name__ == '__main__': unittest.main()
 
 
 @unittest.skipUnless(os.geteuid() == 0 and shutil.which('runuser', path='/usr/sbin:/sbin'), 'requires root and runuser')
+class SkillChildUmask(unittest.TestCase):
+    def test_cells_made_by_the_child_are_readable_despite_a_private_launcher_umask(self):
+        import pwd, stat, tempfile, shutil
+        import cadence
+        base = tempfile.mkdtemp(prefix='flux-umask-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(shutil.rmtree, base, True)
+        os.chmod(base, 0o755)
+        work, job = Path(base) / 'ws', Path(base) / 'job'
+        work.mkdir(); job.mkdir()
+        fake = Path(base) / 'virtuoso'
+        fake.write_text('#!/bin/sh\nmkdir cell_x && mkdir cell_x/layout && echo data > cell_x/layout/layout.oa && echo TFGEN_SUCCESS\n')
+        fake.chmod(0o755)
+        snapshot = dict(environment={}, virtuoso=str(fake), env_file=None, user=pwd.getpwuid(os.getuid()).pw_name,
+                        workspace=str(work), cds_lib=str(work / 'cds.lib'), helper_dirs=[])
+        old = os.umask(0o077)           # what the launcher leaves behind
+        try:
+            cadence.run_skill('', work, job, runtime=snapshot)
+        finally:
+            os.umask(old)
+        mode = lambda p: stat.S_IMODE(os.stat(str(p)).st_mode)
+        self.assertEqual(mode(work / 'cell_x'), 0o755)
+        self.assertEqual(mode(work / 'cell_x/layout/layout.oa'), 0o644)
+
+
 class NativeTraversalMinimalPath(unittest.TestCase):
     """xenv 2026-12-15: a caller with a minimal PATH (env -i, cron, desktop launcher: no /usr/sbin) still finds runuser."""
 

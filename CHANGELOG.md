@@ -1,6 +1,14 @@
 # Changelog
 
-## v1.3.0 — unreleased
+## v1.3.1 — 2026-12-17
+
+- Workspace library binding (`workspace_library.py`): Load library opens a file dialog for the workspace `cds.lib` (INCLUDE / SOFTINCLUDE, quotes and UNDEFINE honoured) and lists the libraries it defines; the chosen library and its technology are then locked for the session, and hand-off metals the technology lacks are replaced and reported as conflicts. `TFGEN_LIBRARY` (with `TFGEN_CDS_LIB` / `TFGEN_WORKSPACE`) binds a library at start without a dialog.
+- Launcher: `TFGEN_LIBRARY` is read from `flux_config.sh` as a name, not anchored as a path.
+- EMX: the requirement to run as a non-root design user is reported when a library is bound and when a run is refused; default timeout 1800 s, and a timeout points to EMX Settings.
+- License problems give actionable hints in errors and in `flux_doctor.py`; the runtime falls back to the default Cadence environment script when none is configured.
+- Cadence child processes run with umask 022, so cells written to the library are readable by the design user.
+
+## v1.3.0 — 2026-12-16
 
 - Headless API (`flux_api.py`, `flux_cli.py catalog / check / generate / leg-gap-range`): structure catalog with form metadata, version and option rules; design check; generation with pins; leg-gap range; offline sketch on a nominal stack (`flux_nominal_technology.json`, invented metals).
 - External UI API (`flux_form.py`, `flux_ds.py`, `flux_version.py`): `version`, `form_rules` / `form_values`, rule expressions, semantics, TAP capability, `compat`, `extent`, `feasible_layouts`. In this edition `compat()` publishes no development-history commits (`since` and `reference` are null).

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-KEYS=('TFGEN_EMX','TFGEN_EMX_CONFIG','TFGEN_EMX_PROCESS','TFGEN_EMX_LAYER_MAP','TFGEN_STRMOUT')
+KEYS=('TFGEN_EMX','TFGEN_EMX_CONFIG','TFGEN_EMX_PROCESS','TFGEN_EMX_LAYER_MAP','TFGEN_STRMOUT','TFGEN_LIBRARY','TFGEN_RUN_USER')
 SCRIPT=Path(__file__).resolve().parents[1]/'scripts/select_python.sh'
 
 
@@ -55,6 +55,14 @@ class EMXLauncherConfiguration(unittest.TestCase):
         values=self.load("TFGEN_EMX='./not installed/emx'\nTFGEN_EMX_CONFIG='./not installed/config.il'\n")
         self.assertEqual(Path(values['TFGEN_EMX']).resolve(),self.project/'not installed/emx')
         self.assertEqual(Path(values['TFGEN_EMX_CONFIG']).resolve(),self.project/'not installed/config.il')
+
+    def test_library_name_and_run_user_are_not_anchored_as_paths(self):
+        # TFGEN_LIBRARY is a library name, TFGEN_RUN_USER a user name: neither may become <cwd>/<value>.
+        values=self.load("TFGEN_EMX_CONFIG='./c.il'\n",{'TFGEN_LIBRARY':'SomeLib','TFGEN_RUN_USER':'designer'})
+        self.assertEqual(values['TFGEN_LIBRARY'],'SomeLib')
+        self.assertEqual(values['TFGEN_RUN_USER'],'designer')
+        values=self.load("TFGEN_LIBRARY=ConfigLib\n")
+        self.assertEqual(values['TFGEN_LIBRARY'],'ConfigLib')
 
 
 if __name__=='__main__':unittest.main()

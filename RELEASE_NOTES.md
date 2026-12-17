@@ -1,3 +1,12 @@
+# Flux Studio v1.3.1
+
+Workspace library binding and runtime fixes.
+
+- **Workspace library.** Load library now opens a file dialog: pick the workspace `cds.lib` (or a folder), then one of the libraries it defines. The library and its technology are locked for the session; metals named by a hand-off package that the technology lacks are replaced and reported. `TFGEN_LIBRARY` binds a library at start without a dialog (see [docs/PORTABILITY.md](docs/PORTABILITY.md)).
+- **Fixes.** `TFGEN_LIBRARY` is not treated as a path by the launcher; EMX reports the non-root requirement earlier, uses a 1800 s default timeout and points timeouts to EMX Settings; license errors carry actionable hints; Cadence children use umask 022 so written cells are readable by the design user.
+
+---
+
 # Flux Studio v1.3.0
 
 A headless API, a hand-off format for designs coming from other tools, Passive_TOP assembly and safer native job folders. The open-source edition still builds only the differential inductor.

@@ -54,6 +54,7 @@ from structures import (TAP_SWITCHES, tap_enabled, tap_layer_required, role_requ
 import structure_rules
 import leg_pins
 import runtime_config
+import workspace_library
 
 ROOT = Path(__file__).resolve().parent
 PIN_LABEL_FONT = ('liberation sans', -8)  # Fixed pixels: discreet at every Tk DPI.
@@ -387,6 +388,11 @@ class ScrollPage(ttk.Frame):
 
 
 class TransformerApp:
+    bound_library = None             # class defaults: controllers built without __init__ (tests) read them
+    bound_request = None
+    workspace_warnings = ()
+    library_dialog = None
+
     def __init__(self, root, launch_context=None, technology_path=None):
         self.root = root
         root.title(TITLE)
@@ -403,6 +409,10 @@ class TransformerApp:
         self.dirty = True
         self.parameter_controls = []
         self.library = None
+        self.bound_library = None          # workspace library the session is locked to (name)
+        self.bound_request = None          # (name, workspace, cds_lib) of the last bind
+        self.workspace_warnings = []       # conflicts between a hand-off and the bound library's technology
+        self.library_dialog = None
         self.warned_library_provenances = set()
         self.geometry = None
         self.geometry_design = None
@@ -487,8 +497,8 @@ class TransformerApp:
         self._poll_after = self.root.after(60, self._poll)
         if technology_path:
             self.root.after(120, lambda: self.load_technology_file(technology_path))
-        elif launch_context:
-            self.root.after(120, self.load_context)
+        elif launch_context or os.environ.get(workspace_library.ENV_LIBRARY, '').strip():
+            self.root.after(120, self.startup_library)
         else:
             self.connection.set('Offline workspace')
             self.runtime_info.set('Choose a technology JSON or connect your Cadence workspace.')
@@ -1365,6 +1375,8 @@ class TransformerApp:
                     if not isinstance(payload, dict) or not isinstance(payload.get('libraries'), list):
                         raise ValueError('Incompatible library context response.')
                     previous = self.vars['library'].get()
+                    self.bound_library = None
+                    self.library_combo.configure(state='readonly')
                     self.context = payload
                     self._show_runtime(payload.get('runtime'))
                     self._install_models(payload)
@@ -1396,7 +1408,15 @@ class TransformerApp:
                         self._show_runtime(entry['runtime'])
                     self.library_combo.configure(values=[lib['name'] for lib in self.context['libraries']])
                     self._ensure_models()
+                    if not (self.context or {}).get('presets'):
+                        try:
+                            import backend
+                            self.render_presets(backend.preset_list())
+                        except Exception:             # noqa: BLE001 - presets are optional here
+                            pass
                     self.configure_library(entry['name'], desired_layers=entry.get('model_default_layers', {}).get(self.current_model) or entry.get('default_layers'))
+                    if entry.get('available'):
+                        self._lock_library(entry)
                 available = self.library and self.library.get('available')
                 self.connection.set('PDK connected' if available else 'No usable design PDK')
                 if self.applied_design is None:
@@ -1504,8 +1524,49 @@ class TransformerApp:
             return
         self.update_controls()
 
+    def startup_library(self):
+        """First load: ``TFGEN_LIBRARY`` (with TFGEN_CDS_LIB / TFGEN_WORKSPACE) binds that library without a dialog;
+        an unknown name or unreadable mapping is reported and the library dialog opens.  A Virtuoso menu launch
+        (source context) and a plain start keep the automatic context load."""
+        if not self.source_context and os.environ.get(workspace_library.ENV_LIBRARY, '').strip():
+            try:
+                found = workspace_library.environment_binding(
+                    default_workspace=runtime_config._workspace(os.environ.get('TFGEN_LAUNCH_CWD') or os.getcwd()))
+            except ValueError as exc:
+                message = 'Workspace library from the environment: {}'.format(exc)
+                self.status.set(message)
+                self.connection.set('Select a workspace library')
+                self.render_messages([dict(part='library', message=message, fields=['library'])])
+                messagebox.showerror('Workspace library', message + '\n\nSelect the library in the next dialog.', parent=self.root)
+                self.custom_library(preselect=os.environ.get('TFGEN_CDS_LIB') or os.environ.get('TFGEN_WORKSPACE') or None)
+                return
+            self.bind_workspace_library(found['library'], found['workspace'], found['cds_lib'])
+            return
+        self.load_context()
+
+    def bind_workspace_library(self, name, workspace, cds_lib):
+        """Load one existing library of a workspace and lock the session to it (``backend.register_library``)."""
+        if self.context_busy or self.generating or self.preset_busy:
+            return False
+        self.context_busy = True
+        self.preview_ok = False
+        self.bound_request = (name, str(workspace), str(cds_lib))
+        self.connection.set('Identifying the workspace library and its technology...')
+        self.status.set('Loading library {} and its attached technology...'.format(name))
+        self.submit('library', name, str(workspace), str(cds_lib))
+        self.update_controls()
+        return True
+
+    def _lock_library(self, entry):
+        """The session is bound to ``entry``: it is the only target, its technology gives every metal."""
+        self.bound_library = entry['name']
+        self.library_combo.configure(values=[entry['name']], state='disabled')
+
     def load_context(self):
         if self.context_busy or self.generating or self.preset_busy:
+            return
+        if self.bound_library and self.bound_request:
+            self.bind_workspace_library(*self.bound_request)       # reload the bound library, not the whole mapping
             return
         self.context_busy = True
         self.connection.set('Identifying libraries and PDKs...')
@@ -1592,12 +1653,31 @@ class TransformerApp:
             if isinstance(tech, dict):
                 tech = tech.get('name', tech.get('library', 'Attached PDK'))
             detail = '{}  ·  {} metal layers  ·  {}'.format(tech, len(self.library.get('layers', [])), self.library.get('workspace', ''))
+            if self.bound_library == name or (self.bound_request and self.bound_request[0] == name):
+                detail = 'Workspace library {} (locked)  ·  {}  ·  {}'.format(
+                    name, workspace_library.describe_library(self.library), self.library.get('workspace', ''))
             if self.source_context:
                 detail += '  ·  Source: {}/{}/{}'.format(self.source_context.get('library', ''), self.source_context.get('cell', ''), self.source_context.get('view', 'layout'))
+            notice = self._emx_notice()
+            if notice:
+                detail += '\n' + notice
             self.library_info.set(detail)
         finally:
             self.suspended = was_suspended
         self._show_library_warnings()
+
+    def _emx_notice(self):
+        """A warning line when EMX cannot run for the bound runtime (root design user, workspace not writable by the
+        design user); '' when it can or when that is unknown.  Generate is unaffected."""
+        runtime = (self.context or {}).get('runtime')
+        if not runtime:
+            return ''
+        try:
+            import emx_campaign
+            blocker = emx_campaign.emx_blocker(runtime)
+        except Exception:
+            return ''
+        return 'Warning: ' + blocker if blocker else ''
 
     def _library_changed(self, _event=None):
         name = self.vars['library'].get()
@@ -1606,7 +1686,9 @@ class TransformerApp:
         self.configure_library(name, desired_layers=choices)
         self.invalidate()
 
-    def custom_library(self):
+    def custom_library(self, preselect=None):
+        """Load a workspace library: pick a cds.lib (or a workspace folder) in a file dialog, choose one of its
+        libraries in the list, Load.  The three typed fields remain under 'Advanced'."""
         if self.context_busy or self.generating or self.preset_busy:
             return
         dialog = tk.Toplevel(self.root)
@@ -1617,17 +1699,45 @@ class TransformerApp:
         dialog.transient(self.root)
         frame = ttk.Frame(dialog, style='Panel.TFrame', padding=16)
         frame.pack(fill='both', expand=True)
-        name = tk.StringVar()
         current_workspace = (self.context or {}).get('runtime', {}).get('workspace') or (self.source_context or {}).get('workspace', '')
+        state = dict(dialog=dialog, workspace=None, cds_lib=None,
+                     path=tk.StringVar(), choice=tk.StringVar(), detail=tk.StringVar(value='Select a workspace cds.lib or folder.'))
+        ttk.Label(frame, text='Workspace cds.lib or folder').pack(anchor='w')
+        row = ttk.Frame(frame, style='Panel.TFrame')
+        row.pack(fill='x', pady=(7, 12))
+        entry = ttk.Entry(row, textvariable=state['path'], width=48, state='readonly')
+        entry.pack(side='left', fill='x', expand=True)
+        browse_file = ttk.Button(row, text='cds.lib...', command=lambda: self.browse_workspace_library('file'))
+        browse_file.pack(side='left', padx=(8, 0))
+        browse_folder = ttk.Button(row, text='Folder...', command=lambda: self.browse_workspace_library('folder'))
+        browse_folder.pack(side='left', padx=(6, 0))
+        ttk.Label(frame, text='Library (defined in that cds.lib)').pack(anchor='w')
+        combo = ttk.Combobox(frame, textvariable=state['choice'], state='readonly', width=48)
+        combo.pack(fill='x', pady=(7, 8))
+        combo.bind('<<ComboboxSelected>>', lambda _e: self._dialog_library_selected())
+        ttk.Label(frame, textvariable=state['detail'], style='Muted.TLabel', wraplength=520, justify='left').pack(anchor='w', pady=(0, 12))
+        load_button = ttk.Button(frame, text='Load and identify PDK', style='Primary.TButton', command=self._dialog_load, state='disabled')
+        # Advanced: the former typed fields
+        advanced_open = tk.BooleanVar(value=False)
+        advanced = ttk.Frame(frame, style='Panel.TFrame')
+        name = tk.StringVar()
         workspace = tk.StringVar(value=current_workspace)
         mapping = tk.StringVar()
-        ttk.Label(frame, text='Library name').pack(anchor='w')
-        ttk.Entry(frame, textvariable=name, width=48).pack(fill='x', pady=(8, 12))
-        ttk.Label(frame, text='Existing workspace folder').pack(anchor='w')
-        ttk.Entry(frame, textvariable=workspace, width=48).pack(fill='x', pady=(8, 12))
-        ttk.Label(frame, text='Library mapping file (blank uses workspace cds.lib)').pack(anchor='w')
-        ttk.Entry(frame, textvariable=mapping, width=48).pack(fill='x', pady=(8, 16))
-        def load():
+        ttk.Label(advanced, text='Library name').pack(anchor='w')
+        ttk.Entry(advanced, textvariable=name, width=48).pack(fill='x', pady=(7, 14))
+        ttk.Label(advanced, text='Existing workspace folder').pack(anchor='w')
+        ttk.Entry(advanced, textvariable=workspace, width=48).pack(fill='x', pady=(7, 14))
+        ttk.Label(advanced, text='Library mapping file (blank uses workspace cds.lib)').pack(anchor='w')
+        ttk.Entry(advanced, textvariable=mapping, width=48).pack(fill='x', pady=(7, 12))
+
+        def toggle():
+            if advanced_open.get():
+                advanced.pack(fill='x', before=load_button)
+            else:
+                advanced.pack_forget()
+        ttk.Checkbutton(frame, text='Advanced: type the library name and paths', variable=advanced_open, command=toggle).pack(anchor='w', pady=(0, 10))
+
+        def typed_load():
             work = Path(workspace.get().strip()).expanduser()
             if not work.is_absolute():
                 work = Path(current_workspace or Path.cwd()) / work
@@ -1640,14 +1750,75 @@ class TransformerApp:
                     not workspace.get().strip() or not work.is_dir() or not library_mapping.is_file()):
                 messagebox.showerror('Invalid library details', 'Enter a valid library name, an existing workspace folder and an existing library mapping file.', parent=dialog)
                 return
-            self.context_busy = True
-            self.preview_ok = False
-            self.submit('library', name.get().strip(), str(work), str(library_mapping))
-            self.status.set('Loading the library and its attached PDK...')
-            self.update_controls()
-            dialog.destroy()
-        ttk.Button(frame, text='Load and identify PDK', command=load, style='Primary.TButton').pack(anchor='e')
+            if self.bind_workspace_library(name.get().strip(), work, library_mapping):
+                dialog.destroy()
+        state.update(combo=combo, load=load_button, advanced_open=advanced_open, name=name, workspace=workspace, mapping=mapping,
+                     typed_load=typed_load, advanced=advanced, entry=entry)
+        load_button.pack(anchor='e')
+        self.library_dialog = state
+        dialog.bind('<Destroy>', lambda e: setattr(self, 'library_dialog', None) if e.widget is dialog else None)
+        if preselect:
+            self.select_workspace_path(preselect)
         dialog.grab_set()
+
+    def browse_workspace_library(self, kind):
+        """File dialog of the library dialog: a cds.lib file or a workspace folder."""
+        initial = (self.library_dialog or {}).get('workspace') or (self.context or {}).get('runtime', {}).get('workspace') or str(Path.cwd())
+        parent = (self.library_dialog or {}).get('dialog') or self.root
+        if kind == 'file':
+            chosen = filedialog.askopenfilename(parent=parent, title='Select the workspace cds.lib', initialdir=str(initial),
+                                                filetypes=[('cds.lib', 'cds.lib'), ('Library mapping files', '*.lib'), ('All files', '*')])
+        else:
+            chosen = filedialog.askdirectory(parent=parent, title='Select the workspace folder', initialdir=str(initial))
+        if chosen:
+            return self.select_workspace_path(chosen)
+        return None
+
+    def select_workspace_path(self, chosen):
+        """A picked file or folder: find its cds.lib, read the libraries it defines into the list."""
+        state = self.library_dialog
+        if state is None:
+            return None
+        try:
+            workspace, mapping = workspace_library.resolve_selection(chosen)
+            choices, warnings = workspace_library.library_choices(mapping)
+        except (OSError, ValueError) as exc:
+            state['workspace'] = state['cds_lib'] = None
+            state['combo'].configure(values=[])
+            state['choice'].set('')
+            state['detail'].set(str(exc))
+            state['load'].configure(state='disabled')
+            return None
+        state['workspace'], state['cds_lib'] = str(workspace), str(mapping)
+        state['path'].set(str(mapping))
+        state['choices'] = {item['name']: item for item in choices}
+        state['combo'].configure(values=[item['name'] for item in choices])
+        state['choice'].set('')
+        note = '{} libraries in {}.'.format(len(choices), mapping)
+        if warnings:
+            note += ' {} line(s) skipped: {}'.format(len(warnings), warnings[0])
+        state['detail'].set(note)
+        state['load'].configure(state='disabled')
+        wanted = os.environ.get(workspace_library.ENV_LIBRARY, '').strip()
+        if len(choices) == 1 or (wanted and wanted in state['choices']):
+            state['choice'].set(wanted if wanted in state['choices'] else choices[0]['name'])
+            self._dialog_library_selected()
+        return str(mapping)
+
+    def _dialog_library_selected(self):
+        state = self.library_dialog
+        item = (state.get('choices') or {}).get(state['choice'].get()) if state else None
+        if not item:
+            return
+        state['detail'].set('{}  ·  {}{}'.format(item['name'], item['path'], '' if item['exists'] else '  (folder missing)'))
+        state['load'].configure(state='normal' if item['exists'] else 'disabled')
+
+    def _dialog_load(self):
+        state = self.library_dialog
+        if not state or not state.get('cds_lib') or not state['choice'].get():
+            return
+        if self.bind_workspace_library(state['choice'].get(), state['workspace'], state['cds_lib']):
+            state['dialog'].destroy()
 
     def collect_design(self):
         parameters = {}
@@ -1813,7 +1984,7 @@ class TransformerApp:
             button.configure(state='disabled' if frozen or not self.context else 'normal')
         for key, widget in self.field_widgets.items():
             if isinstance(widget, ttk.Combobox):
-                widget.configure(state='disabled' if frozen or (key in ROLES and not self.library) else 'readonly')
+                widget.configure(state='disabled' if frozen or (key in ROLES and not self.library) or (key == 'library' and self.bound_library) else 'readonly')
             else:
                 widget.configure(state='disabled' if frozen else 'normal')
         draft = {name: boolean_value(self.vars[name].get()) for name in
@@ -1862,7 +2033,7 @@ class TransformerApp:
             self.progress.grid_remove()
 
     def render_messages(self, errors=None, warnings=None):
-        errors, warnings = normalize_messages(errors), merge_messages(self._library_warnings(), warnings)
+        errors, warnings = normalize_messages(errors), merge_messages(self._library_warnings(), normalize_messages(self.workspace_warnings, part='library'), warnings)
         for key, widget in self.field_widgets.items():
             if isinstance(widget, (ttk.Combobox, ttk.Entry)):
                 widget.configure(style='TCombobox' if isinstance(widget, ttk.Combobox) else 'TEntry')
@@ -3362,6 +3533,11 @@ class TransformerApp:
             parameters[key] = value
         minimal = dict(model=model, parameters=parameters,
                        layers={r: m for r, m in (design.get('layers') or {}).items() if r in roles})
+        if self.bound_library and self.library:
+            # the bound workspace library's technology decides the metals: one it does not have is replaced by the
+            # library's own choice (apply_design reports it in import_report['warnings'])
+            names = {layer.get('name') for layer in self.library.get('layers', [])}
+            minimal['layers'] = {r: m for r, m in minimal['layers'].items() if m in names}
         loaded = [entry['name'] for entry in (self.context or {}).get('libraries', [])]
         if design.get('library') in loaded:
             minimal['library'] = design['library']
@@ -3425,7 +3601,31 @@ class TransformerApp:
         if handoff is not None:
             self.import_report['ds_handoff'] = dict(id=handoff.get('id'), magnet=handoff.get('magnet'),
                                                     realized_design_sha256=handoff.get('realized_design_sha256'))
+        self._workspace_lock_warnings(original, applied, model, handoff is not None)
         return self.import_report
+
+    def _workspace_lock_warnings(self, original, applied, model, is_handoff):
+        """A bound workspace library fixes the technology: metals a DS hand-off gave that its stack does not have
+        were replaced by that library's (``configure_library``).  Say so: ``import_report['warnings']`` (role, given,
+        used), the warnings table and the status bar.  Only adds a ``warnings`` list to the report; no field changes."""
+        self.workspace_warnings = []
+        if not is_handoff or not self.bound_library or not self.library:
+            return
+        tech = self.library.get('technology')
+        tech = tech.get('name', tech.get('library')) if isinstance(tech, dict) else tech
+        found = workspace_library.conflict_warnings((original or {}).get('layers'), applied.get('layers'),
+                                                    set(self.model_roles(model)), tech, self.bound_library)
+        given_library = (original or {}).get('library')
+        if given_library and given_library != self.bound_library:
+            found.append(dict(code='library_conflict_workspace', role=None, given=given_library, used=self.bound_library,
+                              library=self.bound_library, technology=tech,
+                              message='The hand-off named library {} but workspace library {} is bound; '
+                                      'the design is written there.'.format(given_library, self.bound_library)))
+        if not found:
+            return
+        self.import_report['warnings'] = copy.deepcopy(found)
+        self.workspace_warnings = [dict(part='library', code=w['code'], message=w['message'], fields=[]) for w in found]
+        self.render_messages([], [])
 
     def export_design(self):
         design = self.collect_design()
@@ -3524,6 +3724,8 @@ class TransformerApp:
                 extra.append('Not used: ' + ', '.join(report['dropped']) + '.')
             if report and report.get('coerced'):
                 extra.append('Adjusted: ' + ', '.join(sorted(report['coerced'])) + '.')
+            for item in (report or {}).get('warnings') or []:
+                extra.append('Warning: ' + item['message'])
             self.status.set(' '.join([notice] + extra + ['Design loaded into the draft. Select Apply Parameters to '
                                                          'validate it.']).strip())
             return report

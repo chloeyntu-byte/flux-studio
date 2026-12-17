@@ -12,6 +12,7 @@
 # export TFGEN_CADENCE_ENV='../cadence_environment.sh'
 # export TFGEN_WORKSPACE='..'
 # export TFGEN_CDS_LIB='../cds.lib'
+# export TFGEN_LIBRARY='MyDesignLib'     # Bind this library of the workspace cds.lib at start (no dialog).
 # export TFGEN_DESIGN_ROOT='../designs'    # Optional additional restriction.
 # export TFGEN_RUN_USER='desktop_user'  # Root launch fallback only.
 

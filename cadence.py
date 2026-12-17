@@ -65,7 +65,9 @@ def failure_detail(output, returncode, errors):
     if not detail:
         tail = [line.strip() for line in (output or '').splitlines() if line.strip()][-6:]
         detail = 'exit status %s; last output: %s' % (returncode, ' | '.join(tail) or '(none)')
-    return detail[:1200]
+    detail = detail[:1200]
+    hint = runtime_config.license_hint(detail + ' ' + (output or '')[-4000:])
+    return detail + ' ' + hint if hint else detail
 
 
 def skill(value):
@@ -328,6 +330,9 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
                '="$TFGEN_CDS_LICENSE"; fi; '
                'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE'
                '="$TFGEN_LM_LICENSE"; fi; '
+               # The launcher runs with umask 077 (private logs); Virtuoso would then create cell directories 0700 /
+               # files 0600 that the design user cannot read.  The job directory itself is made 0700 by jobfiles, not by this umask.
+               'umask 022; '
                'cd "$2" || exit 1; exec "$3" -ocean -nograph -nocdsinit -restore "$4" -log "$5"')
     args = ['/bin/bash', '-c', wrapper,
             'transformer-generator', env_file or '', str(snapshot['workspace']), executable, str(source_path), str(directory / 'ocean.log'), ':'.join(snapshot['helper_dirs'])]

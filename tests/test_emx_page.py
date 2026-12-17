@@ -160,6 +160,11 @@ class GuiTests(unittest.TestCase):
     def tearDown(self):
         self.page.destroy();self.root.destroy()
 
+    def test_default_emx_timeout_is_1800_seconds_and_editable(self):
+        self.assertEqual(self.page.v['timeout'].get(),'1800')
+        self.page.v['timeout'].set('60')
+        self.assertEqual(self.page.v['timeout'].get(),'60')
+
     def test_goals_do_not_extend_emx_sampling(self):
         self.current['definition']={'emx_metrics':['L','Q']}
         self.page.refresh_source()

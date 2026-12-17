@@ -1067,7 +1067,7 @@ The schema and key names are a frozen interface shared with VCO Design Studio, w
   have are left out (`dropped`); numeric strings of number parameters are converted (`coerced`). `library` / `cell`
   are suggestions: a library that is not loaded gives way to the current one (reported), the cell is kept when given.
 - `apply_design` returns (and keeps as `app.import_report`) `flux.import_report.v1` = `{dropped, coerced {key: [from,
-  to]}, filled, given, canonical, flux_design_sha256, library?, cell?, ds_handoff?}`. Keys a plain design file names
+  to]}, filled, given, canonical, flux_design_sha256, library?, cell?, ds_handoff?, warnings?}`. Keys a plain design file names
   but the model ignores are listed instead of dropped silently; the status line names dropped and adjusted keys.
 - The `ds_handoff` block stays on the draft and goes with `Sync` into the EMX campaign source. Every candidate writes it
   **unchanged** plus `given` (what the package gave, passed through), `canonical` (`canonical_design` of the design
@@ -1082,6 +1082,29 @@ The schema and key names are a frozen interface shared with VCO Design Studio, w
   `backend.preferred_layer`, `backend.complete_layers`, `backend.derive_tap_layer`). Working them out never fails
   the record (on an error both are `null` with `changed_keys_error`). Loading a design file that is not a hand-off
   ends the hand-off.
+
+### 12.3a Workspace library: bound technology and hand-off conflicts
+
+The GUI binds one **existing** design library of a workspace at the start (Load library: pick a `cds.lib` or a
+workspace folder in a file dialog, choose one of the libraries it defines; or `TFGEN_LIBRARY`, see
+docs/PORTABILITY.md). Flux does not create libraries: every generated cell is written into that library
+(`backend.register_library` -> `backend.generate` -> `cadence.write_cell`, checked against the library's `readPath`
+and attached technology). `workspace_library.py` is the pure part (cds.lib parsing: quotes, INCLUDE / SOFTINCLUDE,
+UNDEFINE, relative paths from the real file's folder, `#` / `--` as separate words only).
+
+While a library is bound the session is **locked to its technology**: the library list shows only that library and
+every metal comes from its attached technology. A hand-off package whose `design.layers` name a metal that technology
+does not have is imported with the library's own choice for that role, and `import_report` gains a `warnings` list
+(present only when there is something to say; no existing field changes):
+
+```
+{"code": "layer_conflict_workspace_tech", "role": "body", "given": "M12", "used": "M9",
+ "library": "<bound library>", "technology": "<its technology>", "message": "..."}
+{"code": "library_conflict_workspace", "role": null, "given": "<library the package named>", "used": "<bound library>", ...}
+```
+
+`given` is what the package asked for, `used` what the draft holds now. The same messages are in the GUI's warnings
+table and the status line after the import.
 
 ### 12.4 app.py --design FILE [--context JSON]
 

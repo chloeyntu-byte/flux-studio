@@ -53,6 +53,14 @@ included files are checked for owner and mode, not the directories above them; t
 to find the Cadence installation stops after 16 hops; EMX campaign output folders and cell-archive manifests
 (user-chosen folders in the design workspace) are still written by path.
 
+**Workspace library.** Load library opens a file dialog: pick the workspace `cds.lib` (or a folder; the nearest
+`cds.lib` in it or above is used), then choose one of the libraries it defines. The mapping is read with INCLUDE /
+SOFTINCLUDE, quotes and UNDEFINE honoured and relative paths taken from the real file's folder. The chosen library,
+its attached technology and the identified metal groups are shown, the library list is then locked to it, and every
+metal follows that technology. Typing the library name and paths is still possible under *Advanced*. If a hand-off
+package names a metal the library's technology lacks, the library's own metal is used and the conflict is reported
+(role, given value, value used) in the warnings table, the status line and `import_report.warnings`.
+
 ## What is discovered
 
 - Python: an existing interpreter with Python >= 3.7 and working Tkinter/Tcl (project `.venv`, launch `PATH`, active
@@ -79,6 +87,7 @@ need. Already-set `TFGEN_*` variables in the launching environment take preceden
 | `TFGEN_VIRTUOSO` | The Virtuoso executable when no live caller or suitable `PATH` entry is available. |
 | `TFGEN_CADENCE_ENV` | Optional Bash environment script sourced for native Cadence children. |
 | `TFGEN_WORKSPACE` / `TFGEN_CDS_LIB` | Standalone fallback workspace / mapping file. |
+| `TFGEN_LIBRARY` | Name of an existing design library defined in the workspace `cds.lib` (`TFGEN_CDS_LIB`, else the `cds.lib` of `TFGEN_WORKSPACE` / the launch directory). Flux binds it at start without a dialog, loads its technology and writes every generated cell into it. A name the `cds.lib` does not define (or an unreadable mapping) is reported with the libraries that are defined, and the Load library dialog opens. |
 | `TFGEN_DESIGN_ROOT` | Optionally narrow generation to one existing design directory (`/` is rejected). |
 | `TFGEN_RUN_USER` | Root automation only: the intended design user. |
 | `TFGEN_JOB_ROOT` | Root automation only: parent of the per-workspace job folders (see above). |

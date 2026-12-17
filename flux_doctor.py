@@ -122,6 +122,17 @@ def _native_checks(add):
     if tool_environment:
         _file_check(add, 'Cadence environment script', Path(tool_environment).expanduser(),
                     'TFGEN_CADENCE_ENV does not name a readable file.')
+    else:
+        try:
+            found = runtime.cadence_env_file(default=runtime.default_cadence_env())
+        except ValueError:
+            found = None
+        if found:
+            add('Native', 'PASS', 'Cadence environment script', found)
+        elif not (environment.get('CDS_LIC_FILE') or environment.get('LM_LICENSE_FILE')
+                  or (source or {}).get('environment', {}).get('CDS_LIC_FILE')
+                  or (source or {}).get('environment', {}).get('LM_LICENSE_FILE')):
+            add('Native', 'WARN', 'Cadence environment / license', runtime.LICENSE_HINT)
     emx = environment.get('TFGEN_EMX')
     emx_dir = environment.get('EMX_path') or environment.get('EMX_PATH')
     emx_binary = (runtime._executable(emx, search_path) if emx else

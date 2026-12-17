@@ -1139,7 +1139,9 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None):
     if caught is not None:
         raise caught
     if stopped or child.returncode:
-        raise RuntimeError('EMX {} {}; exit {}. See {}.'.format(stage, record['status'], child.returncode, log))
+        advice = (' The run exceeded its {:g} s time limit: raise Timeout in EMX Settings.'.format(timeout)
+                  if record['status'] == 'timed_out' and timeout else '')
+        raise RuntimeError('EMX {} {}; exit {}.{} See {}.'.format(stage, record['status'], child.returncode, advice, log))
     return record
 
 

@@ -14,7 +14,7 @@
 - 以[结构包](docs/STRUCTURE_PACKS.md)加载更多结构：变压器、单端或抽头电感、巴伦以及自定义变体。结构包中的模型与内置电感共用参数面板、规则检查、原生版图生成、EMX、优化和 SNPFit 流程。
 - 用 **Leg Pin 管理器**在引出线（leg）上放置自定义 pin，并为每个 EMX 目标或约束指定在哪两个 pin 之间计算。
 - 在 2D 编辑器旁边用 **3D** 查看已应用的版图（可选，依赖 [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)）。
-- 使用用户 technology JSON 离线生成几何；原生模式读取用户 OA 设计库实际附着的技术。
+- 使用用户 technology JSON 离线生成几何；原生模式读取用户 OA 设计库实际附着的技术；可从工作区 `cds.lib` 绑定一个设计库（对话框或 `TFGEN_LIBRARY`），会话随之锁定到该库的工艺。
 - 配置 EMX、扫描类型化参数、多目标优化，查看候选表、热图、曲面及保留的 SNP 结果。
 - 不开界面也能用：`flux_api` / `flux_cli.py` 提供结构目录、检查、生成、引脚间距范围、离线草图和外部界面用的表单规则；Passive_TOP 把多个磁性器件装配进一个单元并做一次多端口 EMX；真实金属连通性检查（`magconn`）和 N 端口结果的无源性/因果性检查（`nport_checks`）。
 - 接收其他工具的设计：`app.py --design FILE` 载入设计文件或 `ds.flux_handoff.v1` 交接包；`flux_api.design_digest` 让双方对同一几何算出同一摘要，每个 EMX 候选都记录交接信息和实际生成设计的摘要。迁移到其他机器或以 root 运行，见 [docs/PORTABILITY.md](docs/PORTABILITY.md)。
@@ -243,7 +243,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 822 项通过、9 项跳过（7 项需要第二个原生账户，2 项记录 v1.3 旧文件迁移的变化）；SNPFit 161 项通过、3 项跳过。
+复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 855 项通过、9 项跳过（7 项需要第二个原生账户，2 项记录 v1.3 旧文件迁移的变化）；SNPFit 161 项通过、3 项跳过。
 
 ## 限制
 

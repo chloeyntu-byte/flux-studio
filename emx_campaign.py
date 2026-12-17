@@ -12,6 +12,7 @@ import pwd
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -301,6 +302,37 @@ def _manifest(rows, meta=None):
                 reserved_keys=reserved, records=records)
 
 
+class EMXUnavailable(ValueError):
+    """EMX cannot run for this runtime; the message already names the fix."""
+
+
+EMX_USER_HINT = ('EMX needs a non-root design user: set TFGEN_RUN_USER to that account (flux_config.sh or the launching '
+                 'environment) and make the workspace writable by it.')
+
+
+def emx_blocker(runtime, workspace=None):
+    """Why EMX cannot run for this bound runtime (a sentence naming the fix), or None when it can.  The same rule
+    ``Campaign._open_output`` enforces, so it can be shown when a library is bound instead of when Run is pressed."""
+    name = (runtime or {}).get('user')
+    if not name:
+        return None
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError:
+        return 'Design user {} does not exist. {}'.format(name, EMX_USER_HINT)
+    if user.pw_uid == 0 or os.geteuid() not in (0, user.pw_uid):
+        return 'EMX cannot run: the design user is {}. {}'.format('root' if user.pw_uid == 0 else name, EMX_USER_HINT)
+    path = workspace or (runtime or {}).get('workspace')
+    if path and Path(path).is_dir():
+        try:
+            ok = (emx_adapter._native_can_access(path, user, os.X_OK) and emx_adapter._native_can_access(path, user, os.W_OK))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            ok = True          # cannot probe here: do not warn on a guess
+        if not ok:
+            return 'EMX cannot run: workspace {} is not writable by {}. {}'.format(path, name, EMX_USER_HINT)
+    return None
+
+
 class Campaign:
     def __init__(self, source, config):
         self.source = copy.deepcopy(source)
@@ -410,14 +442,15 @@ class Campaign:
             directory = parent
             parent = directory.parent
         user = pwd.getpwnam(self.source['runtime']['user'])
-        if user.pw_uid == 0 or os.geteuid() not in (0, user.pw_uid):
-            raise ValueError('Campaign must belong to the native non-root user.')
+        blocker = emx_blocker(self.source['runtime'])
+        if blocker:
+            raise EMXUnavailable(blocker)
         ancestor = parent
         while not ancestor.exists():
             ancestor = ancestor.parent
         if (not ancestor.is_dir() or not emx_adapter._native_can_access(ancestor, user, os.X_OK)
                 or not emx_adapter._native_can_access(ancestor, user, os.W_OK)):
-            raise ValueError('Campaign output ancestor is not writable and traversable by the native user: {}.'.format(ancestor))
+            raise EMXUnavailable('Campaign output ancestor is not writable and traversable by the native user: {}. {}'.format(ancestor, EMX_USER_HINT))
         flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
         descriptor = os.open('/', flags)
         try:
@@ -845,7 +878,8 @@ class Campaign:
             return self.rows
         except Exception as exc:
             log_path = self._global_error_log(str(exc))
-            message = str(exc) if log_path else str(exc) + ' (Unable to save an error log.)'
+            message = (str(exc) if log_path or isinstance(exc, EMXUnavailable) else
+                       str(exc) + ' (Unable to save an error log: the campaign output directory could not be created.)')
             self._event('error', message=message, log_path=log_path)
             self._event('complete', status='failed', output_dir=self.output_dir, rows=copy.deepcopy(self.rows), pareto_ids=[], counts=_counts(self.rows))
             return self.rows

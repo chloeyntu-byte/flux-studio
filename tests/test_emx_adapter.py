@@ -551,8 +551,9 @@ class EMXAdapterTests(unittest.TestCase):
     def test_owned_child_timeout_has_terminal_status_and_no_relaunch(self):
         job = self.job(); Path(job['run_dir']).mkdir()
         with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
-            with self.assertRaisesRegex(RuntimeError, 'timed_out'):
+            with self.assertRaisesRegex(RuntimeError, 'timed_out') as caught:
                 emx._run_stage(job, 'fixture', [sys.executable, '-c', 'import time; time.sleep(20)'], self.runtime, .1)
+        self.assertIn('Timeout in EMX Settings', str(caught.exception))
         stage = job['stages'][0]
         self.assertEqual(stage['status'], 'timed_out')
         self.assertIsNotNone(stage['exit_code'])

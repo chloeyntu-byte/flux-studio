@@ -14,6 +14,52 @@ import emx_campaign
 from native_access import native_tempdir
 
 
+class EMXBlockerTests(unittest.TestCase):
+    def _user(self, uid, name='u'):
+        from types import SimpleNamespace
+        return SimpleNamespace(pw_uid=uid, pw_name=name)
+
+    def test_root_design_user_is_reported_up_front_with_the_fix(self):
+        import emx_campaign
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
+            text = emx_campaign.emx_blocker(dict(user='root', workspace='/nonexistent'))
+        self.assertIn('TFGEN_RUN_USER', text)
+        self.assertIn('writable', text)
+        self.assertNotIn('Unable to save an error log', text)
+
+    def test_non_root_user_with_writable_workspace_is_fine_and_unwritable_is_reported(self):
+        import emx_campaign
+        ws = tempfile.mkdtemp(prefix='emx-blocker-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(lambda: os.rmdir(ws))
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(1234, 'designer')), \
+                patch.object(emx_campaign.os, 'geteuid', return_value=0):
+            with patch.object(emx_campaign.emx_adapter, '_native_can_access', return_value=True):
+                self.assertIsNone(emx_campaign.emx_blocker(dict(user='designer', workspace=ws)))
+            with patch.object(emx_campaign.emx_adapter, '_native_can_access', return_value=False):
+                text = emx_campaign.emx_blocker(dict(user='designer', workspace=ws))
+        self.assertIn('not writable by designer', text)
+        self.assertIn('TFGEN_RUN_USER', text)
+
+    def test_open_output_rejection_uses_the_same_message(self):
+        import emx_campaign
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
+            campaign = emx_campaign.Campaign.__new__(emx_campaign.Campaign)
+            campaign.config = dict(output_dir='/nonexistent-emx-out/x')
+            campaign.run_id = 'abcdef0123456789'
+            campaign.source = dict(runtime=dict(user='root', workspace='/nonexistent'))
+            with self.assertRaisesRegex(ValueError, 'TFGEN_RUN_USER'):
+                campaign._open_output()
+
+    def test_library_info_notice(self):
+        import emx_campaign
+        from types import SimpleNamespace
+        import app
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
+            holder = SimpleNamespace(context=dict(runtime=dict(user='root', workspace='/x')))
+            self.assertIn('TFGEN_RUN_USER', app.TransformerApp._emx_notice(holder))
+        self.assertEqual(app.TransformerApp._emx_notice(SimpleNamespace(context=None)), '')
+
+
 class SettingsTests(unittest.TestCase):
     def test_defaults_and_explicit_options(self):
         s = emx_adapter.resolve_settings({'extra_options': '--verbose=1 --log-level=2'})

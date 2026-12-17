@@ -670,7 +670,7 @@ class EMXPage(ttk.Frame):
         config_left.rowconfigure(0,weight=1);config_left.columnconfigure(0,weight=1)
         self.settings_scroll=ScrollSettings(config_left);self.settings_scroll.grid(row=0,column=0,sticky='nsew')
         self.config_tab=self._settings_card(self.settings_scroll.content,'EMX');self.config_tab.columnconfigure(0,weight=1)
-        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='300',concurrency='2',output='',emx_executable='',process_file='')
+        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='1800',concurrency='2',output='',emx_executable='',process_file='')
         self.v={k:tk.StringVar(value=v) for k,v in defaults.items()};self.three_d=tk.BooleanVar(value=False);self.cleanup=tk.BooleanVar(value=False)
         for row,(label,key) in enumerate((('EMX executable','emx_executable'),('Process file','process_file'))):
             path_row=ttk.Frame(self.config_tab);path_row.grid(row=row,column=0,sticky='ew');path_row.columnconfigure(0,weight=1)

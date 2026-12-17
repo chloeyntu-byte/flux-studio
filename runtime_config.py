@@ -474,7 +474,7 @@ def discover_runtime(context=None, workspace=None, cds_lib=None):
     binary = _executable(explicit or (source or {}).get('executable') or 'virtuoso', environment.get('PATH'))
     if not binary:
         raise ValueError('Cannot find a usable Virtuoso executable. Launch Flux from its layout menu, or set TFGEN_VIRTUOSO in flux_config.sh.')
-    env_file = cadence_env_file()
+    env_file = cadence_env_file(default=default_cadence_env())   # same discovery as nport_checks: bridge script beside Flux / on PATH
     run_user = os.environ.get('TFGEN_RUN_USER') if os.geteuid() == 0 else pwd.getpwuid(os.getuid()).pw_name
     if not run_user and source:
         run_user = pwd.getpwuid(source['uid']).pw_name
@@ -568,6 +568,18 @@ def cadence_env_file(default=None):
     if default and Path(default).is_file():
         return str(Path(default).resolve())
     return None
+
+
+LICENSE_HINT = ('No usable Cadence license/environment: set TFGEN_CADENCE_ENV (path of the Cadence environment script, '
+                'e.g. cadence_bridge_env.sh) or CDS_LIC_FILE (license server or file) in flux_config.sh or the launching environment.')
+
+
+def license_hint(text):
+    """LICENSE_HINT when ``text`` looks like a Cadence license checkout failure, else ''."""
+    low = str(text or '').lower()
+    if 'check out' in low and 'license' in low or 'license' in low and ('unable to' in low or 'cannot' in low):
+        return LICENSE_HINT
+    return ''
 
 
 def public_runtime(snapshot):
