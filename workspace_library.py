@@ -65,10 +65,18 @@ def _read(path, libraries, warnings, chain, required):
     if not os.path.isfile(real):
         if required:
             raise ValueError('cds.lib {} does not exist.'.format(path))
+        warnings.append('{}: skipped, included file does not exist'.format(path))
         return
     base = os.path.dirname(real)
-    with open(real, errors='replace') as handle:
-        lines = handle.read().splitlines()
+    try:
+        with open(real, errors='replace') as handle:
+            lines = handle.read().splitlines()
+    except OSError as exc:
+        if required:
+            raise ValueError('cds.lib {} cannot be read ({}).'.format(path, exc.strerror or exc))
+        # an included mapping of someone else's that this user cannot read: its libraries are just not offered
+        warnings.append('{}: skipped, cannot be read ({})'.format(path, exc.strerror or exc))
+        return
     for number, raw in enumerate(lines, 1):
         text = strip_cds_comment(raw).strip()
         if not text:
@@ -89,28 +97,91 @@ def _read(path, libraries, warnings, chain, required):
             libraries[fields[1]] = _path(fields[2], base)
         elif word == 'SOFTDEFINE':
             target = _path(fields[2], base)
-            if target.is_dir():
+            if _is_dir(target):
                 libraries[fields[1]] = target
         elif word == 'UNDEFINE':
             libraries.pop(fields[1], None)
         else:
             target = _path(fields[1], base)
-            if word == 'INCLUDE' and not target.is_file():
-                raise ValueError('{}:{}: INCLUDE file {} does not exist.'.format(path, number, target))
+            if word == 'INCLUDE' and not _is_file(target):
+                warnings.append('{}:{}: INCLUDE file {} does not exist or cannot be read; skipped'.format(path, number, target))
+                continue
             _read(target, libraries, warnings, chain + [real], False)
 
 
+def _is_file(path):
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
+def _is_dir(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+def is_mapping_name(name):
+    """A library mapping file name: ``cds.lib``, ``cds.lib.<x>`` or ``cds_<x>.lib`` (backup copies excluded)."""
+    low = name.lower()
+    if any(mark in low for mark in ('.bak', '~', '.orig', '.old', '.swp')):
+        return False
+    return low == 'cds.lib' or low.startswith('cds.lib.') or (low.startswith('cds_') and low.endswith('.lib'))
+
+
+def mapping_files(folder):
+    """The library mapping files of a folder, ``cds.lib`` first, then ``cds.lib.<x>``, then ``cds_<x>.lib``."""
+    try:
+        names = [entry.name for entry in os.scandir(str(folder)) if entry.is_file() and is_mapping_name(entry.name)]
+    except OSError:
+        return []
+
+    def rank(name):
+        low = name.lower()
+        return (0 if low == 'cds.lib' else 1 if low.startswith('cds.lib.') else 2, low)
+    return [Path(folder) / name for name in sorted(names, key=rank)]
+
+
+def discover_mapping(folders):
+    """The first library mapping file found in ``folders`` (in order), or None: the folder holding the Flux folder,
+    the Flux folder itself, the current directory."""
+    seen = set()
+    for folder in folders:
+        try:
+            key = os.path.realpath(str(folder))
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        found = mapping_files(folder)
+        if found:
+            return found[0]
+    return None
+
+
+def default_search_folders(root):
+    """Where Flux looks for the workspace mapping by itself: the folder holding the Flux folder, the Flux folder,
+    the current directory."""
+    root = Path(root).resolve()
+    return [root.parent, root, Path.cwd()]
+
+
 def resolve_selection(selection):
-    """(workspace, cds_lib) for a path the user picked: a cds.lib file, or a folder holding one (looked up in the
-    folder itself, then in its parents, nearest first).  The workspace is the folder of that cds.lib."""
+    """(workspace, cds_lib) for a path the user picked: a library mapping file (cds.lib, cds.lib.<x>, cds_<x>.lib), or a
+    folder holding one (looked up in the folder itself, then in its parents, nearest first).  The workspace is the
+    folder of that file."""
     path = Path(os.path.expanduser(str(selection).strip()))
     if not str(selection).strip():
         raise ValueError('Nothing selected.')
     if path.is_dir():
         for folder in (path,) + tuple(path.resolve().parents):
-            if (folder / 'cds.lib').is_file():
-                return folder, folder / 'cds.lib'
-        raise ValueError('No cds.lib found in {} or above it.'.format(path))
+            found = mapping_files(folder)
+            if found:
+                return folder, found[0]
+        raise ValueError('No cds.lib (or cds.lib.<x> / cds_<x>.lib) found in {} or above it.'.format(path))
     if path.is_file():
         return path.parent, path
     raise ValueError('{} does not exist.'.format(path))
@@ -119,7 +190,7 @@ def resolve_selection(selection):
 def library_choices(cds_lib):
     """The libraries of a cds.lib as [{name, path, exists}], and the parse warnings."""
     libraries, warnings = parse_cds_lib(cds_lib)
-    return [dict(name=name, path=str(path), exists=path.is_dir()) for name, path in libraries.items()], warnings
+    return [dict(name=name, path=str(path), exists=_is_dir(path)) for name, path in libraries.items()], warnings
 
 
 def describe_library(entry):

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.2 — 2026-12-18
+
+- Workspace mapping found by itself: Load library looks for `cds.lib`, `cds.lib.<x>` or `cds_<x>.lib` (backup copies ignored) in the folder holding the Flux folder, the Flux folder and the current directory, and loads it; the file dialog accepts the same names. A folder pick finds those names too.
+- INCLUDE / SOFTINCLUDE files that are missing or not readable by the user are skipped with a note instead of stopping the load; only the chosen library has to be readable (Load stays disabled for an unreadable one).
+
 ## v1.3.1 — 2026-12-17
 
 - Workspace library binding (`workspace_library.py`): Load library opens a file dialog for the workspace `cds.lib` (INCLUDE / SOFTINCLUDE, quotes and UNDEFINE honoured) and lists the libraries it defines; the chosen library and its technology are then locked for the session, and hand-off metals the technology lacks are replaced and reported as conflicts. `TFGEN_LIBRARY` (with `TFGEN_CDS_LIB` / `TFGEN_WORKSPACE`) binds a library at start without a dialog.

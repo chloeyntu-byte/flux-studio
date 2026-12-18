@@ -50,10 +50,11 @@ class ParseCdsLib(Base):
         self.assertEqual(libs['Nested'], self.base / 'shared/inc/nestedlib')
         self.assertEqual(libs['Own'], self.base / 'ws/own')
 
-    def test_missing_include_is_an_error_and_cycles_terminate(self):
-        cds = self.write('ws/cds.lib', 'INCLUDE nope.lib\n')
-        with self.assertRaises(ValueError):
-            wl.parse_cds_lib(cds)
+    def test_missing_include_is_a_warning_and_cycles_terminate(self):
+        cds = self.write('ws/cds.lib', 'INCLUDE nope.lib\nDEFINE Own own\n')
+        libs, warnings = wl.parse_cds_lib(cds)
+        self.assertEqual(sorted(libs), ['Own'])
+        self.assertTrue(any('nope.lib' in w for w in warnings))
         a = self.write('c/a.lib', 'DEFINE A a\nINCLUDE b.lib\n')
         self.write('c/b.lib', 'DEFINE B b\nINCLUDE a.lib\n')
         libs, _ = wl.parse_cds_lib(a)
@@ -206,6 +207,10 @@ class LibraryDialog(Base):
         patcher = patch.object(backend, 'load_context', side_effect=ValueError('no native in this test'))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # the dialog would find the host's own cds.lib next to the Flux folder by itself: none in these tests
+        found = patch.object(wl, 'discover_mapping', return_value=None)
+        found.start()
+        self.addCleanup(found.stop)
         env = patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
@@ -389,3 +394,40 @@ class LibraryDialog(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MappingDiscovery(unittest.TestCase):
+    """cds.lib / cds.lib.<x> / cds_<x>.lib, found next to Flux by itself; unreadable includes do not block."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def test_names_and_order(self):
+        for name in ('cds_abc.lib', 'cds.lib.abc', 'cds.lib.bak-1', 'other.lib'):
+            (self.base / name).write_text('DEFINE A a\n')
+        self.assertEqual([p.name for p in wl.mapping_files(self.base)], ['cds.lib.abc', 'cds_abc.lib'])
+        (self.base / 'cds.lib').write_text('DEFINE A a\n')
+        self.assertEqual(wl.mapping_files(self.base)[0].name, 'cds.lib')
+        self.assertEqual(wl.resolve_selection(self.base)[1].name, 'cds.lib')
+
+    def test_discovery_prefers_the_folder_holding_flux(self):
+        flux = self.base / 'flux'
+        flux.mkdir()
+        (self.base / 'cds_abc.lib').write_text('DEFINE A a\n')
+        found = wl.discover_mapping(wl.default_search_folders(flux)[:2])
+        self.assertEqual(found, self.base / 'cds_abc.lib')
+        self.assertIsNone(wl.discover_mapping([flux]))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every file')
+    def test_unreadable_include_is_skipped(self):
+        other = self.base / 'other.lib'
+        other.write_text('DEFINE Theirs theirs\n')
+        other.chmod(0)
+        cds = self.base / 'cds.lib'
+        cds.write_text('INCLUDE other.lib\nDEFINE Mine mine\n')
+        libs, warnings = wl.parse_cds_lib(cds)
+        self.assertEqual(sorted(libs), ['Mine'])
+        self.assertTrue(warnings)

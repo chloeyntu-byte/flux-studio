@@ -1757,8 +1757,14 @@ class TransformerApp:
         load_button.pack(anchor='e')
         self.library_dialog = state
         dialog.bind('<Destroy>', lambda e: setattr(self, 'library_dialog', None) if e.widget is dialog else None)
+        if not preselect:
+            # look for the workspace mapping by itself (the folder holding Flux, Flux, the current directory)
+            found = workspace_library.discover_mapping(workspace_library.default_search_folders(Path(__file__).resolve().parent))
+            preselect = str(found) if found else None
         if preselect:
             self.select_workspace_path(preselect)
+        else:
+            self.library_dialog['detail'].set('No cds.lib found next to Flux; choose the workspace cds.lib or its folder.')
         dialog.grab_set()
 
     def browse_workspace_library(self, kind):
@@ -1767,7 +1773,7 @@ class TransformerApp:
         parent = (self.library_dialog or {}).get('dialog') or self.root
         if kind == 'file':
             chosen = filedialog.askopenfilename(parent=parent, title='Select the workspace cds.lib', initialdir=str(initial),
-                                                filetypes=[('cds.lib', 'cds.lib'), ('Library mapping files', '*.lib'), ('All files', '*')])
+                                                filetypes=[('Library mapping files', 'cds.lib cds.lib.* cds_*.lib'), ('All files', '*')])
         else:
             chosen = filedialog.askdirectory(parent=parent, title='Select the workspace folder', initialdir=str(initial))
         if chosen:
@@ -1810,8 +1816,9 @@ class TransformerApp:
         item = (state.get('choices') or {}).get(state['choice'].get()) if state else None
         if not item:
             return
-        state['detail'].set('{}  ·  {}{}'.format(item['name'], item['path'], '' if item['exists'] else '  (folder missing)'))
-        state['load'].configure(state='normal' if item['exists'] else 'disabled')
+        usable = item['exists'] and os.access(item['path'], os.R_OK | os.X_OK)
+        state['detail'].set('{}  ·  {}{}'.format(item['name'], item['path'], '' if usable else '  (folder missing or not readable by this user)'))
+        state['load'].configure(state='normal' if usable else 'disabled')
 
     def _dialog_load(self):
         state = self.library_dialog
