@@ -258,6 +258,28 @@ class HandoffUITests(unittest.TestCase):
         self.assertEqual(controller.ds_handoff['em_hint']['f0_hz'], 9e9)
 
 
+class HandoffAtStartTests(unittest.TestCase):
+    def test_a_handoff_given_at_start_is_applied_and_load_json_is_not(self):
+        from test_ui_passive_models import passive_ui
+        source = {'schema': 'ds.flux_handoff.v1',
+                  'design': {'model': 'differential_inductor', 'parameters': {'center_tap': True},
+                             'library': 'ExampleDesign', 'cell': 'L_TANK_x'},
+                  'ds_handoff': {'id': 'u-3', 'geometry': 'none'}}
+        folder = _tmp(self)
+        path = folder / 'h.json'
+        path.write_text(json.dumps(source))
+        for at_start, applied in ((True, 1), (False, 0)):
+            controller = passive_ui('differential_inductor')
+            controller.vars['library'].set('ExampleDesign')
+            report = {'ds_handoff': {'id': 'u-3'}, 'sizes_from': 'structure defaults'}
+            with mock.patch.object(controller, 'apply_design', return_value=report), \
+                    mock.patch.object(controller, 'local_errors', return_value=[]), \
+                    mock.patch.object(controller, 'apply_parameters') as apply:
+                controller.load_design_file(str(path), at_start=at_start)
+            self.assertEqual(apply.call_count, applied)
+            self.assertIn('sizes from structure defaults', controller.status.get())
+
+
 class SingleLanguageTests(unittest.TestCase):
     def test_emx_page_messages_are_english_only(self):
         text = (Path(emx_page.__file__)).read_text(encoding='utf-8')

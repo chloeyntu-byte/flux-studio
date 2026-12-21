@@ -1427,7 +1427,7 @@ class TransformerApp:
                     if getattr(self, 'pending_design', None):
                         # --design FILE given before a library / technology was bound: apply it now
                         pending, self.pending_design = self.pending_design, None
-                        if self.load_design_file(pending) is None and not self.pending_design:
+                        if self.load_design_file(pending, at_start=True) is None and not self.pending_design:
                             self.pending_design = pending      # not applied: keep it for the next library / retry
                 else:
                     detail = (self.library or {}).get('error') or 'Load a mapped design library with an attached PDK.'
@@ -3725,7 +3725,7 @@ class TransformerApp:
             pass
         self.waiting_design_shown = shown
 
-    def load_design_file(self, filename):
+    def load_design_file(self, filename, at_start=False):
         """Menu Load JSON and ``app.py --design FILE``: one path (apply_design).  Returns the import report or None."""
         try:
             source = Path(filename)
@@ -3748,7 +3748,7 @@ class TransformerApp:
                 extra.append('Warning: ' + item['message'])
             if report and report.get('sizes_from'):
                 extra.append('DS sent no geometry: sizes from {}.'.format(report['sizes_from']))
-            if report and report.get('ds_handoff') and not self.local_errors(self.collect_design()):
+            if at_start and report and report.get('ds_handoff') and not self.local_errors(self.collect_design()):
                 # a DS hand-off opens ready to look at: apply it (preview only; Generate stays a separate step)
                 self.apply_parameters()
                 self.status.set(' '.join([notice] + extra + ['DS hand-off applied. Check the preview, then select '
@@ -3870,7 +3870,7 @@ def main(argv=None):
     if args.example:
         root.after(180, application.load_example)
     if args.design:
-        root.after(0, application.load_design_file, args.design)
+        root.after(0, application.load_design_file, args.design, True)      # at_start: a hand-off is applied
     root.mainloop()
 
 

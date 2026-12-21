@@ -77,7 +77,7 @@ def fmp_app_path(environ=None):
 def fmp_app_problem(path):
     """None when the launcher can run, otherwise a short reason."""
     if not path:
-        return 'FMP_APP is not set and fmp-app was not found; set FMP_APP in flux_config.sh or put fmp-app on PATH.'
+        return 'FMP_APP is not set and fmp-app was not found on PATH; set FMP_APP in flux_config.sh or put fmp-app on PATH.'
     if not os.path.exists(path):
         return 'FMP_APP not found: %s' % path
     if not os.path.isfile(path) or not os.access(path, os.X_OK):

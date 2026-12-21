@@ -212,7 +212,7 @@ class LaunchArgumentTests(unittest.TestCase):
         root = mock.Mock()
         with mock.patch.object(app.tk, 'Tk', return_value=root), mock.patch.object(app, 'TransformerApp') as cls:
             app.main(['--design', '/tmp/x.json'])
-        root.after.assert_called_once_with(0, cls.return_value.load_design_file, '/tmp/x.json')
+        root.after.assert_called_once_with(0, cls.return_value.load_design_file, '/tmp/x.json', True)
         root.mainloop.assert_called_once()
         with mock.patch.object(app.tk, 'Tk', return_value=root), mock.patch.object(app, 'TransformerApp'):
             root.reset_mock()
