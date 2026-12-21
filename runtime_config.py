@@ -582,6 +582,31 @@ def license_hint(text):
     return ''
 
 
+ROOT_EMX_OFF = ('0', 'no', 'false', 'off')
+
+
+def root_native_allowed(runtime):
+    """Whether native EM tools (EMX) may run as root for this runtime: (allowed, why).
+
+    The design user is the account that opened the design (the running Virtuoso's owner, the workspace owner, or
+    TFGEN_RUN_USER); in a multi-user setup that is a non-root account and nothing changes.  When it is root itself
+    (a single-user machine where everything runs as root, and the workspace already passed the root-for-root
+    checks of discover_runtime), root runs EMX like it runs the layout.  TFGEN_ALLOW_ROOT=0 (environment or
+    flux_config.sh) refuses it; TFGEN_ALLOW_ROOT=1 states it explicitly."""
+    name = (runtime or {}).get('user')
+    if not _is_root_account(name):
+        return True, None
+    flag = os.environ.get('TFGEN_ALLOW_ROOT')
+    if flag is None:
+        flag = _config_value('TFGEN_ALLOW_ROOT')
+    flag = (flag or '').strip().lower()
+    if flag in ROOT_EMX_OFF:
+        return False, 'TFGEN_ALLOW_ROOT={} refuses native EM runs as root'.format(flag)
+    if flag in ('1', 'yes', 'true', 'on'):
+        return True, 'TFGEN_ALLOW_ROOT=1'
+    return True, 'the design was opened by root (root-for-root, as for the layout)'
+
+
 def public_runtime(snapshot):
     return {key: value for key, value in snapshot.items() if key != 'environment'}
 

@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import backend
 import emx_adapter
+import runtime_config
 import geometry
 from structures import structure_options
 import emx_search
@@ -306,13 +307,16 @@ class EMXUnavailable(ValueError):
     """EMX cannot run for this runtime; the message already names the fix."""
 
 
-EMX_USER_HINT = ('EMX needs a non-root design user: set TFGEN_RUN_USER to that account (flux_config.sh or the launching '
-                 'environment) and make the workspace writable by it.')
+EMX_USER_HINT = ('EMX runs as the design user: set TFGEN_RUN_USER to that account (flux_config.sh or the launching '
+                 'environment) and make the workspace writable by it; on a single-user machine where everything runs '
+                 'as root, leave TFGEN_ALLOW_ROOT unset (or 1) so root runs EMX itself.')
 
 
 def emx_blocker(runtime, workspace=None):
     """Why EMX cannot run for this bound runtime (a sentence naming the fix), or None when it can.  The same rule
-    ``Campaign._open_output`` enforces, so it can be shown when a library is bound instead of when Run is pressed."""
+    ``Campaign._open_output`` enforces, so it can be shown when a library is bound instead of when Run is pressed.
+    A root design user (the design was opened by root) runs EMX as root unless TFGEN_ALLOW_ROOT=0
+    (runtime_config.root_native_allowed)."""
     name = (runtime or {}).get('user')
     if not name:
         return None
@@ -320,8 +324,12 @@ def emx_blocker(runtime, workspace=None):
         user = pwd.getpwnam(name)
     except KeyError:
         return 'Design user {} does not exist. {}'.format(name, EMX_USER_HINT)
-    if user.pw_uid == 0 or os.geteuid() not in (0, user.pw_uid):
-        return 'EMX cannot run: the design user is {}. {}'.format('root' if user.pw_uid == 0 else name, EMX_USER_HINT)
+    if os.geteuid() not in (0, user.pw_uid):
+        return 'EMX cannot run: Flux runs as uid {} but the design user is {}. {}'.format(os.geteuid(), name, EMX_USER_HINT)
+    if user.pw_uid == 0:
+        allowed, why = runtime_config.root_native_allowed(runtime)
+        if not allowed:
+            return 'EMX cannot run: the design user is root and {}. {}'.format(why, EMX_USER_HINT)
     path = workspace or (runtime or {}).get('workspace')
     if path and Path(path).is_dir():
         try:

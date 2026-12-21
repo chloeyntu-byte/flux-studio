@@ -19,15 +19,67 @@ def is_handoff(source):
 
 
 def unwrap(source):
-    """(design, ds_handoff) of a hand-off package; ValueError when malformed."""
+    """(design, ds_handoff) of a hand-off package; ValueError when malformed.
+
+    A hand-off without geometry (DS r17: structure, PGS / ring / centre-tap flags, leg side, ports, work library and
+    EM frequency hint only) is valid: ``design.parameters`` may hold only flags or be absent, and ``design.layers``
+    may be absent; Flux completes the sizes (geometry_free / complete_sizes) and the metals itself."""
     design, handoff = source.get('design'), source.get('ds_handoff')
-    if not isinstance(design, dict) or not isinstance(design.get('model'), str):
-        raise ValueError('ds.flux_handoff.v1: design must be an object with a model.')
-    if not isinstance(design.get('parameters'), dict):
-        raise ValueError('ds.flux_handoff.v1: design.parameters must be an object.')
     if handoff is not None and not isinstance(handoff, dict):
         raise ValueError('ds.flux_handoff.v1: ds_handoff must be an object.')
-    return copy.deepcopy(design), copy.deepcopy(handoff or {})
+    if design is None and isinstance(handoff, dict):
+        model = handoff.get('structure') or handoff.get('model')
+        if isinstance(model, str):
+            design = {'model': model}
+    if not isinstance(design, dict) or not isinstance(design.get('model'), str):
+        raise ValueError('ds.flux_handoff.v1: design must be an object with a model.')
+    design = copy.deepcopy(design)
+    if design.get('parameters') is None:
+        design['parameters'] = {}
+    if not isinstance(design.get('parameters'), dict):
+        raise ValueError('ds.flux_handoff.v1: design.parameters must be an object.')
+    if design.get('layers') is not None and not isinstance(design.get('layers'), dict):
+        raise ValueError('ds.flux_handoff.v1: design.layers must be an object.')
+    return design, copy.deepcopy(handoff or {})
+
+
+def is_size_field(entry):
+    """A parameter that sets a size or a count (a number: diameter, width, spacing, turns, extents ...), as opposed
+    to a flag / choice (PGS / ring / centre tap on, shapes, lead styles)."""
+    return (entry or {}).get('type', 'float') in ('float', 'int')
+
+
+def geometry_free(design, handoff, schema):
+    """True when the hand-off carries no geometry: it says so (``ds_handoff.geometry == 'none'``) or none of its
+    parameters is a size field of the model ``schema`` (name -> entry)."""
+    if (handoff or {}).get('geometry') == 'none':
+        return True
+    given = (design or {}).get('parameters') or {}
+    return not any(is_size_field(schema.get(name)) for name in given if name in schema)
+
+
+def complete_sizes(parameters, schema, own_sizes=None, defaults=None):
+    """``parameters`` (a geometry-free hand-off's flags) completed for a new design: every field the hand-off does not
+    give takes the user's draft of the same structure (``own_sizes``) when it has a value, else -- for the choices
+    (leg quantization, lead styles, shapes) -- the structure's own default (``defaults``, then the field default),
+    never the compatibility fallback meant for old design files.  Sizes the draft does not hold are left for the
+    import, which fills the structure defaults.  Returns (parameters, [size names taken from the draft])."""
+    out = dict(parameters or {})
+    taken = []
+    for name, entry in (schema or {}).items():
+        if name in out:
+            continue
+        value = (own_sizes or {}).get(name)
+        if value in (None, ''):
+            if is_size_field(entry):
+                continue
+            value = (defaults or {}).get(name, (entry or {}).get('default'))
+            if value is None:
+                continue
+        elif is_size_field(entry):
+            taken.append(name)
+        out[name] = value
+    return out, taken
 
 
 def em_hint_frequencies(hint):

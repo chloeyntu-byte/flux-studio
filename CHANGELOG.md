@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (v1.3.3)
+
+- EMX as root: when the design user is root itself (the design was opened by root, as on a single-user machine), root runs EMX directly, as it already ran the layout; solver outputs are written with umask 022. `TFGEN_ALLOW_ROOT=0` refuses it; multi-user setups keep the non-root design user.
+- EMX discovery checks the license of the detected `emx` (`--version`, `--license`) and falls back to another licensed version of the same installation; EMX Settings shows the chosen binary, its version and license state. `TFGEN_EMX_LICENSE_PROBE=0` skips the check; an explicit executable is used as given.
+- A process file marked `NOT_APPROVED_AS_DEFAULT` by a `CANDIDATE.json` beside it is never selected automatically; path detection says why and asks for an explicit choice.
+- A technology query that fails because the design user cannot read the PDK or the workspace `cds.lib` names the unreadable paths and the blocking directory.
+- `ds.flux_handoff.v1` without geometry (structure, flags, leg pins, ports, work library, EM frequency hint): Flux keeps the user's own sizes for that structure, else the structure defaults; a hand-off given at start is applied at once; the EM frequency note stays visible after path detection.
+- The bound library's default winding metal is the technology's top thick metal (lowest sheet resistance; a stack whose thick metal is the top metal puts the GND ring one metal lower).
+- PDK rule warnings no longer open a modal dialog; they are listed in the validation results and the status line. Fitter messages are English only.
+
 ## v1.3.2 — 2026-12-18
 
 - Workspace mapping found by itself: Load library looks for `cds.lib`, `cds.lib.<x>` or `cds_<x>.lib` (backup copies ignored) in the folder holding the Flux folder, the Flux folder and the current directory, and loads it; the file dialog accepts the same names. A folder pick finds those names too.

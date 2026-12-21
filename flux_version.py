@@ -12,7 +12,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE_SCHEMA = 'flux.version.file.v1'
 # Release of this source tree (a packaged copy's VERSION file carries its own ``release``).
-RELEASE = '1.3.2'
+RELEASE = '1.3.3'
 
 
 def _git(root, *args):

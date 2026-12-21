@@ -818,6 +818,7 @@ class R1PrivilegedWritesInsideAJobDirectory(unittest.TestCase):
         ('emx_adapter.py', "sample['read_bytes']", 'a statistics key, not a call'),
         ('emx_adapter.py', "'read_bytes', 'write_bytes'", 'a statistics key, not a call'),
         ('passive_top.py', "sys.stdout", 'not file I/O'),
+        ('emx_adapter.py', "data = json.loads(marker.read_text(encoding='utf-8'))", 'CANDIDATE.json of the EMX installation, not a job file'),
     )
 
     def test_no_privileged_read_or_write_by_path_is_left_in_job_directories(self):

@@ -1,8 +1,11 @@
-# Flux Studio v1.3.2
+# Flux Studio v1.3.3
 
-A small usability release on top of v1.3.1.
+A usability release on top of v1.3.2.
 
-- **Workspace found by itself.** Load library looks for `cds.lib`, `cds.lib.<x>` or `cds_<x>.lib` in the folder holding the Flux folder, in the Flux folder and in the current directory, and loads it; you pick the file only when none is found. The file dialog and a folder pick accept the same names.
-- **No blocking on other people's files.** An INCLUDEd mapping that is missing or that you may not read (for example a colleague's) is skipped with a note; only the library you choose has to be readable.
+- **EMX on a single-user machine.** When everything runs as root, root now runs EMX itself, as it already ran the layout (`TFGEN_ALLOW_ROOT=0` turns this off). Multi-user setups keep the non-root design user.
+- **A working EMX is picked for you.** Path detection checks the license of the `emx` it finds and falls back to another licensed version of the same installation; EMX Settings shows which binary and version are used. Process files marked as not approved for default use are only used when you choose them.
+- **Clear errors.** When the design user cannot read the PDK or the workspace `cds.lib`, the message names the path and the directory that blocks it.
+- **Hand-offs without geometry.** A `ds.flux_handoff.v1` package may carry only the structure, its flags, pins, library and EM frequency hint; Flux uses your own sizes for that structure, or its defaults, applies the hand-off at start, and fills the EMX frequencies from the hint. The default winding metal is the technology's top thick metal.
+- **Quieter start.** PDK rule warnings are listed in the validation results instead of a modal dialog; all messages are in English.
 
 See CHANGELOG.md for the full history.

@@ -161,9 +161,10 @@ class UIRuleWarningTests(unittest.TestCase):
         controller.invalidate()
         controller.render_messages([], [warning()])
         controller._show_library_warnings()
-        self.assertEqual(self.showwarning.call_count, 1)
+        self.showwarning.assert_not_called()                  # never modal (r17: hand-off start)
+        self.assertEqual(controller.library_warning_notices, 1)
         self.assertEqual(len(controller.error_tree.rows), 1)
-        self.assertIn('Apply and Generate remain available', self.showwarning.call_args[0][1])
+        self.assertIn('Apply and Generate remain available', controller.library_warning_text)
 
     def test_equal_library_name_in_new_workspace_gets_its_own_single_warning(self):
         controller = ui()
@@ -172,7 +173,8 @@ class UIRuleWarningTests(unittest.TestCase):
         controller.context['libraries'] = [replacement]
         controller.configure_library('ExampleDesign')
         controller.configure_library('ExampleDesign')
-        self.assertEqual(self.showwarning.call_count, 2)
+        self.assertEqual(controller.library_warning_notices, 2)
+        self.showwarning.assert_not_called()
 
     def test_available_complete_pdk_has_no_popup_and_failed_library_keeps_error_gate(self):
         complete = library(warnings=[])
@@ -214,7 +216,7 @@ class UIRuleWarningTests(unittest.TestCase):
         controller.switch_model('differential_inductor')
         self.assertEqual(controller.vars['body'].get(), 'M2')
         self.assertEqual({key:controller.vars[key].get() for key in shared}, shared)
-        self.assertEqual(self.showwarning.call_count, 1)
+        self.assertEqual(controller.library_warning_notices, 1)
 
     def test_body_draft_from_same_name_in_other_workspace_does_not_override_new_defaults(self):
         controller = ui()
@@ -251,7 +253,7 @@ class UIRuleWarningTests(unittest.TestCase):
         self.assertEqual(controller.submit.call_args[0], ('generate', applied))
         self.assertTrue(controller.generating)
         self.assertEqual(controller.generate_button.options['state'], 'disabled')
-        self.assertEqual(self.showwarning.call_count, 1)
+        self.assertEqual(controller.library_warning_notices, 1)
 
     def test_real_preview_error_still_blocks_generate_and_keeps_nonblocking_warning_visible(self):
         controller = ui()

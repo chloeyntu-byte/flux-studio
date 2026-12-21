@@ -32,6 +32,25 @@ FMP_FEW_POINTS = 5
 FMP_EARLY_EXIT_MS = 2500
 
 
+def discovery_summary(result):
+    """The EMX settings line after path detection: the chosen emx and its version / license state, any switch to
+    another installed version, and a process file that needs an explicit choice."""
+    result = result or {}
+    parts = []
+    if result.get('emx_executable'):
+        version = result.get('emx_version')
+        parts.append('EMX {}{}{}.'.format(result['emx_executable'], ' (version {})'.format(version) if version else '',
+                                          '; ' + result['emx_license'] if result.get('emx_license') else ''))
+    for warning in result.get('warnings') or []:
+        if 'license self-check' in warning:
+            parts.append(warning)
+    if result.get('process_requires_choice'):
+        parts.append(result['process_requires_choice'])
+    else:
+        parts.append('Paths ready. Edit or browse to override.')
+    return ' '.join(parts)
+
+
 def fmp_app_path(environ=None):
     """Parametric-model fitter launcher: FMP_APP (flux_config.sh), else ``fmp-app`` on PATH;
     '' when none exists."""
@@ -56,14 +75,13 @@ def fmp_app_path(environ=None):
 
 
 def fmp_app_problem(path):
-    """None when the launcher can run, otherwise a short reason (EN / 中文)."""
+    """None when the launcher can run, otherwise a short reason."""
     if not path:
-        return ('FMP_APP is not set and fmp-app was not found on PATH / 未设置 FMP_APP，PATH 中也找不到 '
-                'fmp-app（请设置 FMP_APP）')
+        return 'FMP_APP is not set and fmp-app was not found; set FMP_APP in flux_config.sh or put fmp-app on PATH.'
     if not os.path.exists(path):
-        return 'FMP_APP not found / 找不到拟合程序: %s' % path
+        return 'FMP_APP not found: %s' % path
     if not os.path.isfile(path) or not os.access(path, os.X_OK):
-        return 'FMP_APP is not executable / 拟合程序不可执行: %s' % path
+        return 'FMP_APP is not executable: %s' % path
     return None
 
 
@@ -1046,7 +1064,8 @@ class EMXPage(ttk.Frame):
                 current=self.v[key].get().strip()
                 if current == snapshot[key] and (not current or current == self._auto_paths.get(key)):
                     self.v[key].set(result.get(key,''));self._auto_paths[key]=result.get(key,'')
-            self.discovery_text.set('Paths ready. Edit or browse to override.')
+            # the hand-off's frequency note stays visible after path detection (C-23)
+            self.discovery_text.set(' '.join(x for x in (discovery_summary(result),getattr(self,'_em_hint_note','')) if x))
 
     EM_HINT_FIELDS=('freq_mode','freq_values','freq_start','freq_stop','freq_amount')
 
@@ -1073,7 +1092,8 @@ class EMXPage(ttk.Frame):
         self._em_hint_applied=key
         if not freqs:return
         self.v['freq_mode'].set('list');self.v['freq_values'].set(' '.join('%.12g' % f for f in freqs))
-        self.discovery_text.set('Solver frequencies filled from the DS hand-off (%d points, %.3g-%.3g GHz); edit under EMX Settings.' % (len(freqs),freqs[0]/1e9,freqs[-1]/1e9))
+        self._em_hint_note='Solver frequencies from the DS hand-off: %d points, %.3g-%.3g GHz.' % (len(freqs),freqs[0]/1e9,freqs[-1]/1e9)
+        self.discovery_text.set(self._em_hint_note+' Edit under Solver frequencies.')
 
     def refresh_source(self):
         if self.is_running:return
@@ -1777,7 +1797,7 @@ class EMXPage(ttk.Frame):
         if self._loading:
             return False, ''
         if self._fmp_campaign_dir() is None or not self._completed_count():
-            return False, 'Needs a campaign with ≥1 completed candidate / 需要至少 1 个完成的候选'
+            return False, 'Needs a campaign with at least one completed candidate'
         return True, ''
 
     def _update_fmp_button(self):
@@ -1809,14 +1829,13 @@ class EMXPage(ttk.Frame):
         if completed < FMP_FEW_POINTS or completed < planned or self.is_running:
             detail = '%s of %s planned candidates completed%s.' % (completed, planned, ' (campaign still running)' if self.is_running else '')
             if not messagebox.askokcancel('Fit parametric model',
-                    'Few points, limited accuracy. ' + detail + ' Only completed candidates are used.\n'
-                    '点数少，拟合精度有限；只使用已完成的点。\n\nContinue? / 继续？', parent=self, icon='warning'):
+                    'Few points, limited accuracy. ' + detail + ' Only completed candidates are used.\n\nContinue?', parent=self, icon='warning'):
                 return
         app = fmp_app_path()
         try:
             process, log_path, argv = launch_fmp(app, directory, self._campaign_technology(directory))
         except Exception as exc:
-            messagebox.showerror('Fit parametric model', 'Could not start the fitter / 拟合程序启动失败:\n%s' % exc, parent=self)
+            messagebox.showerror('Fit parametric model', 'Could not start the fitter:\n%s' % exc, parent=self)
             return
         self._fmp_processes.append(process)
         self.log_lines.append('Started parametric fit: %s (log %s)' % (' '.join(argv), log_path))
@@ -1838,7 +1857,7 @@ class EMXPage(ttk.Frame):
             except OSError:
                 tail = []
             messagebox.showerror('Fit parametric model',
-                'The fitter exited with code %s / 拟合程序异常退出 (%s).\nLog: %s\n\n%s' % (code, code, log_path, '\n'.join(tail)), parent=self)
+                'The fitter exited with code %s.\nLog: %s\n\n%s' % (code, log_path, '\n'.join(tail)), parent=self)
 
     def _update_video_button(self):
         if hasattr(self, 'fmp_btn'):

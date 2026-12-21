@@ -1062,6 +1062,19 @@ dirty, source}` and `status: fmp_unavailable` with the reason. It never raises a
 "ds_handoff": {...}}`, the package VCO Design Studio writes. Module `ds_handoff.py` (pure helpers, no Tk, no disk).
 The schema and key names are a frozen interface shared with VCO Design Studio, which reads the records below.
 
+- **Hand-off without geometry (r17).** DS may send only what changes the symbol / pin count: `design.model` (the
+  structure), the flags `center_tap` / `pgs_enabled` / `ring_enabled` / `pgs_connect_ring` (and other non-size
+  choices), `design.leg_pins`, `design.library` / `cell`, plus `ds_handoff.geometry = "none"`, `expected_ports`,
+  `em_hint`; `design.parameters` may be absent or flags only and `design.layers` absent (`ds_handoff.unwrap`). A
+  package is geometry-free when it says so or names no size (number) field of the model (`ds_handoff.geometry_free`).
+  Flux then completes it (`ds_handoff.complete_sizes`): every size the user's draft of that structure holds (the
+  current draft when it is the same structure, else its saved draft) is kept, other sizes take the structure's
+  defaults, non-size choices (leg quantization, lead style, shapes) take the structure's default (not the
+  compatibility fallback for old design files); the metals come from the bound library (winding on the top thick
+  metal, `backend.coil_anchored`). `import_report.sizes_from` is `your draft` or `structure defaults`; the status line
+  says so. A package with sizes loads as before. A hand-off loaded at start (`--design`) is applied at once when the
+  draft is valid (preview only; Generate stays a separate step), and the EMX solver frequencies follow its
+  `em_hint`; the note stays visible after EMX path detection.
 - Only `design` draws geometry, through the same `apply_design` as any design file (minimal-JSON rules: missing
   parameters take the defaults, missing metals the library defaults). Parameters / layer roles the model does not
   have are left out (`dropped`); numeric strings of number parameters are converted (`coerced`). `library` / `cell`

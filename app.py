@@ -1616,12 +1616,12 @@ class TransformerApp:
         if not warnings or not (self.library or {}).get('available') or provenance in self.warned_library_provenances:
             return
         self.warned_library_provenances.add(provenance)
-        details = '\n\n'.join(message['message'] for message in warnings[:8])
-        if len(warnings) > 8:
-            details += '\n\nAdditional warnings are listed in the validation results.'
-        messagebox.showwarning('PDK rule warnings',
-            details + '\n\nApply and Generate remain available. Review these warnings and check the generated layout with the target PDK rules.',
-            parent=self.root)
+        # not modal: a hand-off or a library load must not stop at a dialog (the full text is in Validation results)
+        self.library_warning_notices = getattr(self, 'library_warning_notices', 0) + 1
+        self.library_warning_text = ('PDK rule warnings ({}): {} Apply and Generate remain available; the warnings are '
+                                     'listed in the validation results. Check the generated layout with the target PDK '
+                                     'rules.'.format(len(warnings), warnings[0]['message']))
+        self.status.set(self.library_warning_text)
 
     def configure_library(self, name, apply_defaults=False, desired_layers=None):
         if not self.context:
@@ -3527,6 +3527,17 @@ class TransformerApp:
             raise ValueError('The design model is not available in this generator: ' + model)
         schema = self.schema_for(model)
         roles = set(self.model_roles(model))
+        self.handoff_sizes_from = None
+        if ds_handoff.geometry_free(design, handoff, schema):
+            # DS sends no geometry (r17): the sizes are the user's own draft of this structure, else its defaults
+            own = None
+            if model == self.current_model and self.vars:
+                own = {key: self.vars[key].get() for key in schema if key in self.vars and key not in SHARED_KEYS}
+            elif (self.body_drafts.get(model) or {}).get('parameters'):
+                own = self.body_drafts[model]['parameters']
+            given = {k: v for k, v in design['parameters'].items() if not ds_handoff.is_size_field(schema.get(k))}
+            design['parameters'], taken = ds_handoff.complete_sizes(given, schema, own, self.models[model].get('defaults'))
+            self.handoff_sizes_from = 'your draft' if taken else 'structure defaults'
         parameters = {}
         for key, value in design['parameters'].items():
             if key not in schema:
@@ -3608,6 +3619,8 @@ class TransformerApp:
         if handoff is not None:
             self.import_report['ds_handoff'] = dict(id=handoff.get('id'), magnet=handoff.get('magnet'),
                                                     realized_design_sha256=handoff.get('realized_design_sha256'))
+            if getattr(self, 'handoff_sizes_from', None):
+                self.import_report['sizes_from'] = self.handoff_sizes_from
         self._workspace_lock_warnings(original, applied, model, handoff is not None)
         return self.import_report
 
@@ -3733,6 +3746,14 @@ class TransformerApp:
                 extra.append('Adjusted: ' + ', '.join(sorted(report['coerced'])) + '.')
             for item in (report or {}).get('warnings') or []:
                 extra.append('Warning: ' + item['message'])
+            if report and report.get('sizes_from'):
+                extra.append('DS sent no geometry: sizes from {}.'.format(report['sizes_from']))
+            if report and report.get('ds_handoff') and not self.local_errors(self.collect_design()):
+                # a DS hand-off opens ready to look at: apply it (preview only; Generate stays a separate step)
+                self.apply_parameters()
+                self.status.set(' '.join([notice] + extra + ['DS hand-off applied. Check the preview, then select '
+                                                             'Generate Layout.']).strip())
+                return report
             self.status.set(' '.join([notice] + extra + ['Design loaded into the draft. Select Apply Parameters to '
                                                          'validate it.']).strip())
             return report

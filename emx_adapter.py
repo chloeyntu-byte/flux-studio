@@ -184,6 +184,145 @@ def _related_emx_configs(virtuoso):
     return result
 
 
+LICENSE_FAILURE = re.compile(r'licensing error|license call failed|ERROR \(LM[A-Z]-\d+\)|FLEXnet ERROR|cannot find license|'
+                             r'no such feature', re.I)
+_PROBE_CACHE = {}
+
+
+def _probe_argv(argv, runtime):
+    """argv in the native child environment (env file, helper PATH, runuser) when the runtime names a real user,
+    else argv as is in Flux's own environment."""
+    try:
+        if runtime and runtime.get('user'):
+            pwd.getpwnam(runtime['user'])
+            return _native_command(argv, runtime)
+    except (KeyError, ValueError):
+        pass
+    return list(argv), dict(os.environ)
+
+
+def probe_emx(executable, runtime=None, timeout=60):
+    """A short version / license self-check of one emx: {path, version, licensed, detail}.  ``emx --version`` gives
+    the version; ``emx --license`` checks a license out and exits (EMX 5.x / 6.x): a license failure prints
+    'licensing error' / 'ERROR (LMF-...)' (and may still exit 0).  TFGEN_EMX_LICENSE_PROBE=0 skips the license part
+    and runs nothing (licensed None).  Results are cached per path, size and mtime."""
+    path = str(executable)
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return dict(path=path, version=None, licensed=False, detail='not readable: {}'.format(exc))
+    if os.environ.get('TFGEN_EMX_LICENSE_PROBE', '').strip() in ('0', 'no', 'false', 'off'):
+        return dict(path=path, version=None, licensed=None, detail='not probed (TFGEN_EMX_LICENSE_PROBE=0)')
+    key = (path, info.st_size, info.st_mtime, (runtime or {}).get('env_file'))
+    if key in _PROBE_CACHE:
+        return dict(_PROBE_CACHE[key])
+
+    def run(flag):
+        argv, environment = _probe_argv([path, flag], runtime or {})
+        environment = {k: v for k, v in environment.items() if v is not None}
+        try:
+            done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
+                                  timeout=timeout, cwd='/')
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+        return done.returncode, done.stdout.decode('utf-8', 'replace')
+    code, text = run('--version')
+    version = None
+    match = re.search(r'EMX\s+version\s+([^\s]+)', text or '', re.I)
+    if match:
+        version = match.group(1)
+    code, text = run('--license')
+    bad = [line.strip() for line in (text or '').splitlines() if LICENSE_FAILURE.search(line)]
+    licensed = code == 0 and not bad
+    detail = 'license OK' if licensed else (bad[0] if bad else 'exit code {}: {}'.format(code, (text or '').strip()[-200:]))
+    result = dict(path=path, version=version, licensed=licensed, detail=detail)
+    _PROBE_CACHE[key] = dict(result)
+    return result
+
+
+def installed_emx_alternatives(executable):
+    """Other emx programs of the same installation: ``<root>/bin/emx`` and ``<root>/<emx*>/emx`` where <root> is the
+    directory holding the selected program's folder (an EMX product keeps several solver versions side by side)."""
+    out = []
+    try:
+        chosen = Path(executable).resolve()
+    except OSError:
+        return out
+    roots = {chosen.parent.parent}
+    if chosen.parent.name == 'bin':
+        roots.add(chosen.parent.parent)
+    for root in roots:
+        try:
+            children = sorted(root.iterdir())[:256]
+        except OSError:
+            continue
+        for child in children:
+            for candidate in (child / 'emx', child / 'bin' / 'emx'):
+                try:
+                    if candidate.is_file() and os.access(str(candidate), os.X_OK) and candidate.resolve() != chosen \
+                            and str(candidate) not in out:
+                        out.append(str(candidate))
+                except OSError:
+                    continue
+    # newest version-looking folder names first (emx64-6.1 before emx64-5.7); bin/ (the product's own) first of all
+    def order(item):
+        numbers = [int(n) for n in re.findall(r'\d+', Path(item).parent.name)]
+        return (Path(item).parent.name != 'bin', [-n for n in numbers])
+    return sorted(out, key=order)
+
+
+def choose_licensed_emx(executable, runtime=None, explicit=False):
+    """(executable, probe, warnings): a detected emx when its license self-check passes, otherwise the first other
+    installed version that passes; ValueError naming every tried binary when none works.  An explicit choice
+    (EMX settings, TFGEN_EMX: possibly a wrapper script) is used as given and not probed."""
+    if explicit:
+        return executable, dict(path=str(executable), version=None, licensed=None, detail='explicit choice'), []
+    probe = probe_emx(executable, runtime)
+    if probe['licensed'] is not False:
+        return executable, probe, []
+    tried = ['{} (version {}): {}'.format(executable, probe['version'] or '?', probe['detail'])]
+    working = []
+    for other in installed_emx_alternatives(executable):
+        alternative = probe_emx(other, runtime)
+        if alternative['licensed'] is False:
+            tried.append('{} (version {}): {}'.format(other, alternative['version'] or '?', alternative['detail']))
+            continue
+        working.append((other, alternative))
+        if not explicit:
+            break
+    if working and not explicit:
+        other, alternative = working[0]
+        return other, alternative, ['EMX {} (version {}) failed its license self-check ({}); using {} (version {}) '
+                                    'of the same installation.'.format(executable, probe['version'] or '?',
+                                                                       probe['detail'], other, alternative['version'] or '?')]
+    if working:
+        raise ValueError('The chosen EMX {} failed its license self-check ({}). Licensed versions found: {}. Choose one '
+                         'of them in EMX settings.'.format(executable, probe['detail'],
+                                                           ', '.join('{} ({})'.format(p, a['version'] or '?') for p, a in working)))
+    raise ValueError('No licensed EMX found. Tried: {}. Set CDS_LIC_FILE / LM_LICENSE_FILE (or TFGEN_CADENCE_ENV) for '
+                     'the EMX license, or choose another emx in EMX settings.'.format('; '.join(tried)))
+
+
+def process_candidate_status(process):
+    """(status, warning) from a CANDIDATE.json beside the process file that names it (or names no file), else
+    (None, None).  ``NOT_APPROVED_AS_DEFAULT`` marks a file that may only be used by an explicit choice."""
+    marker = Path(process).parent / 'CANDIDATE.json'
+    if not marker.is_file():
+        return None, None
+    try:
+        data = json.loads(marker.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    named = data.get('candidate')
+    if named and Path(str(named)).name != Path(process).name:
+        return None, None
+    status = data.get('status')
+    return (str(status) if status else None), (str(data.get('warning')) if data.get('warning') else None)
+
+
+
 def discover_config(technology, runtime=None, overrides=None, environment=None):
     """Resolve existing tools and an exact techlib process/map association.
 
@@ -293,6 +432,7 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         if not executable:
             raise ValueError('EMX executable is unavailable; tried {}. Configuration candidates: {}. Set emx_executable or config_file.'.format('; '.join(attempts), ', '.join(str(p) for p in candidates) or 'none'))
         executable = _file(executable, 'executable', config_base, executable=True)
+    executable, emx_probe, probe_warnings = choose_licensed_emx(executable, runtime, explicit=bool(explicit_executable))
     strmout = supplied.get('strmout_executable') or env.get('TFGEN_STRMOUT')
     if not strmout and runtime.get('virtuoso'):
         # beside the launcher as given, then in the helper directories of its real installation
@@ -305,6 +445,7 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         strmout = shutil.which('strmout', path=search_path)
     strmout = _file(strmout, 'strmout executable', base, executable=True)
     process = supplied.get('process_file') or env.get('TFGEN_EMX_PROCESS')
+    process_blocked = process_suggestion = None
     if process:
         process = _file(process, 'process file', base)
         process_source = 'explicit project override'
@@ -318,6 +459,12 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
             raise ValueError('No named EMX process association for attached technology {}. A directory-first-file fallback is not permitted.'.format(technology))
         process = _file(str(Path(directory) / name), 'process file', config_base)
         process_source = 'exact attached-technology association'
+        status, note = process_candidate_status(process)
+        if status and 'NOT_APPROVED' in status.upper():
+            # never used without the user's explicit choice (EMX settings > Process file, or TFGEN_EMX_PROCESS)
+            process_blocked = ('Process file {} is marked {} ({}). Choose it explicitly in EMX settings (Process file) '
+                               'to use it.'.format(process, status, note or 'CANDIDATE.json'))
+            process_suggestion, process = process, ''
     layer_map = supplied.get('layer_map') or env.get('TFGEN_EMX_LAYER_MAP')
     if layer_map:
         layer_map = _file(layer_map, 'layer map', base)
@@ -325,13 +472,18 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         layer_map = _file(_technology_value(values.get('EMX_layer_table'), technology), 'layer map for ' + technology, config_base)
     qualification = supplied.get('process_qualification', 'unverified process accuracy')
     warnings = ['Process accuracy is not certified by an extraction completing; verify the destination PDK option and material provenance.']
+    warnings.extend(probe_warnings)
+    if process_blocked:
+        warnings.append(process_blocked)
     if config_alternatives:
         warnings.append('EMX configuration {} was selected; other configurations found and not used: {}.'.format(config_path, ', '.join(config_alternatives)))
     result = dict(supplied)
     result.update(technology=technology, emx_executable=executable, strmout_executable=strmout,
                   process_file=process, layer_map=layer_map, config_file=config_path,
                   process_source=process_source, process_qualification=qualification, warnings=warnings,
-                  config_source=config_source, config_alternatives=config_alternatives, config_sha256=_hash(config_path) if config_path else None)
+                  config_source=config_source, config_alternatives=config_alternatives, config_sha256=_hash(config_path) if config_path else None,
+                  emx_version=emx_probe.get('version'), emx_license=emx_probe.get('detail'),
+                  process_requires_choice=process_blocked, process_suggestion=process_suggestion)
     return result
 
 
@@ -552,6 +704,8 @@ def resolve_settings(config):
 
 def prepare_job(source, geometry, config, run_dir):
     """Freeze a job contract; no process launch, directory creation or mutation."""
+    if not (config or {}).get('process_file') and (config or {}).get('process_requires_choice'):
+        raise ValueError(config['process_requires_choice'])      # an unapproved process file needs an explicit choice
     if 'shared_conductors' in (config or {}):
         # never from a job config; an assembly declares it (its EM geometry carries the validated list).
         raise ValueError('shared_conductors cannot be set in an EMX config; declare options.shared_ground_conductors '
@@ -810,8 +964,12 @@ def _write_native_input(path, text, runtime):
 def _create_run(job, runtime):
     directory = _run_path(job['run_dir'])
     user = pwd.getpwnam(runtime['user'])
-    if user.pw_uid == 0 or os.geteuid() not in (0, user.pw_uid):
-        raise ValueError('Native EMX task must belong to the actual non-root design user.')
+    if os.geteuid() not in (0, user.pw_uid):
+        raise ValueError('Native EMX task must belong to the actual design user.')
+    if user.pw_uid == 0:
+        allowed, why = runtime_config.root_native_allowed(runtime)
+        if not allowed:
+            raise ValueError('Native EMX task refused: the design user is root and {}.'.format(why))
     if directory.exists():
         raise ValueError('EMX run_dir must be a new private task directory.')
     ancestor = directory.parent
@@ -864,7 +1022,7 @@ def _create_run(job, runtime):
 def _native_can_access(path, user, mode):
     if os.geteuid() == user.pw_uid:
         return os.access(str(path), mode)
-    runuser = shutil.which('runuser')
+    runuser = shutil.which('runuser') or shutil.which('runuser', path='/usr/sbin:/sbin')
     test = shutil.which('test', path=os.defpath)
     if not runuser or not test:
         raise ValueError('Native EMX directory validation requires the existing runuser and test utilities.')
@@ -890,10 +1048,10 @@ def _native_command(argv, runtime):
                '="$TFGEN_CDS_VALUE"; fi; '
                'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE'
                '="$TFGEN_LM_VALUE"; fi; '
-               'export LANG=C LC_ALL=C; exec "$@"')
+               'export LANG=C LC_ALL=C; umask 022; exec "$@"')
     command = ['/bin/bash', '-c', wrapper, 'flux-emx-child', runtime.get('env_file') or '', ':'.join(runtime.get('helper_dirs', []))] + list(argv)
-    if os.geteuid() == 0:
-        runuser = shutil.which('runuser')
+    if os.geteuid() == 0 and not runtime_config._is_root_account(runtime['user']):
+        runuser = shutil.which('runuser') or shutil.which('runuser', path='/usr/sbin:/sbin')
         if not runuser:
             raise ValueError('The existing runuser utility is required for root automation.')
         command = [runuser, '-u', runtime['user'], '--'] + command

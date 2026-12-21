@@ -15,6 +15,8 @@
 # export TFGEN_LIBRARY='MyDesignLib'     # Bind this library of the workspace cds.lib at start (no dialog).
 # export TFGEN_DESIGN_ROOT='../designs'    # Optional additional restriction.
 # export TFGEN_RUN_USER='desktop_user'  # Root launch fallback only.
+# export TFGEN_ALLOW_ROOT=0              # Refuse EMX as root when the design user is root (default: allowed).
+# export TFGEN_EMX_LICENSE_PROBE=0       # Skip the license self-check of the detected emx.
 
 # EMX is optional for layout generation. Existing native PATH/setup hints and a
 # unique EMX installation adjacent to the detected Cadence installation are

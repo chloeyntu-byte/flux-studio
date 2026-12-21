@@ -19,13 +19,28 @@ class EMXBlockerTests(unittest.TestCase):
         from types import SimpleNamespace
         return SimpleNamespace(pw_uid=uid, pw_name=name)
 
-    def test_root_design_user_is_reported_up_front_with_the_fix(self):
+    def test_root_design_user_runs_emx_unless_refused_by_tfgen_allow_root(self):
+        # r17: the design was opened by root (single-user machine): root runs EMX as it runs the layout
         import emx_campaign
-        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
-            text = emx_campaign.emx_blocker(dict(user='root', workspace='/nonexistent'))
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')), \
+                patch.object(emx_campaign.os, 'geteuid', return_value=0), \
+                patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': ''}):
+            os.environ.pop('TFGEN_ALLOW_ROOT')
+            self.assertIsNone(emx_campaign.emx_blocker(dict(user='root', workspace='/nonexistent')))
+            with patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '1'}):
+                self.assertIsNone(emx_campaign.emx_blocker(dict(user='root', workspace='/nonexistent')))
+            with patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '0'}):
+                text = emx_campaign.emx_blocker(dict(user='root', workspace='/nonexistent'))
+        self.assertIn('TFGEN_ALLOW_ROOT=0', text)
         self.assertIn('TFGEN_RUN_USER', text)
-        self.assertIn('writable', text)
         self.assertNotIn('Unable to save an error log', text)
+
+    def test_other_account_than_the_design_user_is_refused(self):
+        import emx_campaign
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(1234, 'designer')), \
+                patch.object(emx_campaign.os, 'geteuid', return_value=4321):
+            text = emx_campaign.emx_blocker(dict(user='designer', workspace='/nonexistent'))
+        self.assertIn('design user is designer', text)
 
     def test_non_root_user_with_writable_workspace_is_fine_and_unwritable_is_reported(self):
         import emx_campaign
@@ -42,7 +57,8 @@ class EMXBlockerTests(unittest.TestCase):
 
     def test_open_output_rejection_uses_the_same_message(self):
         import emx_campaign
-        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')), \
+                patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '0'}):
             campaign = emx_campaign.Campaign.__new__(emx_campaign.Campaign)
             campaign.config = dict(output_dir='/nonexistent-emx-out/x')
             campaign.run_id = 'abcdef0123456789'
@@ -54,7 +70,8 @@ class EMXBlockerTests(unittest.TestCase):
         import emx_campaign
         from types import SimpleNamespace
         import app
-        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')):
+        with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')), \
+                patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '0'}):
             holder = SimpleNamespace(context=dict(runtime=dict(user='root', workspace='/x')))
             self.assertIn('TFGEN_RUN_USER', app.TransformerApp._emx_notice(holder))
         self.assertEqual(app.TransformerApp._emx_notice(SimpleNamespace(context=None)), '')

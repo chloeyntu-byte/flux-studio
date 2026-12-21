@@ -40,7 +40,12 @@ Native jobs (technology probe, cell write, EMX) run in a job folder whose place 
   the `job_location` of the write receipt.
 - **As root for root itself**: the workspace, `cds.lib`, the target library and every directory above them must
   belong to root without group/other write permission (a sticky root-owned directory such as `/tmp` is accepted);
-  included mapping files others can write are shown as runtime warnings.
+  included mapping files others can write are shown as runtime warnings. EMX then runs as root too (the design was
+  opened by root: a single-user machine where everything runs as root), directly and with umask 022 for its outputs;
+  `TFGEN_ALLOW_ROOT=0` refuses that and asks for `TFGEN_RUN_USER`. In a multi-user setup the design user is a non-root
+  account and nothing changes.
+- **Readable paths**: when the design user cannot read the PDK or the workspace `cds.lib` (for example a 0700 home
+  directory), the technology query names the unreadable paths and the directory that blocks them.
 
 Files in job folders are written through `jobfiles.py`: exclusive creation, no symlinks, checked owner and link
 count, one log descriptor shared with the child. **Running Flux as root is a convenience, not a security boundary
@@ -90,6 +95,8 @@ need. Already-set `TFGEN_*` variables in the launching environment take preceden
 | `TFGEN_LIBRARY` | Name of an existing design library defined in the workspace `cds.lib` (`TFGEN_CDS_LIB`, else the `cds.lib` of `TFGEN_WORKSPACE` / the launch directory). Flux binds it at start without a dialog, loads its technology and writes every generated cell into it. A name the `cds.lib` does not define (or an unreadable mapping) is reported with the libraries that are defined, and the Load library dialog opens. |
 | `TFGEN_DESIGN_ROOT` | Optionally narrow generation to one existing design directory (`/` is rejected). |
 | `TFGEN_RUN_USER` | Root automation only: the intended design user. |
+| `TFGEN_ALLOW_ROOT` | `0`: refuse native EM runs as root when the design user is root (default: allowed, as for the layout); `1`: state it explicitly. |
+| `TFGEN_EMX_LICENSE_PROBE` | `0`: skip the license self-check of the detected `emx` (`emx --version`, `emx --license`). By default an unlicensed detected `emx` gives way to another licensed version of the same installation; the choice, version and license state are shown in EMX Settings. An explicitly chosen executable is used as given. |
 | `TFGEN_JOB_ROOT` | Root automation only: parent of the per-workspace job folders (see above). |
 
 ## Destination validation
@@ -98,3 +105,9 @@ On any destination, verify the source library/PDK, Apply a valid design, generat
 inspect its saved OA verification before production use. A new PDK still needs local preview, native
 write/readback and foundry DRC verification. No `.cdsinit`, shared environment script, PDK, installation, license
 file or system service is changed by copying or loading this application.
+
+## EMX process files that need an explicit choice
+
+A process file whose folder holds a `CANDIDATE.json` with status `NOT_APPROVED_AS_DEFAULT` (naming that file) is never
+selected automatically: path detection leaves *Process file* empty and says why. Choose the file explicitly (EMX
+Settings > Process file, or `TFGEN_EMX_PROCESS`) to use it.

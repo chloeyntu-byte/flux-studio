@@ -106,6 +106,41 @@ def _validate_definition(definition):
     for key in ('default_layers', 'role_labels'):
         if key in definition and not isinstance(definition[key], dict):
             raise ValueError('%s must be an object.' % key)
+def thick_metal(tech):
+    """The technology's top thick metal (the winding metal): the highest of the metals with the lowest sheet
+    resistance among the upper half of the stack; None without sheet resistances.  Two thick metals that tie under a
+    pad metal without a value -> the upper thick one; a thick top metal with nothing above it -> that top metal."""
+    stack = sorted(tech.get('layers') or [], key=lambda item: item.get('order', 0))
+    upper = stack[len(stack) // 2:]
+    rated = [item for item in upper if isinstance(item.get('sheet_resistance'), (int, float))
+             and not isinstance(item.get('sheet_resistance'), bool) and item['sheet_resistance'] > 0]
+    if not rated:
+        return None
+    low = min(item['sheet_resistance'] for item in rated)
+    return [item for item in rated if item['sheet_resistance'] <= low * (1 + 1e-6)][-1]['name']
+
+
+def coil_anchored(tech):
+    """``tech`` as the workspace library defaults see it: a technology without a contract anchor whose top thick
+    metal (thick_metal) is not second from the top (a thick top metal with nothing above it) gets that metal as its
+    anchor, so the winding defaults to the top thick metal and the other roles keep their positions relative to it.
+    Stacks whose thick metal sits under a pad metal are unchanged.  Used for the bound library's defaults only; flux_api with an
+    explicit technology keeps its documented defaults."""
+    if tech.get('contract_anchor'):
+        return tech
+    names = [item['name'] for item in sorted(tech.get('layers') or [], key=lambda item: item.get('order', 0))]
+    thick = thick_metal(tech)
+    if thick and len(names) > 2 and thick != names[-2]:     # one / two metals: the plain positions
+        out = dict(tech, contract_anchor=thick)
+        roles = dict(tech.get('contract_roles') or {})
+        if thick == names[-1] and not roles.get('ring'):
+            # nothing above the winding: the GND ring goes one metal down, so the legs (on the winding metal) cross it
+            roles['ring'] = names[-2]
+            out['contract_roles'] = roles
+        return out
+    return tech
+
+
 
 
 def _model_source(model):
@@ -470,8 +505,8 @@ def register_library(name, workspace, cds_lib=None):
         entry = {'name': name, 'workspace': str(workspace), 'cds_lib': str(mapping),
                  'technology': tech['technology'], 'layers': tech['layers'],
                  'defaults': copy.deepcopy(geometry.DEFAULTS),
-                 'default_layers': layer_defaults(tech),
-                 'model_default_layers': {item['id']: layer_defaults(tech, item['id']) for item in definitions},
+                 'default_layers': layer_defaults(coil_anchored(tech)),
+                 'model_default_layers': {item['id']: layer_defaults(coil_anchored(tech), item['id']) for item in definitions},
                  'available': True, 'grid': drawing_grid(tech), 'evidence': tech.get('evidence'),
                  'warnings': missing_rule_warnings(tech),
                  'runtime': public_runtime(snapshot), '_tech': tech}
