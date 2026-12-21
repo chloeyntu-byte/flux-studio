@@ -23,7 +23,7 @@ tfgen_load_config() {
     local tfgen_complete=no tfgen_part tfgen_remaining tfgen_normalized tfgen_origin
     local -A tfgen_inherited_values=() tfgen_inherited_present=()
     local -A tfgen_config_values=() tfgen_config_present=()
-    local -a tfgen_config_keys=(TFGEN_PYTHON TFGEN_VIRTUOSO TFGEN_CADENCE_ENV TFGEN_WORKSPACE TFGEN_DESIGN_ROOT TFGEN_CDS_LIB TFGEN_LIBRARY TFGEN_RUN_USER TFGEN_ALLOW_ROOT TFGEN_EMX_LICENSE_PROBE TFGEN_JOB_ROOT TFGEN_PYTHON_LD_LIBRARY_PATH TFGEN_PYTHONHOME TFGEN_PYTHONPATH TFGEN_TCL_LIBRARY TFGEN_TK_LIBRARY TFGEN_EMX TFGEN_EMX_CONFIG TFGEN_EMX_PROCESS TFGEN_EMX_LAYER_MAP TFGEN_STRMOUT TFGEN_SNPFIT_ROOT FLUX_VL3D_ROOT FLUX_VL3D_PYTHONPATH FMP_APP)
+    local -a tfgen_config_keys=(TFGEN_PYTHON TFGEN_VIRTUOSO TFGEN_CADENCE_ENV TFGEN_WORKSPACE TFGEN_DESIGN_ROOT TFGEN_CDS_LIB TFGEN_LIBRARY TFGEN_RUN_USER TFGEN_ALLOW_ROOT TFGEN_EMX_LICENSE_PROBE TFGEN_JOB_ROOT TFGEN_PYTHON_LD_LIBRARY_PATH TFGEN_PYTHONHOME TFGEN_PYTHONPATH TFGEN_TCL_LIBRARY TFGEN_TK_LIBRARY TFGEN_EMX TFGEN_EMX_CONFIG TFGEN_EMX_PROCESS TFGEN_EMX_LAYER_MAP TFGEN_STRMOUT TFGEN_SNPFIT_ROOT FLUX_VL3D_ROOT FLUX_VL3D_PYTHONPATH FMP_APP FLUX_EXTERNAL_SOLVER FLUX_EXTERNAL_SOLVER_COMMAND FLUX_EXTERNAL_SOLVER_RESULT FLUX_EXTERNAL_SOLVER_LABEL FLUX_EXTERNAL_SOLVER_TECH FLUX_EXTERNAL_SOLVER_KEY FLUX_SUBMIT_COMMAND FLUX_SUBMIT_ACCOUNT FLUX_SUBMIT_QUEUE FLUX_SUBMIT_CPU FLUX_SUBMIT_MEM)
     tfgen_python_override_source=automatic
     for tfgen_key in "${tfgen_config_keys[@]}"; do
         if [[ -v "$tfgen_key" ]]; then
@@ -105,6 +105,11 @@ TFGEN_CONFIG_CHILD
         fi
         if [[ -v "$tfgen_key" && "$tfgen_key" != TFGEN_RUN_USER && "$tfgen_key" != TFGEN_LIBRARY && "$tfgen_key" != TFGEN_ALLOW_ROOT && "$tfgen_key" != TFGEN_EMX_LICENSE_PROBE ]]; then
             case "$tfgen_key" in
+                FLUX_EXTERNAL_SOLVER_COMMAND|FLUX_EXTERNAL_SOLVER_RESULT|FLUX_EXTERNAL_SOLVER_LABEL|FLUX_EXTERNAL_SOLVER_KEY|FLUX_SUBMIT_*)
+                    # command templates, names and numbers: passed on as written, never anchored as paths
+                    export "$tfgen_key"
+                    continue
+                    ;;
                 TFGEN_PYTHON_LD_LIBRARY_PATH|TFGEN_PYTHONPATH|FLUX_VL3D_PYTHONPATH)
                     tfgen_remaining="${!tfgen_key}"
                     tfgen_normalized=
@@ -131,7 +136,7 @@ TFGEN_CONFIG_CHILD
                     ;;
             esac
             tfgen_command=no
-            if [[ "$tfgen_key" == TFGEN_PYTHON || "$tfgen_key" == TFGEN_VIRTUOSO || "$tfgen_key" == TFGEN_EMX || "$tfgen_key" == TFGEN_STRMOUT || "$tfgen_key" == FMP_APP ]]; then
+            if [[ "$tfgen_key" == TFGEN_PYTHON || "$tfgen_key" == TFGEN_VIRTUOSO || "$tfgen_key" == TFGEN_EMX || "$tfgen_key" == TFGEN_STRMOUT || "$tfgen_key" == FMP_APP || "$tfgen_key" == FLUX_EXTERNAL_SOLVER ]]; then
                 tfgen_command=yes
             fi
             tfgen_value="$(tfgen_anchor_path "${!tfgen_key}" "$tfgen_base" "$tfgen_command")"

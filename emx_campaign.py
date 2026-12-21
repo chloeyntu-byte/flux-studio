@@ -19,6 +19,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import backend
+import em_solver
 import emx_adapter
 import runtime_config
 import geometry
@@ -367,15 +368,17 @@ class Campaign:
                         self.source.get('definition', {}).get('emx_metrics'),
                         self.source.get('pins'), bool(self.source.get('custom_pins')))
         self.emx = copy.deepcopy(self.config.get('emx', {}))
-        self.settings = emx_adapter.resolve_settings(self.emx)
+        self.solver = em_solver.solver_name(self.emx.get('solver'))
+        self.run_mode = em_solver.resolve_run(self.emx)['mode']
+        self.settings = emx_adapter.resolve_run_settings(self.emx)
         frequencies = self.emx.get('frequencies_hz', [])
         if not isinstance(frequencies, (list, tuple)) or not frequencies:
             raise ValueError('Provide at least one EMX frequency.')
         if (any(isinstance(f, bool) or not isinstance(f, (float, int)) or not math.isfinite(f) or f < 0 for f in frequencies)
                 or all(f == 0 for f in frequencies)):
             raise ValueError('EMX frequencies must be finite and non-negative (0 Hz allowed), with at least one positive value.')
-        if len(frequencies) > 256:
-            raise ValueError('At most 256 EMX frequencies are supported.')
+        if len(frequencies) > em_solver.max_points(self.solver):
+            raise ValueError('At most {} {} frequencies are supported.'.format(em_solver.max_points(self.solver), em_solver.solver_label(self.solver, self.emx)))
         for spec in self.config.get('objectives', []) + self.config.get('constraints', []):
             freq = spec['frequency_hz']
             matches = [f for f in frequencies if abs(f - freq) <= max(abs(freq) * 1e-12, 1e-12)]
@@ -514,7 +517,7 @@ class Campaign:
                     identity=identity, design=self.source['design'], config=public_config,
                     structure_options=structure_options((self.source.get('design') or {}).get('model'),
                                                         (self.source.get('design') or {}).get('parameters')),
-                    effective_settings=self.settings, warnings=self._preflight_warnings,
+                    solver=self.solver, run_mode=self.run_mode, effective_settings=self.settings, warnings=self._preflight_warnings,
                     parameter_schema=parameter_schema(self.source.get('fields')), units={'length': 'um'},
                     process=process, space=space,
                     metric_definition='Differential winding impedance with other signals open; L in nH, Q dimensionless, k signed.')
@@ -697,7 +700,7 @@ class Campaign:
             row['source'] = {k: job['source'][k] for k in ('library', 'cell', 'view', 'technology', 'workspace', 'cds_lib', 'library_path')}
             row['job_dir'] = str(job_dir)
             emx_adapter.export_layout(job, self.source['runtime'], self.cancel_event)
-            _atomic(job_dir / 'manual-replay.json', dict(source=job['source'], inputs=job['inputs'], ports=job['ports'], effective_settings=job['effective_settings'], stream_argv=job['stream_argv'], emx_argv=job['emx_argv'], outputs=job['outputs'], instructions='The temporary OA cell is removed after extraction. Regenerate this candidate layout from its saved design before manual replay. Enter the effective settings, process/map and ordered ports shown here; argv records the original native CLI execution.'))
+            _atomic(job_dir / 'manual-replay.json', dict(source=job['source'], inputs=job['inputs'], ports=job['ports'], effective_settings=job['effective_settings'], stream_argv=job['stream_argv'], emx_argv=job.get('emx_argv'), solver=job.get('solver', 'emx'), command_line=job.get('command_line'), execution=job.get('execution'), solver_argv=job.get('solver_argv'), outputs=job['outputs'], instructions='The temporary OA cell is removed after extraction. Regenerate this candidate layout from its saved design before manual replay. Enter the effective settings, process/map and ordered ports shown here; argv records the original native CLI execution.'))
             return row, job, started
         except Exception as exc:
             row['status'] = 'cancelled' if self.cancel_event.is_set() else 'failed'
@@ -718,8 +721,14 @@ class Campaign:
                 row['status'] = 'cancelled'
                 row['error'] = 'Cancelled before EMX solver launch.'
                 return row
-            self._event('state', stage='solver', message='{}: running EMX solver'.format(row['id']))
+            label = em_solver.solver_label(job.get('solver', 'emx'), dict(external=(job.get('external') or {})))
+            where = ' on a server' if (job.get('execution') or {}).get('mode') == 'server' else ''
+            self._event('state', stage='solver', message='{}: running {} solver{}'.format(row['id'], label, where))
+            self._event('log', message='{}: {}'.format(row['id'], (job.get('execution') or {}).get('submit_command') or job.get('command_line') or ''))
+            row.update(solver=job.get('solver', 'emx'), run_mode=(job.get('execution') or {}).get('mode', 'local'),
+                       command_line=job.get('command_line'))
             emx_adapter.run_job(job, self.source['runtime'], self.cancel_event)
+            row['command_line'] = job.get('command_line')
             row['metrics'] = _metrics(job['network_summary'])
             row['warnings'] = _merge_warnings(row['warnings'], job.get('warnings'),
                 ['Pin metric %s unavailable: %s' % item for item in sorted((job['network_summary'].get('pin_metric_errors') or {}).items())])
@@ -730,6 +739,23 @@ class Campaign:
                 owner = destination.parent.stat()
                 os.chown(str(destination), owner.st_uid, owner.st_gid)
             row['snp_path'] = str(destination)
+            extras = []
+            for item in job.get('external_results') or []:
+                if item['path'] == job['outputs']['touchstone']:
+                    row['external_primary'] = dict(corner=item['corner'], temperature_c=item['temperature_c'], n=item['n'])
+                    continue
+                parts = ([item['corner']] if item['corner'] is not None else []) + \
+                    (['{:g}C'.format(item['temperature_c'])] if item['temperature_c'] is not None else []) + ['n{}'.format(item['n'])]
+                suffix = '__' + '_'.join(parts)
+                target = destination.with_name(destination.name[:destination.name.rindex('.s')] + suffix + Path(item['path']).suffix)
+                shutil.copyfile(item['path'], str(target))
+                if os.geteuid() == 0:
+                    owner = target.parent.stat()
+                    os.chown(str(target), owner.st_uid, owner.st_gid)
+                extras.append(dict(corner=item['corner'], temperature_c=item['temperature_c'], n=item['n'],
+                                   snp_path=str(target), snp_sha256=item['sha256']))
+            if extras:
+                row['extra_results'] = extras
             import hashlib
             with destination.open('rb') as stream:
                 snp_hash = hashlib.sha256(stream.read()).hexdigest()

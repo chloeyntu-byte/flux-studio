@@ -1143,3 +1143,80 @@ undriven fixed-ground ports (not `included`, not in the sNp); one driven port pe
 same-name pins are one port), TAP included; roles by label `L1 -> P`, `L2 -> N`, `CTAP -> CT`, transformers by name.
 The Touchstone order (`emx_campaign.snp_port_order`) is the order the generator emits the pins, which depends on the
 layout; inductors are always `L1 L2 [CTAP]`. Callers map by the labels of `snp_port_order(candidate.network.ports)`.
+
+## 13. External EM solver and server submission
+
+Code: `em_solver.py` (command templates, ports, run.sh text, result location, user defaults) and `emx_adapter.py`
+(jobs, stages, import).  EMX is unchanged: its command line is byte-identical to before (locked by
+`tests/test_em_solver.py`).  The page selects the solver (EMX / external solver) at the top of "EM solver"; both share
+one set of fields that load the values of the selected solver (each solver keeps its own values).  The external
+solver's name on the page is its Label setting (default "External solver", or `FLUX_EXTERNAL_SOLVER_LABEL`).
+
+### 13.1 External solver: command template
+
+Flux knows nothing about the external tool; you write its command line once as a template.  Scalar placeholders are
+shell-quoted when filled; list placeholders are built from an item format per entry (each value quoted) and joined
+with spaces; `{options}` is the Options field, inserted as written.  Literal braces are written `{{` / `}}`.
+
+| Placeholder | Filled with |
+|---|---|
+| `{exe}` | solver executable (setting, `FLUX_EXTERNAL_SOLVER`, or leave it out and name the program in the template) |
+| `{gds}` / `{top}` / `{name}` | streamed layout file (`layout.gds`, in the job directory) / top cell / result base name (the top cell) |
+| `{outdir}` | job directory (absolute); the command also runs there |
+| `{tech}` / `{key}` | technology or configuration file of the solver / licence or access key (may be blank) |
+| `{ports}` | every port, item format "Port item" (`{name}` = `P000`..., `{label}` = pin label), default `--port={name}={label}` |
+| `{include}` / `{nports}` | ports in the S output, item format "Include item" (default `--include={name}`) / their number |
+| `{freqs}` | every frequency, item format "Frequency item" (`{hz}`, `{ghz}`), default `{hz}` |
+| `{fstart}` `{fstep}` `{fstop}` `{sweep}` | sweep start / step / stop in GHz and the sweep mode word |
+| `{corners}` / `{temperatures}` | every corner / temperature, item formats "Corner item" (`{corner}`) / "Temperature item" (`{temperature}`) |
+| `{edge}` `{thickness}` `{via}` `{parallel}` | the shared accuracy fields and parallel setting |
+| `{equal_current}` | the "Equal-current flag" text when "Equal current" is checked, else nothing |
+| `{options}` | the Options field |
+
+Example (a fictitious tool): `{exe} --layout={gds} --cell={top} --tech={tech} {ports} {include}
+--sweep={fstart}:{fstep}:{fstop} {corners} {temperatures} --output={name}`.  Pipes and redirections may be part of
+the template; run.sh sets `pipefail`, so a filter piped after the solver does not hide its failure.
+
+Ports come from the same EMX port contract (`P000` ...; signals first, then ground pins) and keep the EMX numbering
+and pin labels.  "Ground pins in the output" (default on) puts every port in `{include}`; off gives the EMX rule
+(signal ports only).  The S file port order is the include order; `snp_port_order` maps it back to the pin names.
+Temperature and Corner take several values (space or comma separated); each is one item of `{temperatures}` /
+`{corners}`.  The frequency grid is start:step:stop (GHz, at most 1024 points).  Frequency batches and companion
+solves are EMX only.
+
+Result files: the "Result file pattern" (or `FLUX_EXTERNAL_SOLVER_RESULT`) names the Touchstones the tool writes,
+with `{name}`, `{corner}`, `{temperature}`, `{n}`, `{nports}` (required) and `*` for any text; default
+`{name}_{corner}_{temperature}_{n}.s{nports}p`, one file per corner / temperature combination, n counting from 0.
+Flux matches the temperature as a number (25, 25.0, 25.00) and the corner without case, imports every file, uses
+n = 0 for the metrics / UI, and copies the others to `results/` as `<name>__<corner>_<T>C_n<k>.sNp`; the campaign row
+lists them in `extra_results` (corner, temperature, n, path, sha256).  If no file matches, `<name>.sNp` /
+`<name>*.sNp` are tried, and then the error lists the files in the job directory.  The S file frequencies replace
+the requested grid in the record (a warning notes a difference).
+
+### 13.2 Submit to server
+
+Run group: Local run / Submit to server, for EMX and the external solver.  "Submit command" (or
+`FLUX_SUBMIT_COMMAND`) is the command of your own scheduler with `{script}` (required: the run.sh of the job) and
+optional `{account}` `{queue}` `{cpu}` `{mem}` `{log}`, filled from the Account / Queue / CPU / Mem fields (or
+`FLUX_SUBMIT_ACCOUNT` ...).  The command must wait until the server job has finished (a blocking / interactive
+submission).  Flux writes `run.sh` (mode 0755, through `jobfiles`) into the job directory: `#!/bin/bash`,
+`set -o pipefail`, then the full solver command line; then it runs the submission command in that directory as a
+managed child (stdout and stderr to `run.log`, the same as `2>&1 |tee run.log`; no `&`).  Timeout and Stop apply to
+that process (Stop ends the local submission client; whether the server job is also cancelled depends on your
+scheduler).  Afterwards the result is located and imported like a local run.  The equivalent command is shown
+(read-only) in the Run group and recorded as `execution.submit_command`.  `parallel` larger than `cpu` gives a
+hint, no error.  Every child (solver, submission) starts through `_native_command`, i.e. the same run-identity
+check and `TFGEN_ALLOW_ROOT` rule as EMX.
+
+### 13.3 Run record
+
+`job.json`: `solver` (`emx` / `external`), `command_line` (the full shell text), `execution` (`mode`, and for a
+server run `submit_argv`, `submit_command`), `solver_argv` (external: the words of the command line), `external`
+(settings, ports, corners, temperatures, result pattern, work dir), `external_results`, stages `external` / `submit` /
+`emx`.  `campaign.json`: `solver`, `run_mode`; each row: `solver`, `run_mode`, `command_line`.
+
+### 13.4 Your own defaults
+
+Site values (command templates, technology file, key, account / queue / cpu / mem) are never shipped.  Order of
+use: setting on the page, then environment (`flux_config.sh`, see `examples/flux_config.sh`), then the
+`USER_DEFAULTS` block of `em_solver.py`, which is empty in this repository.

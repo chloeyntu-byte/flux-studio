@@ -10,6 +10,8 @@
 - `ds.flux_handoff.v1` without geometry (structure, flags, leg pins, ports, work library, EM frequency hint): Flux keeps the user's own sizes for that structure, else the structure defaults; a hand-off given at start is applied at once; the EM frequency note stays visible after path detection.
 - The bound library's default winding metal is the technology's top thick metal (lowest sheet resistance; a stack whose thick metal is the top metal puts the GND ring one metal lower).
 - PDK rule warnings no longer open a modal dialog; they are listed in the validation results and the status line. Fitter messages are English only.
+- External EM solver via command template: the EM solver page selects EMX or an external solver driven by your own command template (placeholders for layout, top cell, technology file, ports, include list, frequencies, corners / temperatures, output directory) and a result-file pattern; both share one settings panel with per-solver values; every corner / temperature result is imported and recorded in the campaign (`em_solver.py`, docs/FLUX_API.md section 13).
+- Submit runs to a server via your own submission command: Run = Submit to server writes `run.sh` (with `pipefail`) into the job directory and runs your scheduler command (`{script}`, `{account}`, `{queue}`, `{cpu}`, `{mem}`; `FLUX_SUBMIT_COMMAND`) as a managed process with Stop, timeout, `run.log` and the recorded command.
 
 ## v1.3.2 — 2026-12-18
 

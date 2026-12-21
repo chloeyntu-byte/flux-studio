@@ -7,5 +7,7 @@ A usability release on top of v1.3.2.
 - **Clear errors.** When the design user cannot read the PDK or the workspace `cds.lib`, the message names the path and the directory that blocks it.
 - **Hand-offs without geometry.** A `ds.flux_handoff.v1` package may carry only the structure, its flags, pins, library and EM frequency hint; Flux uses your own sizes for that structure, or its defaults, applies the hand-off at start, and fills the EMX frequencies from the hint. The default winding metal is the technology's top thick metal.
 - **Quieter start.** PDK rule warnings are listed in the validation results instead of a modal dialog; all messages are in English.
+- **External EM solver via command template.** Besides EMX, the EM solver page can run any command-line EM solver: write its command once as a template (layout, top cell, technology file, ports, frequencies, corners, temperatures) and tell Flux how its result files are named; results of every corner and temperature are imported.
+- **Submit runs to a server via your own submission command.** Choose Submit to server and give your scheduler's command with `{script}`; Flux writes `run.sh`, waits for the job, and imports the result as for a local run.
 
 See CHANGELOG.md for the full history.

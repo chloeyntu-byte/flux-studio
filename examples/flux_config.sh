@@ -53,3 +53,23 @@ export FLUX_VL3D_PYTHONPATH="${FLUX_VL3D_PYTHONPATH:-}"
 # Default: fmp-app on PATH. The button is disabled
 # when the path is missing or not executable.
 # export FMP_APP="/path/to/fmp-app"
+
+# Optional external EM solver and server submission (EM solver page: Solver = External solver,
+# Run = Submit to server).  Flux ships no values here; fill in your own.  See docs/FLUX_API.md, section 13.
+# FLUX_EXTERNAL_SOLVER: the solver executable ({exe}); else a name or path written in the command template.
+# export FLUX_EXTERNAL_SOLVER="/path/to/your_em_solver"
+# The command template; placeholders such as {exe} {gds} {top} {tech} {ports} {include} {freqs} {corners}
+# {temperatures} {name} {outdir} are filled by Flux (list placeholders use the item formats of the page).
+# export FLUX_EXTERNAL_SOLVER_COMMAND='{exe} --layout={gds} --cell={top} --tech={tech} {ports} {include} --sweep={fstart}:{fstep}:{fstop} {corners} {temperatures} --output={name}'
+# Result file name pattern: {name} {corner} {temperature} {n} {nports}, * for any text.
+# export FLUX_EXTERNAL_SOLVER_RESULT='{name}_{corner}_{temperature}_{n}.s{nports}p'
+# export FLUX_EXTERNAL_SOLVER_LABEL='External solver'
+# export FLUX_EXTERNAL_SOLVER_TECH="/path/to/technology_file"
+# export FLUX_EXTERNAL_SOLVER_KEY=''
+# The submission command of your scheduler; it must wait until the job has finished.  {script} is the
+# run.sh Flux writes in the job directory; {account} {queue} {cpu} {mem} {log} are optional.
+# export FLUX_SUBMIT_COMMAND='your_submit_tool --account {account} --queue {queue} --cpus {cpu} --mem {mem} --wait {script}'
+# export FLUX_SUBMIT_ACCOUNT=''
+# export FLUX_SUBMIT_QUEUE=''
+# export FLUX_SUBMIT_CPU=''
+# export FLUX_SUBMIT_MEM=''

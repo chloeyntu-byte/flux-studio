@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import em_solver
 from emx_search import PIN_METRIC_COUNTS, check_pins, metric_key, metric_specs, parse_metric_key
 
 BG = fw.PANEL
@@ -223,6 +224,24 @@ def frequency_list(start, stop, mode, amount):
     if count > 256:
         raise ValueError('Frequency range exceeds 256 points.')
     return [start+i*step for i in range(count)]
+
+
+SHARED_KEYS=('edge','thickness','via','parallel','timeout','freq_mode','freq_start','freq_stop','freq_amount','extra')
+EXTERNAL_PAGE_DEFAULTS=dict(edge='1',thickness='1',via='1',parallel='20',timeout='7200',freq_mode=em_solver.EXTERNAL_DEFAULTS['sweep_mode'],freq_start='1',freq_stop='100',freq_amount='1',
+                            extra='',equal_current=False)
+# Page fields of the external solver's command template and item formats (variable, label, config key).
+EXTERNAL_DISCOVERY_TEXT='External solver: executable from this field, FLUX_EXTERNAL_SOLVER or PATH (or named in the command template); technology file and command are settings.'
+EXTERNAL_TEMPLATE_FIELDS=(('ext_label','Label','label'),('ext_command','Command template','command'),('ext_result','Result file pattern','result_pattern'),
+                          ('ext_port','Port item','port_format'),('ext_include','Include item','include_format'),('ext_freq','Frequency item','freq_format'),
+                          ('ext_corner','Corner item','corner_format'),('ext_temperature','Temperature item','temperature_format'),
+                          ('ext_equal','Equal-current flag','equal_current_flag'))
+
+
+def solver_frequencies(get,solver='emx'):
+    """Solver frequencies in Hz from the page fields: EMX modes (Hz), or the external solver's start:step:stop grid (GHz)."""
+    if solver=='external':
+        return em_solver.external_grid_hz(_number(get('freq_start'),'Start (GHz)'),_number(get('freq_amount'),'Step (GHz)'),_number(get('freq_stop'),'Stop (GHz)'))
+    return frequency_list(get('freq_values') if get('freq_mode')=='list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
 
 
 class ScrollSettings(ttk.Frame):
@@ -569,6 +588,7 @@ class Plot(tk.Canvas):
 
 
 class EMXPage(ttk.Frame):
+    _active_solver='emx'
     def __init__(self, parent, get_source, settings_parent=None, **kwargs):
         super().__init__(parent, style='Panel.TFrame', **kwargs)
         self.get_source=get_source
@@ -687,40 +707,107 @@ class EMXPage(ttk.Frame):
         config_left.grid(row=0,column=0,sticky='ns',padx=(8,4),pady=8);config_left.grid_propagate(False)
         config_left.rowconfigure(0,weight=1);config_left.columnconfigure(0,weight=1)
         self.settings_scroll=ScrollSettings(config_left);self.settings_scroll.grid(row=0,column=0,sticky='nsew')
-        self.config_tab=self._settings_card(self.settings_scroll.content,'EMX');self.config_tab.columnconfigure(0,weight=1)
-        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='1800',concurrency='2',output='',emx_executable='',process_file='')
+        self.config_tab=self._settings_card(self.settings_scroll.content,'EM solver');self.config_tab.columnconfigure(0,weight=1)
+        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='1800',concurrency='2',output='',emx_executable='',process_file='',
+                      external_executable=em_solver.user_default('external_executable'),techfile=em_solver.user_default('external_tech_file'),key=em_solver.user_default('external_key'),temperature='25.0',corner='typical',
+                      ext_label=em_solver.external_label(),ext_command=em_solver.user_default('external_command'),ext_result=em_solver.user_default('external_result') or em_solver.EXTERNAL_DEFAULTS['result_pattern'],
+                      ext_port=em_solver.EXTERNAL_DEFAULTS['port_format'],ext_include=em_solver.EXTERNAL_DEFAULTS['include_format'],ext_freq=em_solver.EXTERNAL_DEFAULTS['freq_format'],
+                      ext_corner=em_solver.EXTERNAL_DEFAULTS['corner_format'],ext_temperature=em_solver.EXTERNAL_DEFAULTS['temperature_format'],ext_equal=em_solver.EXTERNAL_DEFAULTS['equal_current_flag'],
+                      submit_command=em_solver.user_default('submit_command'),submit_account=em_solver.user_default('submit_account'),submit_queue=em_solver.user_default('submit_queue'),
+                      submit_cpu=em_solver.user_default('submit_cpu'),submit_mem=em_solver.user_default('submit_mem'))
         self.v={k:tk.StringVar(value=v) for k,v in defaults.items()};self.three_d=tk.BooleanVar(value=False);self.cleanup=tk.BooleanVar(value=False)
-        for row,(label,key) in enumerate((('EMX executable','emx_executable'),('Process file','process_file'))):
-            path_row=ttk.Frame(self.config_tab);path_row.grid(row=row,column=0,sticky='ew');path_row.columnconfigure(0,weight=1)
-            ttk.Label(path_row,text=label).grid(row=0,column=0,columnspan=2,sticky='w')
-            ttk.Entry(path_row,textvariable=self.v[key],width=16).grid(row=1,column=0,sticky='ew',padx=(0,4))
-            ttk.Button(path_row,text='Browse',command=lambda k=key:self._browse_path(k)).grid(row=1,column=1,sticky='e')
-        ttk.Button(self.config_tab,text='Detect / reset auto paths',command=self._reset_auto_paths).grid(row=2,column=0,sticky='w')
+        self.equal_current=tk.BooleanVar(value=False);self.include_grounds=tk.BooleanVar(value=True)
+        self.solver_var=tk.StringVar(value='emx');self.run_mode=tk.StringVar(value='local');self._active_solver='emx'
+        self._store={'emx':None,'external':dict(EXTERNAL_PAGE_DEFAULTS)}
+        bar=ttk.Frame(self.config_tab);bar.grid(row=0,column=0,sticky='ew',pady=(0,4))
+        ttk.Label(bar,text='Solver').pack(side='left',padx=(0,6))
+        self.solver_buttons={}
+        for label,value in (('EMX','emx'),(None,'external')):
+            text=dict(text=label) if label else dict(textvariable=self.v['ext_label'])
+            self.solver_buttons[value]=ttk.Radiobutton(bar,value=value,variable=self.solver_var,style='Toolbutton',command=lambda:self._set_solver(self.solver_var.get()),**text)
+            self.solver_buttons[value].pack(side='left',padx=1)
+        self.solver_note=tk.StringVar(value='')
+        ttk.Label(bar,textvariable=self.solver_note,style='Muted.TLabel').pack(side='left',padx=8)
+        self.path_labels=[];self.path_entries=[];self.path_buttons=[]
+        for row in (0,1):
+            path_row=ttk.Frame(self.config_tab);path_row.grid(row=1+row,column=0,sticky='ew');path_row.columnconfigure(0,weight=1)
+            label=ttk.Label(path_row,text='');label.grid(row=0,column=0,columnspan=2,sticky='w')
+            entry=ttk.Entry(path_row,textvariable=self.v['emx_executable'],width=16);entry.grid(row=1,column=0,sticky='ew',padx=(0,4))
+            button=ttk.Button(path_row,text='Browse',command=lambda r=row:self._browse_path(self._path_keys()[r]));button.grid(row=1,column=1,sticky='e')
+            self.path_labels.append(label);self.path_entries.append(entry);self.path_buttons.append(button)
+        self.detect_btn=ttk.Button(self.config_tab,text='Detect / reset auto paths',command=self._reset_auto_paths);self.detect_btn.grid(row=3,column=0,sticky='w')
         self.discovery_text=tk.StringVar(value='Sync an applied layout to detect paths.')
-        ttk.Label(self.config_tab,textvariable=self.discovery_text,style='Muted.TLabel',wraplength=300).grid(row=3,column=0,sticky='w')
-        settings_group=ttk.Frame(self.config_tab);settings_group.grid(row=4,column=0,sticky='ew');settings_group.columnconfigure(1,weight=1);settings_group.columnconfigure(3,weight=1)
-        config_fields=[('Edge (µm)','edge'),('Thickness (µm)','thickness'),('Via merge (µm)','via'),('Threads','parallel'),('Memory (MB)','memory'),('Timeout (s)','timeout'),('Jobs','concurrency')]
+        ttk.Label(self.config_tab,textvariable=self.discovery_text,style='Muted.TLabel',wraplength=300).grid(row=4,column=0,sticky='w')
+        accuracy=ttk.LabelFrame(self.config_tab,text='Accuracy',padding=3);accuracy.grid(row=5,column=0,sticky='ew',pady=2);accuracy.columnconfigure(1,weight=1)
+        self.accuracy_labels={}
+        for i,(label,key) in enumerate((('Edge (µm)','edge'),('Thickness (µm)','thickness'),('Via merge (µm)','via'))):
+            ttk.Label(accuracy,text=label).grid(row=i,column=0,sticky='w')
+            ttk.Entry(accuracy,textvariable=self.v[key],width=8).grid(row=i,column=1,sticky='ew',padx=(2,4))
+            self.accuracy_labels[key]=ttk.Label(accuracy,text='',style='Muted.TLabel');self.accuracy_labels[key].grid(row=i,column=2,sticky='w')
+        settings_group=ttk.Frame(self.config_tab);settings_group.grid(row=6,column=0,sticky='ew');settings_group.columnconfigure(1,weight=1);settings_group.columnconfigure(3,weight=1)
+        config_fields=[('Threads','parallel'),('Memory (MB)','memory'),('Timeout (s)','timeout'),('Jobs','concurrency')]
         for i,(label,key) in enumerate(config_fields):
             row,col=divmod(i,2);col*=2
-            ttk.Label(settings_group,text=label).grid(row=row,column=col,sticky='w')
-            ttk.Entry(settings_group,textvariable=self.v[key],width=8).grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-        options_row=ttk.Frame(self.config_tab);options_row.grid(row=5,column=0,sticky='ew');options_row.columnconfigure(1,weight=1)
-        ttk.Label(options_row,text='Solver options').grid(row=0,column=0,sticky='w');ttk.Entry(options_row,textvariable=self.v['extra'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        ttk.Label(self.config_tab,text='Solver frequencies (Hz)',style='Muted.TLabel').grid(row=6,column=0,sticky='w',pady=(4,0))
-        frequency_group=ttk.Frame(self.config_tab);frequency_group.grid(row=7,column=0,sticky='ew');frequency_group.columnconfigure(1,weight=1);frequency_group.columnconfigure(3,weight=1)
+            lab=ttk.Label(settings_group,text=label);lab.grid(row=row,column=col,sticky='w')
+            entry=ttk.Entry(settings_group,textvariable=self.v[key],width=8);entry.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
+            if key=='parallel':self.threads_label=lab
+            if key=='memory':self.memory_entry=entry;self.memory_label=lab
+        self.equal_check=ttk.Checkbutton(self.config_tab,text='Equal current',variable=self.equal_current);self.equal_check.grid(row=7,column=0,sticky='w')
+        self.equal_note=tk.StringVar(value='')
+        ttk.Label(self.config_tab,textvariable=self.equal_note,style='Muted.TLabel',wraplength=300).grid(row=8,column=0,sticky='w')
+        self.ground_check=ttk.Checkbutton(self.config_tab,text='Ground pins in the output ({include})',variable=self.include_grounds)
+        self.ground_check.grid(row=9,column=0,sticky='w')
+        self.conditions=ttk.LabelFrame(self.config_tab,text='Conditions',padding=3);self.conditions.grid(row=10,column=0,sticky='ew',pady=2);self.conditions.columnconfigure(1,weight=1)
+        for i,(label,key) in enumerate((('Temperature (°C)','temperature'),('Corner','corner'))):
+            ttk.Label(self.conditions,text=label).grid(row=i,column=0,sticky='w')
+            ttk.Entry(self.conditions,textvariable=self.v[key],width=14).grid(row=i,column=1,sticky='ew',padx=(0,4))
+        ttk.Label(self.conditions,text='Several values: separate by space or comma (one result each; n = 0 is shown first).',style='Muted.TLabel',wraplength=300).grid(row=2,column=0,columnspan=2,sticky='w')
+        options_row=ttk.Frame(self.config_tab);options_row.grid(row=11,column=0,sticky='ew');options_row.columnconfigure(1,weight=1)
+        self.options_label=ttk.Label(options_row,text='Solver options');self.options_label.grid(row=0,column=0,sticky='w');ttk.Entry(options_row,textvariable=self.v['extra'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
+        key_row=ttk.Frame(self.config_tab);key_row.grid(row=12,column=0,sticky='ew');key_row.columnconfigure(1,weight=1);self.key_row=key_row
+        ttk.Label(key_row,text='Key ({key})').grid(row=0,column=0,sticky='w');ttk.Entry(key_row,textvariable=self.v['key'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
+        self.freq_title=ttk.Label(self.config_tab,text='Solver frequencies (Hz)',style='Muted.TLabel');self.freq_title.grid(row=13,column=0,sticky='w',pady=(4,0))
+        frequency_group=ttk.Frame(self.config_tab);frequency_group.grid(row=14,column=0,sticky='ew');frequency_group.columnconfigure(1,weight=1);frequency_group.columnconfigure(3,weight=1)
         frequency_fields=[('Mode','freq_mode'),('Count / step','freq_amount'),('Start / single','freq_start'),('Stop','freq_stop')]
+        self.freq_labels={}
         for i,(label,key) in enumerate(frequency_fields):
             row,col=divmod(i,2);col*=2
-            ttk.Label(frequency_group,text=label).grid(row=row,column=col,sticky='w')
-            if key=='freq_mode':widget=ttk.Combobox(frequency_group,textvariable=self.v[key],values=('single','list','linear','log','step'),state='readonly',width=8)
+            self.freq_labels[key]=ttk.Label(frequency_group,text=label);self.freq_labels[key].grid(row=row,column=col,sticky='w')
+            if key=='freq_mode':widget=ttk.Combobox(frequency_group,textvariable=self.v[key],values=('single','list','linear','log','step'),state='readonly',width=8);self.freq_mode_box=widget
             else:widget=ttk.Entry(frequency_group,textvariable=self.v[key],width=8)
             widget.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-        list_row=ttk.Frame(self.config_tab);list_row.grid(row=8,column=0,sticky='ew');list_row.columnconfigure(1,weight=1)
+        list_row=ttk.Frame(self.config_tab);list_row.grid(row=15,column=0,sticky='ew');list_row.columnconfigure(1,weight=1);self.list_row=list_row
         ttk.Label(list_row,text='List (Hz)').grid(row=0,column=0,sticky='w');ttk.Entry(list_row,textvariable=self.v['freq_values'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        output_row=ttk.Frame(self.config_tab);output_row.grid(row=9,column=0,sticky='ew');output_row.columnconfigure(1,weight=1)
+        self.external_box=ttk.LabelFrame(self.config_tab,text='External solver command',padding=3);self.external_box.grid(row=16,column=0,sticky='ew',pady=2);self.external_box.columnconfigure(1,weight=1)
+        for i,(key,label,_) in enumerate(EXTERNAL_TEMPLATE_FIELDS):
+            ttk.Label(self.external_box,text=label).grid(row=i,column=0,sticky='w')
+            ttk.Entry(self.external_box,textvariable=self.v[key],width=14).grid(row=i,column=1,sticky='ew',padx=(4,0))
+        ttk.Label(self.external_box,text='Placeholders: '+' '.join('{'+k+'}' for k in em_solver.COMMAND_PLACEHOLDERS)+'. Result file: '+' '.join('{'+k+'}' for k in em_solver.RESULT_PLACEHOLDERS)+', * for any text.',
+                  style='Muted.TLabel',wraplength=300).grid(row=len(EXTERNAL_TEMPLATE_FIELDS),column=0,columnspan=2,sticky='w')
+        run_box=ttk.LabelFrame(self.config_tab,text='Run',padding=3);run_box.grid(row=17,column=0,sticky='ew',pady=2);run_box.columnconfigure(1,weight=1);run_box.columnconfigure(3,weight=1)
+        ttk.Radiobutton(run_box,text='Local run',value='local',variable=self.run_mode).grid(row=0,column=0,columnspan=2,sticky='w')
+        ttk.Radiobutton(run_box,text='Submit to server',value='server',variable=self.run_mode).grid(row=0,column=2,columnspan=2,sticky='w')
+        lab=ttk.Label(run_box,text='Submit command');lab.grid(row=1,column=0,sticky='w')
+        entry=ttk.Entry(run_box,textvariable=self.v['submit_command'],width=14);entry.grid(row=1,column=1,columnspan=3,sticky='ew',padx=(0,4))
+        self.submit_widgets=[lab,entry]
+        for i,(label,key) in enumerate((('Account','submit_account'),('Queue','submit_queue'),('CPU','submit_cpu'),('Mem (MB)','submit_mem'))):
+            row,col=divmod(i,2);row+=2;col*=2
+            lab=ttk.Label(run_box,text=label);lab.grid(row=row,column=col,sticky='w')
+            entry=ttk.Entry(run_box,textvariable=self.v[key],width=10);entry.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
+            self.submit_widgets+=[lab,entry]
+        self.run_preview=tk.StringVar(value='')
+        self.run_preview_entry=ttk.Entry(run_box,textvariable=self.run_preview,state='readonly');self.run_preview_entry.grid(row=4,column=0,columnspan=4,sticky='ew',pady=(3,0))
+        self.run_hint=tk.StringVar(value='')
+        ttk.Label(run_box,textvariable=self.run_hint,style='Muted.TLabel',wraplength=300).grid(row=5,column=0,columnspan=4,sticky='w')
+        output_row=ttk.Frame(self.config_tab);output_row.grid(row=18,column=0,sticky='ew');output_row.columnconfigure(1,weight=1)
         ttk.Label(output_row,text='Output folder').grid(row=0,column=0,sticky='w');ttk.Entry(output_row,textvariable=self.v['output'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        ttk.Button(self.config_tab,text='Choose folder',command=self.choose_output).grid(row=10,column=0,sticky='w')
-        ttk.Checkbutton(self.config_tab,text='Clean successful intermediates',variable=self.cleanup).grid(row=11,column=0,sticky='w')
+        ttk.Button(self.config_tab,text='Choose folder',command=self.choose_output).grid(row=19,column=0,sticky='w')
+        ttk.Checkbutton(self.config_tab,text='Clean successful intermediates',variable=self.cleanup).grid(row=20,column=0,sticky='w')
+        for key in ('submit_command','submit_account','submit_queue','submit_cpu','submit_mem','external_executable','parallel','techfile','key','temperature','corner','freq_start','freq_stop','freq_amount','freq_mode','extra','edge','thickness','via')+tuple(k for k,_,_ in EXTERNAL_TEMPLATE_FIELDS):
+            self.v[key].trace_add('write',lambda *args:self._update_run_preview())
+        self.run_mode.trace_add('write',lambda *args:self._update_run_preview())
+        self.equal_current.trace_add('write',lambda *args:self._update_run_preview())
+        self.include_grounds.trace_add('write',lambda *args:self._update_run_preview())
         summary=ttk.LabelFrame(self.settings_parent,text='Applied source and pins',padding=8)
         self._settings_widgets.append(summary)
         summary.grid(row=0,column=1,sticky='new',padx=(4,8),pady=8)
@@ -789,9 +876,97 @@ class EMXPage(ttk.Frame):
         self.settings_scroll.install_wheel_bindings()
         self.objectives.bind('<FocusOut>',self._goal_text_changed)
         self.constraints.bind('<FocusOut>',self._goal_text_changed)
+        self._install('emx')
         self._goal_refresh_frequencies()
         for key in ('freq_start','freq_stop','freq_mode','freq_amount','freq_values'):
             self.v[key].trace_add('write',lambda *args:(self._goal_refresh_frequencies(),self._refresh_chart_choices()))
+
+    def _solver(self):
+        return self._active_solver
+
+    def _capture(self):
+        values={k:self.v[k].get() for k in SHARED_KEYS}
+        values['equal_current']=self.equal_current.get()
+        return values
+
+    def _set_solver(self,new):
+        if new==self._active_solver:return
+        self._store[self._active_solver]=self._capture()
+        self._active_solver=new
+        self._install(new)
+        self._goal_refresh_frequencies();self._refresh_chart_choices()
+
+    def _install(self,solver):
+        """Load the stored settings of ``solver`` into the shared fields and show / relabel what differs."""
+        stored=self._store.get(solver)
+        if stored:
+            for key in SHARED_KEYS:
+                if key in stored:self.v[key].set(stored[key])
+            self.equal_current.set(bool(stored.get('equal_current',False)))
+        self._active_solver=solver
+        if self.solver_var.get()!=solver:self.solver_var.set(solver)
+        ew=solver=='external'
+        self.path_labels[0].configure(text='Solver executable ({exe}; FLUX_EXTERNAL_SOLVER / PATH)' if ew else 'EMX executable')
+        self.path_labels[1].configure(text='Tech / config file ({tech})' if ew else 'Process file')
+        for entry,key in zip(self.path_entries,self._path_keys()):entry.configure(textvariable=self.v[key])
+        self.detect_btn.configure(state='disabled' if ew else 'normal')
+        self.discovery_text.set(EXTERNAL_DISCOVERY_TEXT if ew else 'Sync an applied layout to detect paths.')
+        for key,(emx_text,ext_text) in dict(edge=('EMX -e','{edge}'),thickness=('EMX -t','{thickness}'),via=('EMX -v','{via}')).items():
+            self.accuracy_labels[key].configure(text=ext_text if ew else emx_text)
+        self.threads_label.configure(text='Parallel ({parallel})' if ew else 'Threads (--parallel)')
+        self.memory_entry.configure(state='disabled' if ew else 'normal')
+        self.equal_note.set('External solver: {equal_current} gives the equal-current flag; EMX --uniform-sources (automatic when unchecked: on with internal ports).')
+        for widget,show in ((self.ground_check,ew),(self.conditions,ew),(self.key_row,ew),(self.external_box,ew),(self.list_row,not ew)):
+            widget.grid() if show else widget.grid_remove()
+        self.options_label.configure(text='Options ({options})' if ew else 'Solver options')
+        self.freq_title.configure(text='Solver frequencies: sweep mode, start:step:stop (GHz)' if ew else 'Solver frequencies (Hz)')
+        self.freq_labels['freq_amount'].configure(text='Step (GHz)' if ew else 'Count / step')
+        self.freq_labels['freq_start'].configure(text='Start (GHz)' if ew else 'Start / single')
+        self.freq_labels['freq_stop'].configure(text='Stop (GHz)' if ew else 'Stop')
+        self.freq_mode_box.configure(values=(em_solver.EXTERNAL_DEFAULTS['sweep_mode'],) if ew else ('single','list','linear','log','step'),state='normal' if ew else 'readonly')
+        self._update_run_preview()
+
+    def _external_fields(self,get,numbers=False):
+        """The external-solver part of the campaign config from the page fields."""
+        own=dict(tech_file=get('techfile'),key=get('key'),sweep_mode=get('freq_mode'),options=get('extra'),corners=get('corner'),include_grounds=self.include_grounds.get())
+        if numbers:own.update(start_ghz=_number(get('freq_start'),'Start (GHz)'),step_ghz=_number(get('freq_amount'),'Step (GHz)'),stop_ghz=_number(get('freq_stop'),'Stop (GHz)'))
+        else:own.update(start_ghz=get('freq_start'),step_ghz=get('freq_amount'),stop_ghz=get('freq_stop'))
+        for key,_,field in EXTERNAL_TEMPLATE_FIELDS:own[field]=self.v[key].get().strip()
+        return own
+
+    def _run_fields(self,get):
+        return dict(mode=self.run_mode.get(),command=get('submit_command'),account=get('submit_account'),queue=get('submit_queue'),cpu=get('submit_cpu'),mem=get('submit_mem'))
+
+    def _update_run_preview(self):
+        """Equivalent command lines for copying; a server parallel / cpu hint."""
+        if not hasattr(self,'run_preview'):return
+        get=lambda k:self.v[k].get().strip()
+        server=self.run_mode.get()=='server'
+        for widget in self.submit_widgets:widget.grid() if server else widget.grid_remove()
+        hint=[];text=''
+        try:
+            run=em_solver.resolve_run(dict(run=self._run_fields(get)))
+            if server:
+                text=em_solver.submit_line(run)
+                hint.append('run.sh in the job directory holds the solver command; Flux runs the submit command as a managed process (it must wait for the job; no &), log in run.log.')
+            if self._active_solver=='external':
+                try:
+                    settings=em_solver.resolve_external(dict(solver='external',edge_um=get('edge'),thickness_um=get('thickness'),via_merge_um=get('via'),parallel=get('parallel'),equal_current=self.equal_current.get(),temperature_c=get('temperature'),
+                                                             external=self._external_fields(get)))
+                    pins=self._source_pins() or ['<pin>']
+                    ports=[('P%03d'%i,name) for i,name in enumerate(pins)]
+                    line=em_solver.build_external_command(settings,get('external_executable') or '<solver>','layout.gds','<cell>','<cell>',ports,[n for n,_ in ports],'<job>')
+                    text=text or line
+                    hint.append(settings['label']+': '+line if server else settings['label']+' command (ports follow the layout pins).')
+                    if isinstance(settings['parallel'],int) and server and run.get('cpu') and settings['parallel']>run['cpu']:hint.append('parallel %d is larger than the server cpu request %d.'%(settings['parallel'],run['cpu']))
+                except ValueError as exc:hint.append(str(exc))
+            elif server and run.get('cpu'):
+                try:
+                    if int(get('parallel'))>run['cpu']:hint.append('Threads %s is larger than the server cpu request %d.'%(get('parallel'),run['cpu']))
+                except ValueError:pass
+        except ValueError as exc:
+            hint.append(str(exc))
+        self.run_preview.set(text);self.run_hint.set(' '.join(hint))
 
     def _toggle_goal_text(self):
         if self.goal_text_open.get():self.goal_text_frame.grid()
@@ -803,7 +978,7 @@ class EMXPage(ttk.Frame):
     def _goal_refresh_frequencies(self):
         try:
             get=lambda k:self.v[k].get()
-            freqs=frequency_list(get('freq_values') if get('freq_mode')=='list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
+            freqs=solver_frequencies(get,self._active_solver)
             values=tuple(format(f/1e9,'.17g') for f in freqs)
         except (ValueError,TypeError):values=()
         self.goal_widgets['frequency'].configure(values=values)
@@ -905,7 +1080,7 @@ class EMXPage(ttk.Frame):
             metric=self.goal_vars['metric'].get();freq=_number(self.goal_vars['frequency'].get(),'Frequency (GHz)')*1e9
             pins=self._goal_pins_from_editor(metric);key=metric_key(dict(metric=metric,pins=pins))
             get=lambda k:self.v[k].get()
-            freqs=frequency_list(get('freq_values') if get('freq_mode')=='list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
+            freqs=solver_frequencies(get,self._active_solver)
             matches=[f for f in freqs if abs(f-freq)<=max(abs(f)*1e-12,1e-12)]
             if len(matches)!=1:raise ValueError('Choose a unique frequency from the EMX Settings samples.')
             freq=matches[0];rule=self.goal_vars['rule'].get();low=self.goal_vars['low'].get().strip();high=self.goal_vars['high'].get().strip()
@@ -1019,8 +1194,11 @@ class EMXPage(ttk.Frame):
         else:self.advanced.grid_remove()
 
     def _browse_path(self, key):
-        path=filedialog.askopenfilename(parent=self)
+        path=filedialog.askopenfilename(parent=self,title='Choose external solver technology file' if key=='techfile' else None)
         if path:self.v[key].set(path)
+
+    def _path_keys(self):
+        return ('external_executable','techfile') if self._active_solver=='external' else ('emx_executable','process_file')
 
     def _reset_auto_paths(self):
         for key in ('emx_executable','process_file'):self.v[key].set('')
@@ -1029,6 +1207,8 @@ class EMXPage(ttk.Frame):
         if self.source:self._discover_paths(self.source)
 
     def _discover_paths(self, source):
+        if getattr(self,'_active_solver','emx')!='emx':
+            self.discovery_text.set(EXTERNAL_DISCOVERY_TEXT);return
         identity=copy.deepcopy(source.get('identity') or {})
         technology=identity.get('technology')
         if not technology:
@@ -1073,6 +1253,7 @@ class EMXPage(ttk.Frame):
         """A DS hand-off's em_hint fills the solver frequencies the first time that hand-off (its id) is shown (low
         point included).  All the frequency fields -- mode, list, linear start / stop / count -- are remembered per
         hand-off: coming back to A after B restores A's own (possibly edited) values, never the recommendation."""
+        if getattr(self,'_active_solver','emx')!='emx':return
         handoff=source.get('ds_handoff') or {}
         hint=handoff.get('em_hint')
         ident=handoff.get('id')
@@ -1235,8 +1416,10 @@ class EMXPage(ttk.Frame):
     def config(self,single=False):
         """Page settings as a campaign config; single=True is one sweep candidate with no axis."""
         get=lambda k:self.v[k].get().strip()
+        solver=getattr(self,'_active_solver','emx')
         mode='sweep' if single else self.mode.get()
-        freqs=frequency_list(get('freq_values') if get('freq_mode') == 'list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
+        solver=getattr(self,'_active_solver','emx')
+        freqs=solver_frequencies(get,solver)
         objectives=self._parse_goals(self.objectives.get('1.0','end'))
         constraints=self._parse_goals(self.constraints.get('1.0','end'),True)
         if mode=='optimize' and not objectives:raise ValueError('Optimization requires at least one objective.')
@@ -1248,7 +1431,15 @@ class EMXPage(ttk.Frame):
             frequency=goal['frequency_hz']
             if sum(abs(f-frequency)<=max(abs(frequency)*1e-12,1e-12) for f in freqs)!=1:
                 raise ValueError('Goal frequency %s Hz is not a unique EMX Settings sample. Change the goal or EMX Settings.' % frequency)
-        emx=dict(edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),three_d=self.three_d.get(),frequencies_hz=freqs,extra_options=get('extra'),options_text=get('extra'),emx_executable=get('emx_executable'),process_file=get('process_file'),parallel=_number(get('parallel'),'Threads',True),memory_mb=_number(get('memory'),'Memory',True),timeout_seconds=_number(get('timeout'),'Timeout'))
+        if solver=='external':
+            emx=dict(solver='external',edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),frequencies_hz=freqs,
+                     external_executable=get('external_executable'),parallel=_number(get('parallel'),'Threads',True),timeout_seconds=_number(get('timeout'),'Timeout'),
+                     equal_current=self.equal_current.get(),temperature_c=get('temperature'),external=self._external_fields(get,numbers=True))
+        else:
+            emx=dict(edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),three_d=self.three_d.get(),frequencies_hz=freqs,extra_options=get('extra'),options_text=get('extra'),emx_executable=get('emx_executable'),process_file=get('process_file'),parallel=_number(get('parallel'),'Threads',True),memory_mb=_number(get('memory'),'Memory',True),timeout_seconds=_number(get('timeout'),'Timeout'))
+            if getattr(self,'equal_current',None) is not None and self.equal_current.get():emx['equal_current']=True
+        if getattr(self,'run_mode',None) is not None and self.run_mode.get()=='server':
+            emx['run']=self._run_fields(get)
         # A single candidate never uses the optimizer: keep its inputs out of validation.
         optimizer={} if single else dict(algorithm=self.opt['algorithm'].get(),population=_number(self.opt['population'].get(),'Population',True),generations=_number(self.opt['generations'].get(),'Generations',True),seed=_number(self.opt['seed'].get(),'Seed',True))
         return dict(mode=mode,axes=[] if single else copy.deepcopy(list(self.axes.values())),emx=emx,objectives=objectives,constraints=constraints,optimizer=optimizer,concurrency=_number(get('concurrency'),'Concurrency',True),output_dir=get('output'),cleanup_intermediates=self.cleanup.get())
@@ -1547,7 +1738,7 @@ class EMXPage(ttk.Frame):
         except ValueError: goals=[]
         try: limits=self._parse_goals(self.constraints.get('1.0','end'),True,strict=False)
         except ValueError: limits=[]
-        try: frequencies=frequency_list(self.v['freq_values'].get() if self.v['freq_mode'].get() == 'list' else self.v['freq_start'].get(),self.v['freq_stop'].get(),self.v['freq_mode'].get(),self.v['freq_amount'].get())
+        try: frequencies=solver_frequencies(lambda k:self.v[k].get(),self._active_solver)
         except ValueError: frequencies=[]
         return self.source or {},dict(mode=self.mode.get(),axes=list(self.axes.values()),objectives=goals,constraints=limits,emx=dict(frequencies_hz=frequencies))
 
@@ -2205,9 +2396,10 @@ class EMXPage(ttk.Frame):
         path=filedialog.asksaveasfilename(parent=self,defaultextension='.json',filetypes=[('JSON','*.json')])
         if not path:return
         values={k:v.get() for k,v in self.v.items()}
+        self._store[self._active_solver]=self._capture()
         for key,auto in self._auto_paths.items():
             if values[key].strip()==auto:values[key]=''
-        data=dict(schema='flux.emx.ui.settings.v1',model=self.source['design']['model'],output_is_auto=bool(self.auto_output and self.v['output'].get().strip()==self.auto_output),values=values,axes=list(self.axes.values()),mode=self.mode.get(),objectives=self.objectives.get('1.0','end-1c'),constraints=self.constraints.get('1.0','end-1c'),optimizer={k:v.get() for k,v in self.opt.items()},three_d=self.three_d.get(),cleanup=self.cleanup.get(),charts=[copy.deepcopy(chart['spec']) for chart in self.charts])
+        data=dict(schema='flux.emx.ui.settings.v1',model=self.source['design']['model'],output_is_auto=bool(self.auto_output and self.v['output'].get().strip()==self.auto_output),values=values,axes=list(self.axes.values()),mode=self.mode.get(),objectives=self.objectives.get('1.0','end-1c'),constraints=self.constraints.get('1.0','end-1c'),optimizer={k:v.get() for k,v in self.opt.items()},three_d=self.three_d.get(),cleanup=self.cleanup.get(),solver=self._active_solver,solver_store=copy.deepcopy(self._store),equal_current=self.equal_current.get(),include_grounds=self.include_grounds.get(),run_mode=self.run_mode.get(),charts=[copy.deepcopy(chart['spec']) for chart in self.charts])
         try:
             with open(path,'x',encoding='utf-8') as file:json.dump(data,file,indent=2,allow_nan=False)
         except FileExistsError:messagebox.showerror('Save settings','Choose a new file to avoid overwriting existing settings.',parent=self)
@@ -2224,6 +2416,13 @@ class EMXPage(ttk.Frame):
             axes=data.get('axes',[]);SearchSpace(self.source['fields'],axes)
             self._discovery_generation+=1
             self._discovery_request=None
+            saved_solver=data.get('solver','emx')
+            if saved_solver not in em_solver.SOLVERS:raise ValueError('Unknown solver in settings.')
+            for name,stored in (data.get('solver_store') or {}).items():
+                if name in self._store and isinstance(stored,dict):self._store[name]=stored
+            self._store[saved_solver]=None;self._install(saved_solver)
+            self.equal_current.set(bool(data.get('equal_current',False)));self.include_grounds.set(bool(data.get('include_grounds',True)))
+            self.run_mode.set(data.get('run_mode','local'))
             for key,auto in self._auto_paths.items():
                 if key not in data.get('values',{}) and self.v[key].get().strip()==auto:self.v[key].set('')
             for key,value in data.get('values',{}).items():
