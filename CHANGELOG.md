@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased (v1.3.3)
+## v1.3.3 — 2026-12-21
 
 - EMX as root: when the design user is root itself (the design was opened by root, as on a single-user machine), root runs EMX directly, as it already ran the layout; solver outputs are written with umask 022. `TFGEN_ALLOW_ROOT=0` refuses it; multi-user setups keep the non-root design user.
+- One run-identity check guards every EMX child process (path detection's `--version` / `--license` probes and tool-path hints as well as the solve): when root may not run EMX (`TFGEN_ALLOW_ROOT=0`, or Flux runs as root and the design user cannot be confirmed), detection runs nothing and asks for `TFGEN_RUN_USER` or an explicit EMX choice.
 - EMX discovery checks the license of the detected `emx` (`--version`, `--license`) and falls back to another licensed version of the same installation; EMX Settings shows the chosen binary, its version and license state. `TFGEN_EMX_LICENSE_PROBE=0` skips the check; an explicit executable is used as given.
 - A process file marked `NOT_APPROVED_AS_DEFAULT` by a `CANDIDATE.json` beside it is never selected automatically; path detection says why and asks for an explicit choice.
 - A technology query that fails because the design user cannot read the PDK or the workspace `cds.lib` names the unreadable paths and the blocking directory.

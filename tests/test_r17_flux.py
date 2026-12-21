@@ -3,6 +3,7 @@ without geometry, top thick coil metal, single UI language."""
 import copy
 import json
 import os
+import pwd
 from pathlib import Path
 import shutil
 import tempfile
@@ -21,6 +22,11 @@ def _tmp(test):
     folder = tempfile.mkdtemp(prefix='r17-flux-', dir=os.environ.get('TMPDIR'))
     test.addCleanup(shutil.rmtree, folder, True)
     return Path(folder)
+
+
+def _me():
+    """A runtime naming the account the tests run as (its own design user), allowed to run EMX."""
+    return dict(user=pwd.getpwuid(os.geteuid()).pw_name, environment={}, env_file=None, helper_dirs=[])
 
 
 def _script(path, body):
@@ -76,23 +82,23 @@ class LicenseProbeTests(unittest.TestCase):
         self.root = _tmp(self)
         emx_adapter._PROBE_CACHE.clear()
         self.addCleanup(emx_adapter._PROBE_CACHE.clear)
-        patcher = mock.patch.dict(os.environ, {'TFGEN_EMX_LICENSE_PROBE': '1'})
+        patcher = mock.patch.dict(os.environ, {'TFGEN_EMX_LICENSE_PROBE': '1', 'TFGEN_ALLOW_ROOT': '1'})
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def test_probe_reads_version_and_license_failure_even_with_exit_zero(self):
         bad = _script(self.root / 'EMX' / 'bin' / 'emx', UNLICENSED.format(v='6.0'))
-        probe = emx_adapter.probe_emx(str(bad))
+        probe = emx_adapter.probe_emx(str(bad), _me())
         self.assertEqual(probe['version'], '6.0')
         self.assertFalse(probe['licensed'])
         self.assertIn('LMF-02005', probe['detail'])
         good = _script(self.root / 'EMX' / 'emx64-5.7' / 'emx', LICENSED.format(v='5.7'))
-        self.assertTrue(emx_adapter.probe_emx(str(good))['licensed'])
+        self.assertTrue(emx_adapter.probe_emx(str(good), _me())['licensed'])
 
     def test_unlicensed_detected_emx_falls_back_to_a_licensed_sibling_version(self):
         bad = _script(self.root / 'EMX' / 'bin' / 'emx', UNLICENSED.format(v='6.0'))
         _script(self.root / 'EMX' / 'emx64-5.7' / 'emx', LICENSED.format(v='5.7'))
-        chosen, probe, warnings = emx_adapter.choose_licensed_emx(str(bad))
+        chosen, probe, warnings = emx_adapter.choose_licensed_emx(str(bad), _me())
         self.assertTrue(chosen.endswith('emx64-5.7/emx'))
         self.assertEqual(probe['version'], '5.7')
         self.assertIn('failed its license self-check', warnings[0])
@@ -100,7 +106,7 @@ class LicenseProbeTests(unittest.TestCase):
     def test_no_licensed_version_is_a_clear_error_and_explicit_choice_is_not_probed(self):
         bad = _script(self.root / 'EMX' / 'bin' / 'emx', UNLICENSED.format(v='6.0'))
         with self.assertRaisesRegex(ValueError, 'No licensed EMX found.*LMF-02005'):
-            emx_adapter.choose_licensed_emx(str(bad))
+            emx_adapter.choose_licensed_emx(str(bad), _me())
         chosen, probe, warnings = emx_adapter.choose_licensed_emx(str(bad), explicit=True)
         self.assertEqual((chosen, probe['licensed'], warnings), (str(bad), None, []))
 
@@ -129,7 +135,10 @@ class ProcessApprovalTests(unittest.TestCase):
         self.config.write_text('EMX_path="."\nEMX_layer_table=\'(("Tech" "map.txt"))\n'
                                'EMX_process_path=\'(("Tech" "%s"))\nEMX_process_name=\'(("Tech" "tech_experimental.proc"))\n'
                                % procs)
-        self.runtime = dict(workspace=str(self.root), environment={}, env_file=None, helper_dirs=[], user='')
+        self.runtime = dict(_me(), workspace=str(self.root))
+        patcher = mock.patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '1'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def discover(self, **extra):
         overrides = dict(config_file=str(self.config), strmout_executable=str(self.strmout), **extra)
@@ -285,6 +294,76 @@ class SingleLanguageTests(unittest.TestCase):
         text = (Path(emx_page.__file__)).read_text(encoding='utf-8')
         self.assertFalse(any('一' <= ch <= '鿿' for ch in text))
         self.assertIn('FMP_APP', emx_page.fmp_app_problem(None) or 'FMP_APP')
+
+
+class RunIdentityGateTests(unittest.TestCase):
+    """Review T-0778 item 1: with TFGEN_ALLOW_ROOT=0 the solve was refused but auto-discovery still ran
+    ``emx --version`` and ``emx --license`` as root (two subprocess calls after the gate said no)."""
+
+    def setUp(self):
+        self.root = _tmp(self)
+        emx_adapter._PROBE_CACHE.clear()
+        self.addCleanup(emx_adapter._PROBE_CACHE.clear)
+        patcher = mock.patch.dict(os.environ, {'TFGEN_EMX_LICENSE_PROBE': '1'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.emx = _script(self.root / 'EMX' / 'bin' / 'emx', LICENSED.format(v='6.0'))
+        _script(self.root / 'EMX' / 'emx64-5.7' / 'emx', LICENSED.format(v='5.7'))
+        self.strmout = _script(self.root / 'strmout', 'exit 0')
+        self.root_user = pwd.getpwuid(0).pw_name
+        for name in ('run', 'Popen', 'check_output', 'call', 'check_call'):
+            spy = mock.patch.object(emx_adapter.subprocess, name, side_effect=AssertionError('subprocess.' + name))
+            setattr(self, name, spy.start())
+            self.addCleanup(spy.stop)
+
+    def assertNothingStarted(self):
+        for name in ('run', 'Popen', 'check_output', 'call', 'check_call'):
+            self.assertEqual(getattr(self, name).call_count, 0, name)
+
+    def refused_cases(self):
+        root_off = dict(user=self.root_user, environment={}, env_file=None, helper_dirs=[])
+        unconfirmed = dict(user='', environment={}, env_file=None, helper_dirs=[])
+        unknown = dict(user='no_such_user_r17', environment={}, env_file=None, helper_dirs=[])
+        return [('TFGEN_ALLOW_ROOT=0', root_off, {'TFGEN_ALLOW_ROOT': '0'}),
+                ('cannot be confirmed', unconfirmed, {}),
+                ('does not exist', unknown, {})]
+
+    def test_refused_identity_runs_no_probe_and_asks_for_an_explicit_choice(self):
+        for why, runtime, env in self.refused_cases():
+            with self.subTest(why=why), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(emx_adapter.os, 'geteuid', return_value=0), \
+                    mock.patch.object(runtime_config, '_config_value', return_value=None):
+                with self.assertRaisesRegex(emx_adapter.NativeIdentityError, why + '.*choose the EMX program explicitly'):
+                    emx_adapter.probe_emx(str(self.emx), runtime)
+                with self.assertRaises(emx_adapter.NativeIdentityError):
+                    emx_adapter.choose_licensed_emx(str(self.emx), runtime)
+                with self.assertRaises(emx_adapter.NativeIdentityError):     # the solve's entry: same rule
+                    emx_adapter._native_command([str(self.emx), '--version'], runtime)
+                if runtime['user']:                     # without a user the hints read nothing native at all
+                    with self.assertRaises(emx_adapter.NativeIdentityError):
+                        emx_adapter._native_tool_hints(dict(runtime, env_file=str(self.root / 'env.sh')))
+                self.assertNothingStarted()
+
+    def test_auto_discovery_refused_but_an_explicit_choice_is_used_without_running_it(self):
+        runtime = dict(user=self.root_user, environment={}, env_file=str(self.root / 'env.sh'), helper_dirs=[],
+                       workspace=str(self.root))
+        with mock.patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '0'}), \
+                mock.patch.object(emx_adapter.os, 'geteuid', return_value=0), \
+                mock.patch.object(runtime_config, '_config_value', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'No EMX process was started'):
+                emx_adapter.discover_config('Tech', runtime, dict(strmout_executable=str(self.strmout),
+                                                                  emx_executable=None),
+                                            environment={'EMX_path': str(self.emx.parent)})
+            chosen, probe, warnings = emx_adapter.choose_licensed_emx(str(self.emx), runtime, explicit=True)
+            self.assertEqual((chosen, probe['licensed'], warnings), (str(self.emx), None, []))
+        self.assertNothingStarted()
+
+    def test_confirmed_identities_pass(self):
+        with mock.patch.dict(os.environ, {'TFGEN_ALLOW_ROOT': '1'}), \
+                mock.patch.object(emx_adapter.os, 'geteuid', return_value=0):
+            self.assertIsNone(emx_adapter.native_identity_blocker({'user': self.root_user}))
+        with mock.patch.object(emx_adapter.os, 'geteuid', return_value=4321):
+            self.assertIsNone(emx_adapter.native_identity_blocker({}))       # a non-root Flux runs as itself
 
 
 if __name__ == '__main__':

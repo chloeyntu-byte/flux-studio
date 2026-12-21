@@ -73,6 +73,11 @@ class EMXAdapterTests(unittest.TestCase):
     def setUp(self):
         # Under a base the native account can traverse (tests/native_access.py).
         base = native_tmp_base()
+        # fixture_user is not a real account: the run-identity gate refuses any native child for it, so discovery
+        # must not run the fixture emx (--version / --license); those probes are covered in test_r17_flux.
+        probe = patch.dict(os.environ, {'TFGEN_EMX_LICENSE_PROBE': '0'})
+        probe.start()
+        self.addCleanup(probe.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="emx handoff's ", dir=base)
         self.root = Path(self.temp.name)
         self.workspace = self.root / 'workspace'; self.workspace.mkdir()
@@ -512,7 +517,8 @@ class EMXAdapterTests(unittest.TestCase):
     def test_gui_dependencies_do_not_leak_to_native_child_unset_empty_value(self):
         base = dict(LD_LIBRARY_PATH='gui lib', TCL_LIBRARY='gui Tcl', TK_LIBRARY='gui Tk', PYTHONPATH='gui modules')
         for loader in (None, '', 'native library'):
-            with self.subTest(loader=loader), patch.dict(os.environ, base), patch.object(emx.os, 'geteuid', return_value=1000):
+            with self.subTest(loader=loader), patch.dict(os.environ, base), patch.object(emx.os, 'geteuid', return_value=1000), \
+                    patch.object(emx, 'native_identity_blocker', return_value=None):     # fixture_user: identity not under test
                 snapshot = dict(self.runtime, environment=dict(LD_LIBRARY_PATH=loader, TCL_LIBRARY=None, TK_LIBRARY='', PYTHONPATH=None))
                 _argv, env = emx._native_command(['/bin/true'], snapshot)
                 self.assertEqual(env.get('LD_LIBRARY_PATH'), loader)
@@ -745,7 +751,7 @@ os.waitpid(pid, 0)
     def test_cancel_before_stage_does_not_launch_a_native_process(self):
         job = self.job(); Path(job['run_dir']).mkdir()
         cancelled = threading.Event(); cancelled.set()
-        with patch.object(emx.subprocess, 'Popen') as popen:
+        with patch.object(emx.subprocess, 'Popen') as popen, patch.object(emx, 'native_identity_blocker', return_value=None):
             with self.assertRaisesRegex(RuntimeError, 'cancelled before process launch'):
                 emx._run_stage(job, 'fixture', ['/bin/true'], self.runtime, 30, cancelled)
             popen.assert_not_called()
@@ -753,7 +759,8 @@ os.waitpid(pid, 0)
 
     def test_process_launch_failure_has_terminal_stage_status(self):
         job = self.job(); Path(job['run_dir']).mkdir()
-        with patch.object(emx.subprocess, 'Popen', side_effect=OSError('controlled missing loader')):
+        with patch.object(emx.subprocess, 'Popen', side_effect=OSError('controlled missing loader')), \
+                patch.object(emx, 'native_identity_blocker', return_value=None):
             with self.assertRaisesRegex(RuntimeError, 'could not launch.*controlled missing loader'):
                 emx._run_stage(job, 'fixture', ['/bin/true'], self.runtime, 30)
         self.assertEqual(job['stages'][0]['status'], 'launch_failed')

@@ -189,15 +189,47 @@ LICENSE_FAILURE = re.compile(r'licensing error|license call failed|ERROR \(LM[A-
 _PROBE_CACHE = {}
 
 
-def _probe_argv(argv, runtime):
-    """argv in the native child environment (env file, helper PATH, runuser) when the runtime names a real user,
-    else argv as is in Flux's own environment."""
+class NativeIdentityError(ValueError):
+    """No native EMX child process was started: the run identity is not confirmed or not allowed."""
+
+
+def native_identity_blocker(runtime):
+    """Why no native EMX child process may start for this runtime (a phrase), or None.  The one identity rule for
+    every EMX subprocess: discovery's tool-path hints and ``--version`` / ``--license`` probes as well as the solve.
+    As root, the design user must be known: a non-root design user is switched to with runuser; a root design user
+    needs runtime_config.root_native_allowed (TFGEN_ALLOW_ROOT=0 refuses it)."""
+    name = (runtime or {}).get('user')
+    euid = os.geteuid()
+    if not name:
+        return 'Flux runs as root and the design user cannot be confirmed' if euid == 0 else None
     try:
-        if runtime and runtime.get('user'):
-            pwd.getpwnam(runtime['user'])
-            return _native_command(argv, runtime)
-    except (KeyError, ValueError):
-        pass
+        user = pwd.getpwnam(name)
+    except KeyError:
+        return 'the design user {} does not exist'.format(name)
+    if euid not in (0, user.pw_uid):
+        return 'Flux runs as uid {} but the design user is {}'.format(euid, name)
+    if user.pw_uid == 0:
+        allowed, why = runtime_config.root_native_allowed(runtime)
+        if not allowed:
+            return 'the design user is root and {}'.format(why)
+    return None
+
+
+def _require_native_identity(runtime):
+    why = native_identity_blocker(runtime)
+    if why:
+        raise NativeIdentityError(
+            'No EMX process was started: {}. Set TFGEN_RUN_USER to the design user (TFGEN_ALLOW_ROOT=1 for a root '
+            'design user), or choose the EMX program explicitly in EMX settings (or TFGEN_EMX) so discovery does '
+            'not run it.'.format(why))
+
+
+def _probe_argv(argv, runtime):
+    """argv in the native child environment (env file, helper PATH, runuser) when the runtime names a user, else argv
+    as is in Flux's own (non-root) environment.  The run identity is checked first; nothing runs when it fails."""
+    _require_native_identity(runtime)
+    if runtime and runtime.get('user'):
+        return _native_command(argv, runtime)
     return list(argv), dict(os.environ)
 
 
@@ -213,7 +245,8 @@ def probe_emx(executable, runtime=None, timeout=60):
         return dict(path=path, version=None, licensed=False, detail='not readable: {}'.format(exc))
     if os.environ.get('TFGEN_EMX_LICENSE_PROBE', '').strip() in ('0', 'no', 'false', 'off'):
         return dict(path=path, version=None, licensed=None, detail='not probed (TFGEN_EMX_LICENSE_PROBE=0)')
-    key = (path, info.st_size, info.st_mtime, (runtime or {}).get('env_file'))
+    _require_native_identity(runtime)               # before the cache too: a refused identity never gets a result
+    key = (path, info.st_size, info.st_mtime, (runtime or {}).get('env_file'), (runtime or {}).get('user'))
     if key in _PROBE_CACHE:
         return dict(_PROBE_CACHE[key])
 
@@ -347,7 +380,8 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         _file(explicit_executable, 'executable', base, executable=True)
     hints = {}
     if runtime.get('env_file') and (not explicit_executable or '/' not in explicit_executable):
-        hints = _native_tool_hints(runtime)
+        if not (explicit_executable and native_identity_blocker(runtime)):   # refused: snapshot PATH, run nothing
+            hints = _native_tool_hints(runtime)
     native_path = hints.get('path') if 'path' in hints else runtime.get('environment', {}).get('PATH')
     search_path = env.get('PATH', os.defpath) if native_path is None else native_path
     if explicit_executable and '/' not in explicit_executable and not shutil.which(explicit_executable, path=search_path):
@@ -1034,6 +1068,8 @@ def _native_can_access(path, user, mode):
 
 
 def _native_command(argv, runtime):
+    """The shared entry of every native EMX child (hints, probes, stages): refuses an unconfirmed identity."""
+    _require_native_identity(runtime)
     # Restore exact native unset/empty/value states before the child-only setup.
     environment = runtime_config.native_environment(dict(os.environ), runtime.get('environment', {}))
     for key in list(environment):
