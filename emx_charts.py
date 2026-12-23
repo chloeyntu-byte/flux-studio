@@ -45,7 +45,9 @@ def axis_options(source, config, rows):
     frequencies = {s.get('frequency_hz') for s in samples if _finite(s.get('frequency_hz'))}
     frequencies.update(f for f in config.get('emx', {}).get('frequencies_hz', []) if _finite(f))
     frequencies.update(o['frequency_hz'] for o in config.get('objectives', []) if _finite(o.get('frequency_hz')))
-    allowed = (source or {}).get('definition', {}).get('emx_metrics') or METRICS
+    allowed = (source or {}).get('definition', {}).get('emx_metrics')
+    if not allowed:             # earlier results of a structure that is not loaded: offer what was measured
+        allowed = {name for sample in samples for name in METRICS if _finite(sample.get(name))} or METRICS
     # Pin-assigned goals (``Lp[pin_1,pin_2]``) add their own metric keys; a
     # custom leg-pin layout has no default winding pairs, so only those remain.
     pinned = [spec['key'] for spec in metric_specs(config.get('objectives') or [], config.get('constraints') or [])]
@@ -81,7 +83,7 @@ def _label(name, frequency):
 
 def _parameter_label(source, name):
     field = next((f for f in (source or {}).get('fields', []) if f.get('name') == name), {})
-    label = field.get('label') or name
+    label = field.get('label') or str(name).replace('_', ' ')
     unit = field.get('unit')
     if unit:
         label += ' (%s)' % ('µm' if unit == 'um' else unit)

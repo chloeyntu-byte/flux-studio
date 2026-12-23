@@ -1,6 +1,6 @@
 """Minimal GDSII writer for Flux geometry (dry runs and tests; the signed-off stream comes from Virtuoso).
 
-    gds_stream.write(path, cell, geometry, layer_map=gds_stream.default_layer_map(technology), pins=result['pins'])
+    gds_stream.write(path, cell, geometry, layer_map={'M9': (249, 0), ...}, pins=result['pins'])
 
 Writes every polygon of ``geometry`` (``{polygons: [{layer, points}], vias: [...]}``) as a BOUNDARY on
 ``layer_map[layer]``, each via array as its enclosure rectangles on the two metals and, when the cut layer is mapped,

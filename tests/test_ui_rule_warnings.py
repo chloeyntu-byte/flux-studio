@@ -5,7 +5,21 @@ import unittest
 from unittest.mock import Mock, patch
 
 import app
-import structures
+import stand_ins
+
+
+def setUpModule():
+    global _unregister
+    body = [dict(name='width', label='Winding width', part='body', default=8, min=.1, max=100)]
+    _unregister = stand_ins.register({
+        name: dict(id=name, title=name, description='Stand-in.', parameter_schema=body, defaults={'width': 8},
+                   layer_roles=roles)
+        for name, roles in (('coplanar_transformer', ['body', 'crossing']), ('octagonal_inductor', ['body', 'crossing']),
+                            ('stacked_transformer', ['body', 'secondary', 'crossing']))})
+
+
+def tearDownModule():
+    _unregister()
 
 
 class Variable:
@@ -67,9 +81,9 @@ def library(workspace='/test/workspace one', name='ExampleDesign', warnings=None
                 dict(name='M4', order=4, min_width=None, min_spacing=None)],
         default_layers=dict(body='M3', crossing='M4', pgs='M1', ring='M4', ground_route='M2'),
         model_default_layers={
-            'differential_inductor':dict(body='M3', crossing='M4', pgs='M1', ring='M4', ground_route='M2'),
-            'example_tapped_inductor':dict(body='M4', crossing='M3', pgs='M1', ring='M4', ground_route='M2'),
-            'synthetic_secondary':dict(body='M4', secondary='M3', crossing='M2', pgs='M1', ring='M4', ground_route='M2')},
+            'coplanar_transformer':dict(body='M3', crossing='M4', pgs='M1', ring='M4', ground_route='M2'),
+            'octagonal_inductor':dict(body='M4', crossing='M3', pgs='M1', ring='M4', ground_route='M2'),
+            'stacked_transformer':dict(body='M4', secondary='M3', crossing='M2', pgs='M1', ring='M4', ground_route='M2')},
         warnings=[warning()] if warnings is None else warnings)
 
 
@@ -79,14 +93,13 @@ def ui(libraries=None):
     controller.context = dict(libraries=libraries or [library()], defaults={})
     controller.library = None
     controller.warned_library_provenances = set()
-    controller.models = copy.deepcopy(app.FALLBACK_MODELS)
-    controller.models[app.DEFAULT_MODEL].update(defaults=dict(app.DEFAULTS), parameter_schema=copy.deepcopy(structures.MODEL_DEFINITIONS[0]['parameter_schema']))
+    controller.models = {'coplanar_transformer': dict(title='Coplanar', defaults=dict(app.DEFAULTS), layer_roles=['body', 'crossing'],
+        parameters=['inner_diameter', 'primary_width', 'secondary_width', 'primary_turns', 'secondary_turns',
+                    'spacing', 'coupling_gap', 'leg_length', 'terminal_gap'])}
     controller.models.update({
-        # Stand-ins for models a structure pack would register; only metadata is needed here.
-        'example_tapped_inductor':dict(title='Tapped inductor', parameters=['width'], defaults={'width':8}, layer_roles=['body','crossing'],
-                                       structures=[dict(id='compact', title='Compact leads'), dict(id='wide', title='Wide leads')]),
-        'synthetic_secondary':dict(title='Secondary model', parameters=['width'], defaults={'width':8}, layer_roles=['body','secondary','crossing'])})
-    controller.current_model = app.DEFAULT_MODEL
+        'octagonal_inductor':dict(title='Inductor', parameters=['width'], defaults={'width':8}, layer_roles=['body','crossing']),
+        'stacked_transformer':dict(title='Stacked', parameters=['width'], defaults={'width':8}, layer_roles=['body','secondary','crossing'])})
+    controller.current_model = 'coplanar_transformer'
     controller.vars = {key:Variable('' if value is None else value) for key,value in app.DEFAULTS.items()}
     controller.vars.update({role:Variable('stale_layer') for role in app.ROLES})
     controller.vars.update(library=Variable(), cell=Variable('fresh_cell'), structure=Variable('layout'), model=Variable(controller.current_model))
@@ -161,10 +174,10 @@ class UIRuleWarningTests(unittest.TestCase):
         controller.invalidate()
         controller.render_messages([], [warning()])
         controller._show_library_warnings()
-        self.showwarning.assert_not_called()                  # never modal (r17: hand-off start)
+        self.showwarning.assert_not_called()                  # never modal (hand-off start)
         self.assertEqual(controller.library_warning_notices, 1)
         self.assertEqual(len(controller.error_tree.rows), 1)
-        self.assertIn('Apply and Generate remain available', controller.library_warning_text)
+        self.assertIn('Drawing and Generate remain available', controller.library_warning_text)
 
     def test_equal_library_name_in_new_workspace_gets_its_own_single_warning(self):
         controller = ui()
@@ -192,10 +205,10 @@ class UIRuleWarningTests(unittest.TestCase):
     def test_switch_model_repairs_missing_and_invalid_saved_layers_using_that_models_defaults(self):
         controller = ui()
         controller.configure_library('ExampleDesign', apply_defaults=True)
-        controller.body_drafts['synthetic_secondary'] = dict(parameters={'width':9},
+        controller.body_drafts['stacked_transformer'] = dict(parameters={'width':9},
             layers={'body':'deleted_metal','crossing':''}, library='ExampleDesign',
             provenance=app.library_provenance(controller.library), structure='layout')
-        controller.switch_model('synthetic_secondary')
+        controller.switch_model('stacked_transformer')
         self.assertEqual({role:controller.vars[role].get() for role in ('body','secondary','crossing')},
                          dict(body='M4', secondary='M3', crossing='M2'))
         self.assertEqual(controller.vars['width'].get(), 9)
@@ -212,8 +225,8 @@ class UIRuleWarningTests(unittest.TestCase):
         controller.vars['pgs'].set('M1')
         controller.vars['ring'].set('M3')
         shared = {key:controller.vars[key].get() for key in app.SHARED_KEYS + app.SHARED_ROLES}
-        controller.switch_model('synthetic_secondary')
-        controller.switch_model('differential_inductor')
+        controller.switch_model('stacked_transformer')
+        controller.switch_model('coplanar_transformer')
         self.assertEqual(controller.vars['body'].get(), 'M2')
         self.assertEqual({key:controller.vars[key].get() for key in shared}, shared)
         self.assertEqual(controller.library_warning_notices, 1)
@@ -222,10 +235,10 @@ class UIRuleWarningTests(unittest.TestCase):
         controller = ui()
         controller.configure_library('ExampleDesign', apply_defaults=True)
         controller.vars['body'].set('M4')
-        controller.switch_model('example_tapped_inductor')
+        controller.switch_model('octagonal_inductor')
         controller.context['libraries'] = [library('/test/other workspace')]
         controller.configure_library('ExampleDesign')
-        controller.switch_model('differential_inductor')
+        controller.switch_model('coplanar_transformer')
         self.assertEqual(controller.vars['body'].get(), 'M3')
 
     def test_warning_normalization_supports_legacy_strings_and_deduplicates_backend_echo(self):
@@ -236,7 +249,7 @@ class UIRuleWarningTests(unittest.TestCase):
         self.assertTrue(all(row['tags']==('warning',) for row in controller.error_tree.rows.values()))
         controller.render_messages([dict(part='via', code='via_missing', message='No real via definition.', fields=['crossing'])])
         self.assertEqual(len(controller.error_tree.rows), 2)
-        self.assertIn('validation issues', controller.validation_label.options['text'])
+        self.assertIn('problem to fix', controller.validation_label.options['text'])
         self.assertTrue(any(row['tags']==('error',) for row in controller.error_tree.rows.values()))
 
     def test_successful_preview_with_rule_warning_allows_generate_using_only_applied_snapshot(self):

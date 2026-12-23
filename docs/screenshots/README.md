@@ -21,13 +21,15 @@ The open-source repository builds only the **differential inductor**. Images mar
 | [flux-pin-drag.gif](flux-pin-drag.gif) | Animated: a pin dragged along its leg |
 | [flux-leg-scale.gif](flux-leg-scale.gif) | Animated: lead extension changes, pins keep their fraction of the leg |
 | [flux-leg-pins-3d.png](flux-leg-pins-3d.png) | Leg Pins beside the 3D view, selected pin marked in 3D |
+| [flux-sweep.png](flux-sweep.png) | EM simulation, Sweep: parameter ranges and number of runs |
+| [flux-optimize.png](flux-optimize.png) | EM simulation, Optimize: goals, limits and search ranges |
+| [flux-em-settings.png](flux-em-settings.png) | EM settings window |
 | [flux-emx-pins.png](flux-emx-pins.png) | EMX goals assigned to custom pins; one result column per pin metric |
 | [flux-results.png](flux-results.png) | Qp viridis heatmap from nine ideal-circuit SNPs (synthetic replay) |
 | [flux-pareto-surface.gif](flux-pareto-surface.gif) | Animated: three-objective Pareto surface (Lp, Qp, signed k) of a real EMX optimization of a 20 GHz coplanar 1:1 transformer (**structure pack**) |
 | [flux-pareto-2d.png](flux-pareto-2d.png) | Two-objective and three-objective optimizations of the same structure (**structure pack**) |
 | [flux-structures.png](flux-structures.png) | Built-in differential inductor (top left) and five **structure pack** layouts: implicit coplanar 1:1 direct / crossed leads, octagonal inductor with TAP, coplanar transformer, stacked transformer |
 | [flux-structures-3d.png](flux-structures-3d.png) | The same six layouts in 3D Studio; all but the top-left tile are **structure packs** |
-| [flux-pack-stacked-3d.png](flux-pack-stacked-3d.png) | Stacked transformer in 3D Metal (**structure pack**, not included) |
 
 ## SNPFit Studio
 

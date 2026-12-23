@@ -93,7 +93,7 @@ class CadenceEnvTests(unittest.TestCase):
         import flux_doctor
         report = []
         add = lambda group, status, check, detail='': report.append(dict(status=status, check=check, detail=detail))
-        with patch.dict(os.environ, {'PATH': os.defpath}, clear=True), patch.object(runtime_config, 'CONFIG_ROOT', self.dir), \
+        with patch.dict(os.environ, {'PATH': os.defpath, 'FLUX_SITE_SEARCH': 'no'}, clear=True), patch.object(runtime_config, 'CONFIG_ROOT', self.dir), \
                 patch.object(runtime_config, 'DEFAULT_CADENCE_ENV', None), \
                 patch.object(runtime_config, 'discover_source_process', return_value=None), \
                 patch('shutil.which', return_value=None):
@@ -101,7 +101,7 @@ class CadenceEnvTests(unittest.TestCase):
         row = [r for r in report if r['check'] == 'Cadence environment / license']
         self.assertTrue(row and row[0]['status'] == 'WARN' and 'CDS_LIC_FILE' in row[0]['detail'])
         report.clear()
-        with patch.dict(os.environ, {'PATH': os.defpath, 'CDS_LIC_FILE': '/path/to/license.dat'}, clear=True), patch.object(runtime_config, 'CONFIG_ROOT', self.dir), \
+        with patch.dict(os.environ, {'PATH': os.defpath, 'CDS_LIC_FILE': '5280@x'}, clear=True), patch.object(runtime_config, 'CONFIG_ROOT', self.dir), \
                 patch.object(runtime_config, 'DEFAULT_CADENCE_ENV', None), \
                 patch.object(runtime_config, 'discover_source_process', return_value=None), \
                 patch('shutil.which', return_value=None):

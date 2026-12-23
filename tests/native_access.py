@@ -1,9 +1,9 @@
 """Temporary directories a second (native) account can reach.
 
-Several tests hand a directory to the native Cadence account (FLUX_NATIVE_USER when run
+Several tests hand a directory to the native Cadence account (NATIVE_USER, when run
 as root) through ``runuser``.  That account must be able to traverse every
 ancestor of the directory, and of the source tree when it imports project
-modules.  A TMPDIR inside a private (0700) directory, as in an isolated review
+modules.  A TMPDIR inside a private (0700) directory, as in an isolated
 copy, breaks that, so these helpers pick a reachable temporary base (TMPDIR,
 else /tmp) or skip the test with the reason instead of failing.
 """
@@ -13,7 +13,10 @@ import stat
 import tempfile
 from pathlib import Path
 
-NATIVE_USER = os.environ.get('FLUX_NATIVE_USER', 'cadence')
+import edition_data
+
+# FLUX_NATIVE_USER, else the account edition_data.json names for this installation
+NATIVE_USER = os.environ.get('FLUX_NATIVE_USER') or edition_data.get('native_test_user') or 'cadence'
 
 
 def _reachable(path, user):

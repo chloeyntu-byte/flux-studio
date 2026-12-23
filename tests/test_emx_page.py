@@ -12,6 +12,13 @@ from tkinter import ttk
 from emx_page import EMXPage, axis_from_editor, frequency_list
 
 
+def descendant(widget,kind):
+    """First widget of ``kind`` anywhere below ``widget``."""
+    for child in widget.winfo_children():
+        found=child if isinstance(child,kind) else descendant(child,kind)
+        if found is not None:return found
+
+
 class ParsingTests(unittest.TestCase):
     def test_frequency_count_and_step_never_add_off_grid_endpoint(self):
         self.assertEqual(frequency_list('1','3','count','3'),[1,2,3])
@@ -80,7 +87,7 @@ class CrossLayerTests(unittest.TestCase):
         tree=ast.parse(Path(__file__).resolve().parents[1].joinpath('emx_page.py').read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if not isinstance(node,ast.Call):continue
-            if not isinstance(node.func,ast.Attribute) or node.func.attr!='Combobox':continue
+            if not isinstance(node.func,ast.Attribute) or node.func.attr!='ChoiceBox':continue
             keywords={item.arg:item.value for item in node.keywords}
             variable=keywords.get('textvariable')
             if isinstance(variable,ast.Subscript) and isinstance(variable.value,ast.Attribute) and variable.value.attr=='opt':
@@ -168,11 +175,11 @@ class GuiTests(unittest.TestCase):
     def test_goals_do_not_extend_emx_sampling(self):
         self.current['definition']={'emx_metrics':['L','Q']}
         self.page.refresh_source()
-        self.assertIn('must match an EMX Settings sample',self.page.goal_help.get())
+        self.assertIn('must match a simulated frequency (EM settings)',self.page.goal_help.get())
         self.assertNotIn('added to EMX',self.page.goal_help.get())
         self.page.v['freq_mode'].set('list');self.page.v['freq_values'].set('1e9 2e9')
         self.page.objectives.insert('1.0','L, 1.5e9, maximize')
-        with self.assertRaisesRegex(ValueError,'Change the goal or EMX Settings'):
+        with self.assertRaisesRegex(ValueError,'Change the goal or the EM settings'):
             self.page.config()
         self.page.objectives.delete('1.0','end');self.page.objectives.insert('1.0','L, 2e9, maximize')
         self.page.chart_vars['y_frequency_hz'].set('3000000000')
@@ -184,19 +191,20 @@ class GuiTests(unittest.TestCase):
             def __init__(self,source,config):
                 self.source=source;self.config=config;self.events=queue.Queue()
             def start(self):self.is_running=True
-        self.assertEqual([self.page.pages.tab(tab,'text') for tab in self.page.pages.tabs()],
-                         ['EMX Settings','Sweep & Optimization'])
-        self.page.pages.select(0);self.root.update()
-        self.assertTrue(self.page.settings_scroll.winfo_ismapped())
-        self.assertFalse(self.page.sidebar.winfo_ismapped())
+        self.assertEqual(self.page.settings_window.state(),'withdrawn')          # hidden until asked for
+        self.page.settings_btn.invoke();self.root.update()
+        self.assertEqual(self.page.settings_window.state(),'normal')
+        self.assertEqual([self.page.settings_tabs.tab(tab,'text') for tab in self.page.settings_tabs.tabs()],['Frequency','Accuracy','Files','Jobs','Advanced'])
         self.page.v['edge'].set('1.25');self.page.v['output'].set('/tmp')
         self.current['fields'][0]['current']=4
-        self.page.pages.select(1);self.root.update()
+        self.page.close_settings();self.page.refresh_source();self.root.update()
+        self.assertEqual(self.page.settings_window.state(),'withdrawn')
+        self.assertIn('mesh 1.25',self.page.settings_summary.get())
         self.assertEqual(self.page.source['fields'][0]['current'],4)
         with mock.patch('emx_campaign.Campaign',FakeCampaign):self.page.start()
         campaign=self.page.campaign
         self.assertEqual(campaign.config['emx']['edge_um'],1.25)
-        self.page.pages.select(0);self.page.v['edge'].set('2.5')
+        self.page.v['edge'].set('2.5')
         self.page.mode.set('optimize');self.page.axes.clear()
         self.current['fields'][0]['current']=7;self.root.update()
         self.assertEqual(campaign.config['emx']['edge_um'],1.25)
@@ -204,17 +212,42 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.page._chart_context()[1]['mode'],'sweep')
         campaign.is_running=False;self.page.progress.stop()
 
-    def test_external_settings_wheel_bindings_are_released(self):
-        settings=ttk.Frame(self.root)
-        page=EMXPage(self.root,lambda:copy.deepcopy(self.current),settings_parent=settings)
-        scroll=page.settings_scroll;tag=scroll._wheel_tag;commands=list(scroll._wheel_commands)
+    def test_wheel_bindings_and_settings_window_are_released(self):
+        page=EMXPage(self.root,lambda:copy.deepcopy(self.current))
+        scroll=page.sidebar_scroll;settings=page.settings_window;tag=scroll._wheel_tag;commands=list(scroll._wheel_commands)
         self.assertTrue(self.root.bind_class(tag,'<Button-5>'))
         page.destroy()
         self.assertFalse(self.root.bind_class(tag,'<Button-5>'))
         for command in commands:self.assertFalse(self.root.tk.call('info','commands',command))
-        self.assertEqual(settings.winfo_children(),[])
-        self.assertTrue(self.root.bind_class(self.page.settings_scroll._wheel_tag,'<Button-5>'))
-        settings.destroy()
+        self.assertFalse(settings.winfo_exists())
+        self.assertTrue(self.root.bind_class(self.page.sidebar_scroll._wheel_tag,'<Button-5>'))
+
+    def test_each_run_type_shows_its_own_settings(self):
+        shown=lambda:[key for key,section in self.page.section_widgets.items() if section['card'].winfo_manager()]
+        for mode,sections,label in (('single',{'goals'},'Run EM'),('sweep',{'ranges','goals'},'Start sweep'),('optimize',{'ranges','goals','optimizer'},'Start optimization')):
+            with self.subTest(mode=mode):
+                self.page.mode_switch.buttons[mode].invoke();self.root.update()
+                self.assertEqual(set(shown()),sections);self.assertTrue(self.page.start_btn.cget('text').startswith(label))
+                self.assertTrue(self.page.mode_help.get())
+        self.page.refresh_source();self.page.mode.set('sweep')
+        self.page.axes={'width':dict(name='width',enabled=True,sampling='linear',minimum=1,maximum=3,count=3)};self.page._estimate()
+        self.assertIn('3 runs',self.page.start_btn.cget('text'))
+
+    def test_single_mode_runs_the_layout_as_drawn(self):
+        self.page.refresh_source();self.page.v['output'].set('/tmp');self.page.mode.set('single')
+        self.page.axes={'width':dict(name='width',enabled=True,sampling='linear',minimum=1,maximum=3,count=3)}
+        seen=[]
+        class FakeCampaign:
+            run_id='one';is_running=False
+            def __init__(self,source,config):seen.append(config);self.source=source;self.config=config;self.events=queue.Queue()
+            def start(self):pass
+        with mock.patch('emx_campaign.Campaign',FakeCampaign):self.page.start()
+        self.assertEqual((seen[0]['mode'],seen[0]['axes']),('sweep',[]));self.page.campaign=None
+
+    def test_frequencies_are_entered_in_ghz_and_stored_in_hz(self):
+        self.page.v['freq_mode'].set('linear');self.page.ghz['freq_start'].variable.set('2.4')
+        self.assertEqual(float(self.page.v['freq_start'].get()),2.4e9)
+        self.page.v['freq_start'].set('5e9');self.assertEqual(self.page.ghz['freq_start'].variable.get(),'5')
 
     def test_all_metric_columns_frequency_sort_status_and_selection(self):
         rows=[
@@ -343,14 +376,19 @@ class GuiTests(unittest.TestCase):
         self.page.add_chart();self.root.update();self.assertEqual([p[2] for p in self.page.charts[0]['plot'].points],['best'])
         self.page.add_all_pairs();self.assertEqual(len(self.page.charts),2)
 
+    def test_axis_labels_are_round_and_a_small_heatmap_names_every_row(self):
+        from emx_page import _nice_ticks,_axis_label
+        self.assertEqual(_nice_ticks(.84,3.16,5),[1.,1.5,2.,2.5,3.]);self.assertEqual(_nice_ticks(2,2,5),[])
+        self.assertEqual(_axis_label('L (nH) @ 2400000000.0 Hz'),'L (nH) @ 2.4 GHz')
+
     def test_highlight_does_not_reorder_line_segments(self):
         self.page.refresh_source();self.page.axes={'width':dict(name='width',sampling='linear',minimum=1,maximum=3,count=3)}
         for i in range(1,4):self.page._add_row(dict(id=str(i),status='completed',values={'width':i},metrics=[dict(frequency_hz=1e9,L=i)]))
         self.page._refresh_chart_choices();self.page.chart_vars['y_frequency_hz'].set('1000000000.0');self.page.add_chart();self.root.update()
         plot=self.page.charts[0]['plot'];self.page.select_row('2');self.root.update();plot.draw()
-        lines=[plot.coords(item) for item in plot.find_all() if plot.type(item)=='line']
+        lines=[plot.coords(item) for item in plot.find_all() if plot.type(item)=='line' and 'grid' not in plot.gettags(item)]
         self.assertEqual(len(lines),2)
-        self.assertTrue(all(float(plot.itemcget(item,'width'))==3 for item in plot.find_all() if plot.type(item)=='line'))
+        self.assertTrue(all(float(plot.itemcget(item,'width'))==3 for item in plot.find_all() if plot.type(item)=='line' and 'grid' not in plot.gettags(item)))
         for line,start,end in zip(lines,(1,2),(2,3)):
             x0,y0=plot.xy(start,start);x1,y1=plot.xy(end,end)
             self.assertEqual(line,[x0,y0,x1,y1])
@@ -377,13 +415,14 @@ class GuiTests(unittest.TestCase):
         self.page.objectives.insert('1.0','L, 1e9, minimize\nQ, 1e9, minimize\nL, 2e9, minimize\nQ, 2e9, minimize')
         self.page._add_row(dict(id='a',status='completed',feasible=True,violation=0,objectives=[1,1,1,1],metrics=[dict(frequency_hz=1e9,L=1,Q=1),dict(frequency_hz=2e9,L=2,Q=2)]))
         self.page._refresh_chart_choices();self.page.add_all_pairs();self.root.update()
-        self.assertEqual(len(self.page.charts),6);self.assertEqual(len(self.page.chart_selector.cget('values')),6)
+        self.assertEqual(len(self.page.charts),6);self.assertEqual(len(self.page.chart_notebook.tabs()),6)
         pairs={((c['spec']['x'],c['spec']['x_frequency_hz']),(c['spec']['y'],c['spec']['y_frequency_hz'])) for c in self.page.charts}
         self.assertIn((('L',1e9),('L',2e9)),pairs)
-        self.page.chart_selector.current(5);self.page._choose_chart();self.root.update()
+        self.page.chart_notebook.select(5);self.root.update()
         self.assertIs(self.page._current_chart(),self.page.charts[5])
-        self.page.delete_chart();self.root.update();self.assertEqual(len(self.page.chart_selector.cget('values')),5)
-        self.page._clear_charts();self.assertEqual(len(self.page.chart_selector.cget('values')),0)
+        self.assertIn('GHz',self.page.chart_notebook.tab(5,'text'))
+        self.page.delete_chart();self.root.update();self.assertEqual(len(self.page.chart_notebook.tabs()),5)
+        self.page._clear_charts();self.assertEqual(len(self.page.chart_notebook.tabs()),0)
 
     def test_optional_none_slice_survives_chart_selection_and_update(self):
         self.current['fields'].append(dict(name='turns',type='int',optional=True,current=None))
@@ -406,8 +445,8 @@ class GuiTests(unittest.TestCase):
         page=app.emx_page;page.source={'fields':[]}
         page.campaign=type('Campaign',(),dict(is_running=False,config=dict(mode='optimize',objectives=[dict(metric=m,frequency_hz=1e9) for m in ('L','Q','k')],emx=dict(frequencies_hz=[1e9])),source={'fields':[]}))()
         page._new_chart(dict(mode='optimize',x='L',y='Q',color='k',x_frequency_hz=1e9,y_frequency_hz=1e9,color_frequency_hz=1e9));page.update_plot();self.root.update()
-        plot=page.charts[0]['plot'];self.assertTrue(page.manager_open.get());self.assertGreaterEqual(plot.winfo_height()-plot.top_margin-40,80)
-        for button in page.chart_toolbar_buttons+[page.chart_selector]:self.assertLessEqual(button.winfo_rootx()+button.winfo_width(),page.winfo_rootx()+page.winfo_width())
+        plot=page.charts[0]['plot'];self.assertFalse(page.manager_open.get());self.assertGreaterEqual(plot.winfo_height()-plot.top_margin-40,80)
+        for button in page.chart_toolbar_buttons:self.assertLessEqual(button.winfo_rootx()+button.winfo_width(),page.winfo_rootx()+page.winfo_width())
         page.manager_open.set(False);page._toggle_manager();page.manager_open.set(True);page._toggle_manager();self.root.update();self.assertTrue(page.manager_open.get())
         page.campaign=None;window.destroy()
 
@@ -495,18 +534,18 @@ class GuiTests(unittest.TestCase):
     def test_display_columns_follow_structure_and_legacy_all_frequencies(self):
         self.current['definition']=dict(emx_metrics=['L','Q'])
         self.page.refresh_source()
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','values','objectives','constraint','snp'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','values'))
         self.current['definition']=dict(emx_metrics=['Lp','Ls','k','Qp','Qs'])
         self.page.refresh_source()
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','Lp','Ls','k','Qp','Qs','values','objectives','constraint','snp'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','Lp','Ls','k','Qp','Qs','values'))
         self.current.pop('definition');self.page.refresh_source()
         self.page._add_row(dict(id='legacy',status='completed',metrics=[dict(frequency_hz=1,L=1),dict(frequency_hz=2,Q=2)]))
-        expected=('status','L','Q','values','objectives','constraint','snp')
+        expected=('status','L','Q','values')
         self.assertEqual(self.page.results.cget('displaycolumns'),expected)
         self.page.sample_frequency.set('2.0');self.page._refresh_results()
         self.assertEqual(self.page.results.cget('displaycolumns'),expected)
         self.page._add_row(dict(id='another',status='completed',metrics=[dict(frequency_hz=1,Lp=3)]))
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','Lp','values','objectives','constraint','snp'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','Lp','values'))
         self.assertEqual(tuple(self.page.results.cget('columns'))[-7:],('L','Q','Lp','Ls','k','Qp','Qs'))
 
     def test_multicurve_legend_and_stable_selection(self):
@@ -558,19 +597,19 @@ class GuiTests(unittest.TestCase):
             sidebar=self.page.sidebar_scroll
             sidebar.canvas.yview_moveto(1);self.root.update()
             self.assertGreaterEqual(sidebar.canvas.yview()[1],.99)
-            for widget in self.page.chart_toolbar_buttons+[self.page.chart_selector,self.page.frequency_combo]+list(self.page.chart_combos.values()):
-                self.assertGreaterEqual(widget.winfo_rootx(),sidebar.winfo_rootx())
-                self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),sidebar.winfo_rootx()+sidebar.winfo_width(),str(widget))
+            for widget in self.page.chart_toolbar_buttons+[self.page.frequency_combo]+list(self.page.chart_combos.values()):
+                if not widget.winfo_ismapped():continue
+                self.assertGreaterEqual(widget.winfo_rootx(),self.page.winfo_rootx())
+                self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),self.page.winfo_rootx()+self.page.winfo_width(),str(widget))
             self.assertTrue(self.page.frequency_combo.winfo_ismapped())
             sidebar.canvas.yview_moveto(0);self.root.update()
             for section in self.page.section_widgets.values():
-                section['toggle'].invoke();self.root.update();section['toggle'].invoke();self.root.update()
+                section['card'].toggle();self.root.update();section['card'].toggle();self.root.update()
             self.assertLessEqual(sidebar.canvas.yview()[0],.01)
-        self.page.advanced_open.set(True);self.page._toggle_advanced();self.root.update()
-        self.assertTrue(self.page.advanced.winfo_ismapped())
 
     def test_sidebar_wheel_does_not_capture_nested_scrollers_or_plot(self):
         sidebar=self.page.sidebar_scroll
+        self.page.mode_switch.buttons['optimize'].invoke();self.page.goal_text_open.set(True);self.page._toggle_goal_text()
         self.root.update()
         sidebar.canvas.yview_moveto(0);self.root.update()
         sidebar.canvas.event_generate('<Button-5>');self.root.update()
@@ -698,9 +737,9 @@ class GuiTests(unittest.TestCase):
             log=Path(directory)/'input.log';log.write_text('actual fixture log')
             self.page._add_row(dict(id='x',source={},log_path=str(log)));self.page.select_row('x')
             self.page.open_candidate_log();self.root.update()
-            windows=[w for w in self.page.winfo_children() if isinstance(w,tk.Toplevel)]
+            windows=[w for w in self.page.winfo_children() if isinstance(w,tk.Toplevel) and w is not self.page.settings_window]
             self.assertEqual(len(windows),1)
-            text=next(w for w in windows[0].winfo_children() if isinstance(w,tk.Text))
+            text=descendant(windows[0],tk.Text)
             self.assertIn('actual fixture log',text.get('1.0','end'))
             target=str(Path(directory)/'saved.log')
             with mock.patch('emx_page.filedialog.asksaveasfilename',return_value=target):self.page._save_text(text.get('1.0','end-1c'))
@@ -728,16 +767,16 @@ class GuiTests(unittest.TestCase):
 
     def test_candidate_details_displays_warnings_and_public_data_only(self):
         row=dict(id='w',status='completed',warnings=[dict(message='spacing insufficient')],error='rejected',errors=[dict(part='coil',fields=['width'],code='too_small')],
-                 source=dict(library='lib',cell='cell',view='layout',**{'secret': 'do not show'}),
-                 design=dict(parameters=dict(width=2),layers=dict(body='M1'),structure='layout',**{'secret': 'do not show'}),
+                 source=dict(library='lib',cell='cell',view='layout',secret='do not show'),
+                 design=dict(parameters=dict(width=2),layers=dict(body='M1'),structure='layout',secret='do not show'),
                  metrics=[dict(frequency_hz=1e9,L=2.5)])
         self.page._add_row(row);self.page.select_row('w')
         self.assertEqual(self.page.results.item('w','values')[0], 'completed (1 warnings)')
         self.assertNotIn('\\u26',self.page.results.item('w','values')[0])
         self.assertIn('warning',self.page.results.item('w','tags'))
         self.page.candidate_details();self.root.update()
-        window=next(w for w in self.page.winfo_children() if isinstance(w,tk.Toplevel))
-        text=next(w for w in window.winfo_children() if isinstance(w,tk.Text))
+        window=next(w for w in self.page.winfo_children() if isinstance(w,tk.Toplevel) and w is not self.page.settings_window)
+        text=descendant(window,tk.Text)
         content=text.get('1.0','end')
         for part in ('spacing insufficient','width','M1','nH','lib','too_small','coil','rejected'):self.assertIn(part,content)
         self.assertNotIn('do not show',content)

@@ -7,7 +7,7 @@ sides; each end carries a pin of the same name (CTAP / PCT / SCT).
 
 * Stub and lateral line are on the TAP metal; every candidate is screened
   against every shape already on that metal (crossover landings, hop, the
-  other TAP, paired inner leads ...), against the ground link that
+  other TAP, inner leads ...), against the ground link that
   postprocess_geometry draws later, and, when the ring is on the TAP metal,
   the line drops to the winding metal before the ring (as routed TAPs do).
 * The line stays on the horizontal axis when it is free; otherwise it moves

@@ -1,8 +1,8 @@
 """External EM solver and server submission beside EMX: command templates, ports, result location, run.sh, fake-tool
-end to end, page switching.
+end to end, page switching, site file, and the core without the optional profiles.
 
 Everything native is a fake shell script; no real solver, scheduler or EMX is started.  The EMX command lines below
-were recorded from the code before the external solver was added and must stay byte-identical.
+were recorded from the code before a second solver was added and must stay byte-identical.
 """
 import copy
 import json
@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import em_solver
 import emx_adapter as emx
+from solver_profiles import external
 import test_emx_adapter as base
 
 GOLDEN_DEFAULT = [
@@ -97,7 +99,7 @@ GOLDEN_STREAM = [
     "-strmFile",
     "<ROOT>/private job/layout.gds",
     "-layerMap",
-    "<ROOT>/software prefix/layer_map.txt",
+    "<ROOT>/software prefix/stack.layermap",
     "-case",
     "preserve",
     "-labelCase",
@@ -109,9 +111,9 @@ GOLDEN_STREAM = [
     "-pinAttNum",
     "1",
     "-logFile",
-    "<ROOT>/private job/stream.log",
+    "<ROOT>/private job/logs/stream.log",
     "-summaryFile",
-    "<ROOT>/private job/stream-summary.txt"
+    "<ROOT>/private job/logs/stream-summary.txt"
 ]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,6 +143,24 @@ class Fx(unittest.TestCase):
     job = base.EMXAdapterTests.job
 
 
+class OfferedChoices(unittest.TestCase):
+    """The page lists what the site has; the generic entries appear when nothing specific is there, or when used."""
+
+    def test_generic_entries_yield_to_specific_ones(self):
+        tool = mock.Mock(environment={})
+        external, server = em_solver.profiles()['external'], em_solver.submissions()['server']
+        both = {'tool': tool, 'external': external}
+        with mock.patch.object(em_solver, 'profiles', return_value=both), mock.patch.object(em_solver, 'submissions', return_value={'grid': tool, 'server': server}), \
+                mock.patch.object(em_solver, 'site_values', return_value={}):
+            self.assertEqual(em_solver.offered_solvers(environment={}), ('emx', 'tool'))
+            self.assertEqual(em_solver.offered_run_modes(environment={}), ('local', 'grid'))
+            self.assertEqual(em_solver.offered_solvers('external', environment={}), ('emx', 'tool', 'external'))
+            self.assertEqual(em_solver.offered_solvers(environment={'FLUX_EXTERNAL_SOLVER_COMMAND': 'x {gds}'}), ('emx', 'tool', 'external'))
+        with mock.patch.object(em_solver, 'profiles', return_value={'external': external}), mock.patch.object(em_solver, 'submissions', return_value={'server': server}):
+            self.assertEqual(em_solver.offered_solvers(environment={}), ('emx', 'external'))
+            self.assertEqual(em_solver.offered_run_modes(environment={}), ('local', 'server'))
+
+
 class EMXUnchanged(Fx):
     """EMX command lines are byte-identical to the recorded ones (the inherited adapter tests are not re-run here)."""
 
@@ -168,8 +188,8 @@ class EMXUnchanged(Fx):
 
 
 def user_settings(**extra):
-    external = own(**extra.pop('external', {}))
-    return em_solver.resolve_external(dict(solver='external', equal_current=True, external=external, **extra))
+    template = own(**extra.pop('external', {}))
+    return external.resolve_external(dict(solver='external', equal_current=True, external=template, **extra))
 
 
 def user_ports():
@@ -179,7 +199,7 @@ def user_ports():
 class ExternalCommand(unittest.TestCase):
     def test_template_is_filled_item_by_item(self):
         ports, included = user_ports()
-        line = em_solver.build_external_command(user_settings(), '/opt/tool/bin/solver', 'CELL_A.gds', 'CELL_A', 'CELL_A', ports, included)
+        line = external.build_external_command(user_settings(), '/opt/tool/bin/solver', 'CELL_A.gds', 'CELL_A', 'CELL_A', ports, included)
         expected = ("/opt/tool/bin/solver --batch --gds=CELL_A.gds --top=CELL_A --tech=%s " % TECH +
                     ' '.join('-p P%03d=%s' % (i, l) for i, l in enumerate(LABELS)) + ' ' +
                     ' '.join('-i P%03d' % i for i in range(11)) +
@@ -190,20 +210,20 @@ class ExternalCommand(unittest.TestCase):
 
     def test_values_are_shell_quoted(self):
         s = user_settings(external=dict(tech_file="/srv/a b/it's.cfg"))
-        line = em_solver.build_external_command(s, 'solver', 'g.gds', 'C', 'C', [('P000', 'a b')], ['P000'])
+        line = external.build_external_command(s, 'solver', 'g.gds', 'C', 'C', [('P000', 'a b')], ['P000'])
         words = em_solver.command_argv(line)
         self.assertIn("--tech=/srv/a b/it's.cfg", words)
         self.assertIn('P000=a b', words)
 
     def test_equal_current_off_by_default_blank_key_and_frequency_list(self):
-        s = em_solver.resolve_external(dict(external=own(key='', freq_format='{ghz}', command='{exe} {freqs} --key={key} {equal_current}',
+        s = external.resolve_external(dict(external=own(key='', freq_format='{ghz}', command='{exe} {freqs} --key={key} {equal_current}',
                                                          start_ghz=1, step_ghz=.5, stop_ghz=2)))
-        self.assertEqual(em_solver.build_external_command(s, 'x', 'g.gds', 'C', 'C', [('P000', 'a')], ['P000']), 'x 1 1.5 2 --key=')
+        self.assertEqual(external.build_external_command(s, 'x', 'g.gds', 'C', 'C', [('P000', 'a')], ['P000']), 'x 1 1.5 2 --key=')
 
     def test_editable_values_and_options(self):
-        s = em_solver.resolve_external(dict(solver='external', edge_um=2, thickness_um='0.5', via_merge_um=3, parallel=8, temperature_c='36.6',
+        s = external.resolve_external(dict(solver='external', edge_um=2, thickness_um='0.5', via_merge_um=3, parallel=8, temperature_c='36.6',
                                             external=own(start_ghz=2, step_ghz='0.5', stop_ghz=10, options='--mode=2 --extraFlag value', corners='fast')))
-        words = em_solver.command_argv(em_solver.build_external_command(s, 'solver', 'g.gds', 'C', 'C', [('P000', 'a')], ['P000']))
+        words = em_solver.command_argv(external.build_external_command(s, 'solver', 'g.gds', 'C', 'C', [('P000', 'a')], ['P000']))
         for token in ('--sweep=linear,2:0.5:10', '--via=3', '--parallel=8', '--corner=fast', '--temperature=36.6', '--key=k123',
                       '--mode=2', '--extraFlag', 'value', '--edge=2', '--thickness=0.5'):
             self.assertIn(token, words)
@@ -214,26 +234,26 @@ class ExternalCommand(unittest.TestCase):
                     dict(port_format='{name}={pin}'), dict(result_pattern='{name}.snp'), dict(result_pattern='sub/{name}.s{nports}p'),
                     dict(options='"open')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                em_solver.resolve_external(dict(external=own(**bad)))
+                external.resolve_external(dict(external=own(**bad)))
 
     def test_missing_tech_file_only_matters_when_used_and_bad_numbers_are_rejected(self):
-        with mock.patch.dict(em_solver.USER_DEFAULTS, {'external_tech_file': ''}), mock.patch.dict(os.environ, {}, clear=False):
+        with mock.patch.object(em_solver, 'SITE_FILE', ROOT / 'no such site file'), mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('FLUX_EXTERNAL_SOLVER_TECH', None)
             with self.assertRaisesRegex(ValueError, 'technology file|Tech / config file'):
-                em_solver.resolve_external(dict(external=own(tech_file=None)))
-            self.assertEqual(em_solver.resolve_external(dict(external=own(tech_file=None, command='{exe} {gds}')))['tech_file'], '')
+                external.resolve_external(dict(external=own(tech_file=None)))
+            self.assertEqual(external.resolve_external(dict(external=own(tech_file=None, command='{exe} {gds}')))['tech_file'], '')
         for bad in (dict(edge_um=0), dict(parallel=1.5), dict(temperature_c='hot')):
             with self.assertRaises(ValueError):
-                em_solver.resolve_external(dict(bad, external=own()))
+                external.resolve_external(dict(bad, external=own()))
 
     def test_frequency_grid_in_hz(self):
-        self.assertEqual(em_solver.external_grid_hz(1, 1, 100)[:3], [1e9, 2e9, 3e9])
-        self.assertEqual(len(em_solver.external_grid_hz(1, 1, 100)), 100)
-        self.assertEqual(em_solver.external_grid_hz(1, .1, 1.3), [1e9, 1.1e9, 1.2e9, 1.3e9])
+        self.assertEqual(external.external_grid_hz(1, 1, 100)[:3], [1e9, 2e9, 3e9])
+        self.assertEqual(len(external.external_grid_hz(1, 1, 100)), 100)
+        self.assertEqual(external.external_grid_hz(1, .1, 1.3), [1e9, 1.1e9, 1.2e9, 1.3e9])
 
     def test_label_is_configurable(self):
-        self.assertEqual(em_solver.external_label(None, {}), 'External solver')
-        self.assertEqual(em_solver.external_label(None, {'FLUX_EXTERNAL_SOLVER_LABEL': 'My solver'}), 'My solver')
+        self.assertEqual(external.external_label(None, {}), 'External solver')
+        self.assertEqual(external.external_label(None, {'FLUX_EXTERNAL_SOLVER_LABEL': 'My solver'}), 'My solver')
         self.assertEqual(em_solver.solver_label('external', dict(external=dict(label='Field tool'))), 'Field tool')
         self.assertEqual(em_solver.solver_label('emx'), 'EMX')
 
@@ -241,12 +261,12 @@ class ExternalCommand(unittest.TestCase):
 class ExternalPorts(Fx):
     def test_ports_follow_the_emx_contract_numbering_and_labels(self):
         contract = emx.port_contract(base.geometry())
-        ports, included = em_solver.external_ports(contract)
+        ports, included = em_solver.solver_ports(contract)
         self.assertEqual(ports, [(r['solver_name'], r['label']) for r in contract['definitions']])
         self.assertEqual([n for n, _ in ports], ['P000', 'P001', 'P002', 'P003', 'P004'])
         self.assertEqual([l for _, l in ports], ['L1', 'L2', 'TAP', 'GND_PGS', 'GND_RING'])
         self.assertEqual(included, ['P000', 'P001', 'P002', 'P003', 'P004'])           # every port is in the output
-        ports, included = em_solver.external_ports(contract, include_grounds=False)
+        ports, included = em_solver.solver_ports(contract, include_grounds=False)
         self.assertEqual(included, ['P000', 'P001', 'P002'])                          # the EMX --include rule
 
     def external_job(self, **updates):
@@ -308,12 +328,12 @@ def emx_snp_order(job):
 
 
 class SubmitCommand(unittest.TestCase):
-    RUN = dict(mode='server', command=SUBMIT.replace('{exe}', 'sub'), account='prj.x', queue='big', cpu=10, mem=200000)
+    RUN = dict(mode='server', command=SUBMIT.replace('{exe}', 'sub'), account='prj.x', queue='big', cpu=10, mem=150000)
 
     def test_argv_line_and_defaults(self):
         run = em_solver.resolve_run(dict(run=self.RUN), {})
-        self.assertEqual(em_solver.submit_argv(run), ['sub', '--account', 'prj.x', '--queue', 'big', '--resources', 'cpu=10,mem=200000', '--wait', './run.sh'])
-        self.assertEqual(em_solver.submit_line(run), 'sub --account prj.x --queue big --resources cpu=10,mem=200000 --wait ./run.sh 2>&1 |tee run.log &')
+        self.assertEqual(em_solver.submit_argv(run), ['sub', '--account', 'prj.x', '--queue', 'big', '--resources', 'cpu=10,mem=150000', '--wait', './run.sh'])
+        self.assertEqual(em_solver.submit_line(run), 'sub --account prj.x --queue big --resources cpu=10,mem=150000 --wait ./run.sh 2>&1 |tee run.log &')
         self.assertEqual(em_solver.submit_argv(run, '/abs/sub')[0], '/abs/sub')
         self.assertEqual(em_solver.resolve_run({}), {'mode': 'local'})
 
@@ -417,7 +437,7 @@ class Locate(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn('other.s2p', message)
         self.assertIn(os.path.join('logs', 'solver.log'), message)
-        self.assertIn('CELL_{corner}_{temperature}_{n}', message)
+        self.assertIn('CELL_<corner>_<temperature>_<n>', message)
 
     def test_temperature_not_requested_is_not_a_match(self):
         self.touch('CELL_typical_125.0_0.s2p')
@@ -493,7 +513,7 @@ class FakeFlow(Fx):
         return job
 
     def run_it(self, job):
-        with mock.patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+        with mock.patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
             return emx.run_job(job, self.runtime)
 
     def test_local_external_run_writes_run_sh_and_imports_the_touchstone(self):
@@ -510,7 +530,7 @@ class FakeFlow(Fx):
         self.assertEqual(len(job['external_results']), 1)
         args = (directory / 'solver-args.txt').read_text().split('\n')
         self.assertIn('--gds=layout.gds', args)
-        self.assertNotIn('\x1b', (directory / 'external-console.log').read_text())      # the sed filter removed the colour codes
+        self.assertNotIn('\x1b', (directory / 'logs' / 'solver.log').read_text())      # the sed filter removed the colour codes
 
     def test_server_mode_runs_the_submission_in_the_job_directory_and_logs_to_run_log(self):
         submit = self.tool('submit', FAKE_SUBMIT)
@@ -529,12 +549,12 @@ class FakeFlow(Fx):
         self.assertEqual(job['stages'][0]['argv'], [submit, '--account', 'prj.t', '--queue', 'qq', '--resources', 'cpu=6,mem=4000', '--wait', './run.sh'])
         self.assertEqual(job['stages'][0]['cwd'], str(directory))
         self.assertEqual((directory / 'submit-args.txt').read_text().split('\n')[:-1], job['stages'][0]['argv'][1:])
-        log = (directory / 'run.log').read_text()
+        log = (directory / 'logs' / 'solver.log').read_text()
         self.assertIn('submit: job submitted', log)
         self.assertIn('submit: job finished 0', log)
         self.assertEqual(stat.S_IMODE((directory / 'run.sh').stat().st_mode), 0o755)
         self.assertEqual(job['execution']['submit_command'],
-                         shlex.quote(submit) + ' --account prj.t --queue qq --resources cpu=6,mem=4000 --wait ./run.sh 2>&1 |tee run.log &')
+                         shlex.quote(submit) + ' --account prj.t --queue qq --resources cpu=6,mem=4000 --wait ./run.sh 2>&1 |tee logs/solver.log &')
         self.assertEqual(job['solver'], 'external')
         self.assertEqual(Path(job['outputs']['touchstone']).name, 'Fixture_typical_25.0_0.s5p')
         self.assertEqual(len(job['network_summary']['samples']), 2)
@@ -608,7 +628,7 @@ class FakeFlow(Fx):
         job = self.exported(run=self.server(submit))
         with self.assertRaisesRegex(RuntimeError, 'submit failed; exit 3'):
             self.run_it(job)
-        self.assertIn('no queue', (Path(job['run_dir']) / 'run.log').read_text())
+        self.assertIn('no queue', (Path(job['run_dir']) / 'logs' / 'solver.log').read_text())
 
     def test_server_run_can_be_cancelled_and_timed_out(self):
         submit = self.tool('submit-slow', '#!/bin/bash\nsleep 30\n')
@@ -618,18 +638,57 @@ class FakeFlow(Fx):
         self.assertEqual(job['status'], 'timed_out')
 
 
-class UserDefaults(unittest.TestCase):
-    def test_the_public_block_is_empty_and_the_environment_wins(self):
-        self.assertEqual(em_solver.USER_DEFAULTS, {})
-        text = (ROOT / 'em_solver.py').read_text()
-        block = text[text.index('BEGIN USER DEFAULTS'):text.index('END USER DEFAULTS')]
-        self.assertIn('USER_DEFAULTS = {}', block)
-        for name in em_solver.USER_ENVIRONMENT:
-            self.assertEqual(em_solver.user_default(name, {}), '')
-        self.assertEqual(em_solver.user_default('external_tech_file', {'FLUX_EXTERNAL_SOLVER_TECH': '/a.cfg'}), '/a.cfg')
-        with mock.patch.dict(em_solver.USER_DEFAULTS, {'submit_queue': 'site'}):
-            self.assertEqual(em_solver.user_default('submit_queue', {}), 'site')
+class SiteValues(unittest.TestCase):
+    def site(self, text):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'flux_site.json'
+        path.write_text(text)
+        patch = mock.patch.object(em_solver, 'SITE_FILE', path)
+        patch.start()
+        self.addCleanup(patch.stop)
 
+    def test_environment_then_site_file_then_empty(self):
+        with mock.patch.object(em_solver, 'SITE_FILE', ROOT / 'no such site file'):
+            for name in em_solver.environment_names():
+                self.assertEqual(em_solver.user_default(name, {}), '')
+        self.site('{"submit_queue": "site", "submit_cpu": 4, "unknown": "x"}')
+        self.assertEqual(em_solver.user_default('submit_queue', {}), 'site')
+        self.assertEqual(em_solver.user_default('submit_cpu', {}), '4')
+        self.assertEqual(em_solver.user_default('submit_queue', {'FLUX_SUBMIT_QUEUE': 'env'}), 'env')
+        self.assertEqual(em_solver.user_default('external_key', {}), '')
+
+    def test_a_broken_site_file_is_reported_and_ignored(self):
+        self.site('{not json')
+        with self.assertLogs('em_solver', 'WARNING'):
+            self.assertEqual(em_solver.user_default('submit_queue', {}), '')
+
+    @unittest.skipUnless((ROOT / 'flux_site.json').is_file(), 'no site file in this edition')
+    def test_values_of_the_site_file_are_in_no_other_file(self):
+        values = json.loads((ROOT / 'flux_site.json').read_text())
+        markers = []
+        for name, value in values.items():
+            value = str(value)
+            if name.endswith('_account'):
+                markers += [value] + [part for part in value.split('.') if len(part) >= 6]
+            elif name.endswith(('_techfile', '_tech_file')) and value.count('/') > 3:
+                parts = value.split('/')
+                markers += [value, '/'.join(parts[:3]), parts[3], parts[3][:6]]
+            elif name.endswith('_key') and value:
+                markers += ['--key=' + value, "key='%s'" % value, "_key=%s" % value]
+        offenders = []
+        for path in sorted(ROOT.rglob('*')):
+            if path.suffix not in ('.py', '.md', '.sh', '.example', '.txt', '.json') or '.git' in path.parts or path.name == 'flux_site.json':
+                continue
+            try:
+                content = path.read_text()
+            except (UnicodeDecodeError, OSError):
+                continue
+            offenders += [(str(path.relative_to(ROOT)), index) for index, marker in enumerate(markers) if marker and marker in content]
+        self.assertEqual(offenders, [])
+
+    @unittest.skipUnless('FLUX_SUBMIT_COMMAND' in (ROOT / 'scripts' / 'select_python.sh').read_text(),
+                         'the launcher does not list the external-solver keys of flux_config.sh yet')
     def test_flux_config_passes_templates_unchanged(self):
         import subprocess
         with tempfile.TemporaryDirectory(prefix='flux_config_') as tmp:
@@ -649,6 +708,39 @@ class UserDefaults(unittest.TestCase):
         self.assertEqual(values['FLUX_SUBMIT_ACCOUNT'], 'prj.x')
         self.assertEqual(values['FLUX_EXTERNAL_SOLVER_COMMAND'], '{exe} {gds} {ports}')
         self.assertEqual(values['FLUX_EXTERNAL_SOLVER_TECH'], str(project / 'tech.cfg'))
+
+
+class CoreAlone(unittest.TestCase):
+    """The core works when the optional profile files and the site file are absent."""
+
+    def test_without_the_optional_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            copy_root = Path(folder) / 'core'
+            (copy_root / 'solver_profiles').mkdir(parents=True)
+            for path in ROOT.glob('*.py'):
+                shutil.copy(str(path), str(copy_root))
+            for name in [n for n in ('_vendor', 'builtin_packs') if (ROOT / n).is_dir()]:
+                shutil.copytree(str(ROOT / name), str(copy_root / name))
+            for name in ('__init__.py', 'external.py'):
+                shutil.copy(str(ROOT / 'solver_profiles' / name), str(copy_root / 'solver_profiles'))
+            code = ('import em_solver, emx_adapter, emx_campaign, emx_page, run_log, command_hook\n'
+                    'assert em_solver.solvers() == ("emx", "external"), em_solver.solvers()\n'
+                    'assert em_solver.run_modes() == ("local", "server"), em_solver.run_modes()\n'
+                    'assert emx_adapter.resolve_run_settings({})\n'
+                    'assert command_hook.resource_of("submit") == "emx"\n'
+                    'assert all(em_solver.user_default(n, {}) == "" for n in em_solver.environment_names())\n')
+            if os.environ.get('DISPLAY'):
+                code += ('import tkinter as tk\n'
+                         'root = tk.Tk()\n'
+                         'page = emx_page.EMXPage(root, lambda: {})\n'
+                         'assert sorted(page.solver_buttons) == ["emx", "external"]\n'
+                         'page._set_solver("external"); page.run_mode.set("server"); root.update()\n'
+                         'root.destroy()\n')
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+            env.pop('PYTHONPATH', None)
+            done = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(copy_root), env=env, universal_newlines=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
 
 
 @unittest.skipUnless(os.environ.get('DISPLAY'), 'requires private Tk display')
@@ -690,17 +782,18 @@ class PageSwitching(unittest.TestCase):
         self.assertEqual(page.v['techfile'].get(), em_solver.user_default('external_tech_file'))
         self.assertEqual(str(page.path_entries[1].cget('textvariable')), str(page.v['techfile']))
         self.assertIn('Tech / config file', page.path_labels[1].cget('text'))
-        self.assertTrue(page.conditions.winfo_ismapped())
-        self.assertTrue(page.external_box.winfo_ismapped())
-        self.assertFalse(page.list_row.winfo_ismapped())
+        self.assertTrue(page.conditions.winfo_manager())
+        self.assertTrue(page.external_box.winfo_manager())
+        self.assertFalse(page.list_row.winfo_manager())
         self.assertEqual(str(page.memory_entry.cget('state')), 'disabled')
         page._set_solver('emx')
         self.root.update()
         self.assertEqual(page.v['edge'].get(), '0.25')
         self.assertEqual(page.v['extra'].get(), '--3d=-*')
-        self.assertFalse(page.conditions.winfo_ismapped())
-        self.assertFalse(page.external_box.winfo_ismapped())
-        self.assertTrue(page.list_row.winfo_ismapped())
+        self.assertFalse(page.conditions.winfo_manager())
+        self.assertFalse(page.external_box.winfo_manager())
+        page.v['freq_mode'].set('list')
+        self.assertTrue(page.list_row.winfo_manager())
         self.assertIn('Process file', page.path_labels[1].cget('text'))
 
     def test_browse_for_the_tech_file_uses_a_file_dialog(self):
@@ -734,7 +827,7 @@ class PageSwitching(unittest.TestCase):
         self.assertTrue(config['equal_current'])
         self.assertEqual(config['external']['corners'], 'typical, fast')
         self.assertEqual(config['external']['command'], TEMPLATE)
-        settings = em_solver.resolve_external(config)
+        settings = external.resolve_external(config)
         self.assertEqual((settings['corners'], settings['temperatures_c']), (['typical', 'fast'], [25.0, 85.0]))
         self.root.update()
         self.assertIn('larger than the server cpu request 4', page.run_hint.get())

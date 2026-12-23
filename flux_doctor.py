@@ -18,7 +18,7 @@ _CORE_MODULES = ('app', 'backend', 'cadence', 'cell_lifecycle', 'emx_adapter',
 _VIDEO_MODULES = ('optimization_video', 'video_animation', 'video_chart',
                   'video_encoder', 'video_images', 'video_layout', 'video_player',
                   'video_raster')
-_VIDEO_RESOURCES = ('video_font_atlas.json', 'video_font_LICENSE.txt')
+_VIDEO_RESOURCES = ('video_font_atlas.json.zlib', 'video_font_LICENSE.txt')
 
 
 def _tk_checks(add, probe_display, tk_patchlevel, tk_photo):
@@ -84,6 +84,7 @@ def _file_check(add, check, path, unavailable):
 
 def _native_checks(add):
     import runtime_config as runtime
+    import site_detect
 
     environment = os.environ
     requested = environment.get('TFGEN_WORKSPACE')
@@ -110,8 +111,12 @@ def _native_checks(add):
     search_path = (source or {}).get('environment', {}).get('PATH', environment.get('PATH'))
     virtuoso = runtime._executable(explicit or (source or {}).get('executable') or 'virtuoso',
                                    search_path)
+    found_by = 'TFGEN_VIRTUOSO' if explicit else ('running editor' if source else 'PATH')
+    if not virtuoso and not explicit and not source:
+        offered = site_detect.installations('virtuoso', environment, runtime.resolve_mapping(workspace, mapping) if workspace else None)
+        if offered:
+            virtuoso, found_by = offered[0]
     if virtuoso:
-        found_by = 'TFGEN_VIRTUOSO' if explicit else ('running editor' if source else 'PATH')
         add('Native', 'PASS', 'Virtuoso executable', '{} ({})'.format(virtuoso, found_by))
     else:
         add('Native', 'WARN', 'Virtuoso executable',
@@ -132,12 +137,20 @@ def _native_checks(add):
         elif not (environment.get('CDS_LIC_FILE') or environment.get('LM_LICENSE_FILE')
                   or (source or {}).get('environment', {}).get('CDS_LIC_FILE')
                   or (source or {}).get('environment', {}).get('LM_LICENSE_FILE')):
-            add('Native', 'WARN', 'Cadence environment / license', runtime.LICENSE_HINT)
+            license_path = site_detect.license_file(virtuoso, environment) if virtuoso else None
+            if license_path:
+                add('Native', 'PASS', 'Cadence license', '{} (beside the installation)'.format(license_path))
+            else:
+                add('Native', 'WARN', 'Cadence environment / license', runtime.LICENSE_HINT)
     emx = environment.get('TFGEN_EMX')
     emx_dir = environment.get('EMX_path') or environment.get('EMX_PATH')
     emx_binary = (runtime._executable(emx, search_path) if emx else
                   (runtime._executable(str(Path(emx_dir).expanduser() / 'emx'), search_path)
                    if emx_dir else None) or runtime._executable('emx', search_path))
+    if not emx_binary and not emx:
+        folder = str(Path(virtuoso).parent) if virtuoso else ''
+        offered = site_detect.installations('emx', dict(environment, PATH=os.pathsep.join(filter(None, (folder, search_path)))))
+        emx_binary = '{} ({})'.format(*offered[0]) if offered else None
     if emx_binary:
         add('Native', 'PASS', 'EMX executable', emx_binary)
     else:
@@ -154,7 +167,8 @@ def _native_checks(add):
     else:
         add('Native', 'WARN', 'GDS exporter',
             'strmout not found. Check the Cadence installation or TFGEN_STRMOUT.')
-    for variable, check in (('TFGEN_EMX_CONFIG', 'Configured EMX setup'),
+    for variable, check in (('TFGEN_LAYER_MAP', 'Configured layer map'),
+                            ('TFGEN_EMX_CONFIG', 'Configured EMX setup'),
                             ('TFGEN_EMX_PROCESS', 'Configured EMX process'),
                             ('TFGEN_EMX_LAYER_MAP', 'Configured EMX layer map')):
         if environment.get(variable):

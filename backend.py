@@ -2,6 +2,7 @@
 import copy
 import datetime
 import json
+from _vendor.vco_shared import edautil
 import math
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import geometry
 import leg_pins
 import structure_rules
 from structures import (MODEL_DEFINITIONS, generate_model, apply_import_defaults, tap_layer_required, role_required,
-                        migrate_design, inferred_values, field_applies, pack_required, LEGACY_MODEL)
+                        migrate_design, inferred_values, field_applies, LEGACY_MODEL, pack_required)
 from technology import load_technology, drawing_grid, missing_rule_warnings, NAME
 
 # cadence (OA writer / Virtuoso runner) is imported on first native use only: the offline API stays free of it.
@@ -23,8 +24,9 @@ def write_cell(*args, **kwargs):
     return native_write_cell(*args, **kwargs)
 
 DEFAULT_MODEL = 'differential_inductor'
-# LEGACY_MODEL (structures): design files written before model ids existed always describe this model, which is
-# now supplied by a structure pack rather than built in.
+# Routing variants added with register_structure; a structure pack lists its own (hook routing_variants).
+STRUCTURES = []
+STRUCTURE_BUILDERS = {}
 EXTRA_MODELS = []
 MODEL_BUILDERS = {}
 LIBRARIES = {}
@@ -42,13 +44,6 @@ SOURCE_PROVENANCE_FIELDS = ('schema', 'library', 'cell', 'view', 'workspace',
                             'cds_lib', 'library_path', 'view_path', 'technology')
 
 
-def structure_pack_report():
-    """Public summary of the structure packs found at start-up."""
-    import structure_packs
-    structure_packs.ensure_loaded()
-    return structure_packs.report()
-
-
 def public_source_context(source):
     """Export source identity only; keep runtime environment private."""
     if not isinstance(source, dict):
@@ -56,43 +51,73 @@ def public_source_context(source):
     return {key: copy.deepcopy(source[key]) for key in SOURCE_PROVENANCE_FIELDS if key in source}
 
 
+def structure_pack_report():
+    """Public summary of the external structure packs found at start-up."""
+    import structure_packs
+    structure_packs.ensure_loaded()
+    return structure_packs.report()
+
+
 def models():
     """Return body metadata plus the same independent shielding parameters.
 
-    Built-in models come first, followed by models registered by structure
-    packs (loaded once, on first use).
-    """
-    import structure_packs
-    structure_packs.ensure_loaded()
-    return [_public_definition(source) for source in MODEL_DEFINITIONS + EXTRA_MODELS]
-
-
-def _public_definition(source):
-    """One model's metadata with the shared shielding fields and roles added."""
+    Built-in models come first, followed by the models structure packs registered with register_model."""
     shared = [f for f in geometry.PARAMETER_SCHEMA if f['part'] not in ('body', 'legs')]
-    definition = copy.deepcopy(source)
-    own = {field['name'] for field in definition['parameter_schema']}
-    definition['parameter_schema'] += [copy.deepcopy(f) for f in shared if f['name'] not in own]
-    for field in shared:
-        definition['defaults'].setdefault(field['name'], copy.deepcopy(
-            geometry.DEFAULTS.get(field['name'], field.get('default'))))
-    definition['layer_roles'] = list(dict.fromkeys(definition['layer_roles'] + SHARED_ROLES))
-    return definition
+    shared_defaults = {f['name']: geometry.DEFAULTS.get(f['name'], f.get('default')) for f in shared}
+    # The former 'transformer_implicit' is coplanar_transformer with
+    # leg_placement same_side_paired; old files migrate on read (normalize_design).
+    result = []
+    for source in MODEL_DEFINITIONS + EXTRA_MODELS:
+        definition = copy.deepcopy(source)
+        if any(source is item for item in EXTRA_MODELS):
+            # A pack model may have copied a listed definition, or set its own shield defaults: keep what it says.
+            own = {field['name'] for field in definition['parameter_schema']}
+            definition['parameter_schema'] += [copy.deepcopy(f) for f in shared if f['name'] not in own]
+            for name, value in shared_defaults.items():
+                definition['defaults'].setdefault(name, copy.deepcopy(value))
+        else:
+            definition['parameter_schema'] += copy.deepcopy(shared)
+            definition['defaults'].update(copy.deepcopy(shared_defaults))
+        definition['layer_roles'] = list(dict.fromkeys(definition['layer_roles'] + SHARED_ROLES))
+        result.append(definition)
+    return result
 
 
-def _validate_definition(definition):
+def _model_source(model):
+    """The registered definition of ``model`` as its pack gave it; None when there is none."""
+    return next((item for item in MODEL_DEFINITIONS + EXTRA_MODELS if item['id'] == model), None)
+
+
+def _pack_model(model):
+    """The definition of a model registered with register_model; None for every other model."""
+    return next((item for item in EXTRA_MODELS if item['id'] == model), None)
+
+
+def structure_variants():
+    """[{id, title, description}] of the legacy routing variants."""
+    packed = [copy.deepcopy(item) for _, items in structure_rules.hooks('routing_variants') for item in items]
+    return packed + copy.deepcopy(STRUCTURES)
+
+
+def validate_definition(definition):
+    """Refuse model metadata that could not be listed or screened (structure packs)."""
     def strings(value):
         return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
-    if not all(isinstance(definition.get(key), str) for key in ('title', 'description')):
+    if not all(key in definition for key in ('title', 'description', 'defaults', 'parameter_schema', 'layer_roles')):
+        raise ValueError('Model metadata is incomplete.')
+    if not all(isinstance(definition[key], str) for key in ('title', 'description')):
         raise ValueError('Model title and description must be strings.')
     if not isinstance(definition['defaults'], dict):
         raise ValueError('defaults must be an object.')
     if not strings(definition['layer_roles']) or not definition['layer_roles']:
         raise ValueError('layer_roles must be a non-empty list of role names.')
-    names = [field['name'] for field in definition['parameter_schema']]
-    if len(set(names)) != len(names):
+    schema = definition['parameter_schema']
+    if not isinstance(schema, list) or not all(
+            isinstance(field, dict) and isinstance(field.get('name'), str) for field in schema):
+        raise ValueError('parameter_schema must be a list of named fields.')
+    if len({field['name'] for field in schema}) != len(schema):
         raise ValueError('parameter_schema has duplicate field names.')
-    for field in definition['parameter_schema']:
+    for field in schema:
         numeric = field.get('type') not in ('boolean', 'bool', 'enum') and not field.get('options')
         if field.get('options') is not None and not isinstance(field['options'], list):
             raise ValueError('Field %s options must be a list.' % field['name'])
@@ -101,15 +126,69 @@ def _validate_definition(definition):
             raise ValueError('Numeric field %s needs numeric min and max.' % field['name'])
         if field['name'] not in definition['defaults'] and 'default' not in field:
             raise ValueError('Field %s has no default.' % field['name'])
+    variants = definition.get('structures')
+    if variants is not None and (not isinstance(variants, list) or not variants or not all(
+            isinstance(item, dict) and NAME.fullmatch(str(item.get('id', ''))) for item in variants)):
+        raise ValueError('structures must be a non-empty list of {id, title, description}.')
     if 'emx_metrics' in definition and not strings(definition['emx_metrics']):
         raise ValueError('emx_metrics must be a list of metric names.')
     for key in ('default_layers', 'role_labels'):
         if key in definition and not isinstance(definition[key], dict):
             raise ValueError('%s must be an object.' % key)
+
+
+def register_model(definition, builder):
+    """Register body metadata and a common-contract geometry builder.
+
+    ``builder(parameters, layers, technology, variant)`` returns ``{ok, errors, warnings, parameters, geometry}``.
+    ``variant`` is the selected routing variant when the definition lists ``structures``, otherwise the model id.
+    Optional keys: ``structures``, ``emx_metrics``, ``default_layers`` (role -> position from the top metal, 1 = top)
+    and ``role_labels``.  See docs/STRUCTURE_PACKS.md."""
+    if not isinstance(definition, dict) or not NAME.fullmatch(str(definition.get('id', ''))) or not callable(builder):
+        raise ValueError('Invalid model definition or geometry builder.')
+    if _model_source(definition['id']) is not None:
+        raise ValueError('This model is already registered.')
+    validate_definition(definition)
+    EXTRA_MODELS.append(copy.deepcopy(definition))
+    MODEL_BUILDERS[definition['id']] = builder
+
+
+def unregister_model(model):
+    """Remove an API 1 model again (structure_packs: a pack that failed while registering, tests)."""
+    EXTRA_MODELS[:] = [item for item in EXTRA_MODELS if item['id'] != model]
+    MODEL_BUILDERS.pop(model, None)
+
+
+def register_structure(structure_id, title, description, builder):
+    """Legacy extension point for an implicit-transformer routing variant."""
+    if not NAME.fullmatch(structure_id) or not callable(builder):
+        raise ValueError('Invalid routing variant or geometry builder.')
+    if structure_id in STRUCTURE_BUILDERS or structure_id in [item['id'] for item in structure_variants()]:
+        raise ValueError('This routing variant is already registered.')
+    STRUCTURES.append({'id': structure_id, 'title': title, 'description': description})
+    STRUCTURE_BUILDERS[structure_id] = builder
+
+
+def contract_stack(tech):
+    """Metal names bottom -> top, aligned so that index -2 is the contract anchor (the thick inductor metal).
+
+    Flux writes structure metals relative to the top of the stack (-1 = the top metal, -2 = the one below).  A
+    technology with ``contract_anchor`` (e.g. the anchor is its top metal) is aligned to the same convention: the
+    metals above the anchor are cut to one and a missing one is ``None`` (that role is unavailable). Without
+    ``contract_anchor`` the plain ordered stack is returned (unchanged behaviour).
+    """
+    names = [item['name'] for item in sorted(tech['layers'], key=lambda item: item.get('order', 0))]
+    anchor = tech.get('contract_anchor')
+    if not anchor or anchor not in names:
+        return names
+    index = names.index(anchor)
+    return names[:index + 1] + (names[index + 1:index + 2] or [None])
+
+
 def thick_metal(tech):
     """The technology's top thick metal (the winding metal): the highest of the metals with the lowest sheet
-    resistance among the upper half of the stack; None without sheet resistances.  Two thick metals that tie under a
-    pad metal without a value -> the upper thick one; a thick top metal with nothing above it -> that top metal."""
+    resistance among the upper half of the stack; None without sheet resistances.  Of equal ones the upper metal
+    wins."""
     stack = sorted(tech.get('layers') or [], key=lambda item: item.get('order', 0))
     upper = stack[len(stack) // 2:]
     rated = [item for item in upper if isinstance(item.get('sheet_resistance'), (int, float))
@@ -122,10 +201,10 @@ def thick_metal(tech):
 
 def coil_anchored(tech):
     """``tech`` as the workspace library defaults see it: a technology without a contract anchor whose top thick
-    metal (thick_metal) is not second from the top (a thick top metal with nothing above it) gets that metal as its
-    anchor, so the winding defaults to the top thick metal and the other roles keep their positions relative to it.
-    Stacks whose thick metal sits under a pad metal are unchanged.  Used for the bound library's defaults only; flux_api with an
-    explicit technology keeps its documented defaults."""
+    metal (thick_metal) is not second from the top (e.g. it is the top metal itself) gets that metal as its anchor,
+    so the winding defaults to the top thick metal and the other roles keep their positions relative to it.  Other
+    stacks are unchanged.  Used for the bound library's defaults only; flux_api with an explicit technology keeps its
+    documented defaults."""
     if tech.get('contract_anchor'):
         return tech
     names = [item['name'] for item in sorted(tech.get('layers') or [], key=lambda item: item.get('order', 0))]
@@ -141,64 +220,9 @@ def coil_anchored(tech):
     return tech
 
 
-
-
-def _model_source(model):
-    return next((item for item in MODEL_DEFINITIONS + EXTRA_MODELS if item['id'] == model), None)
-
-
-def register_model(definition, builder):
-    """Register body metadata and a common-contract geometry builder.
-
-    ``builder(parameters, layers, technology, variant)`` returns the usual
-    ``{ok, errors, warnings, parameters, geometry}`` result.  ``variant`` is
-    the selected routing variant when the definition lists ``structures``,
-    otherwise the model id.  Optional definition keys: ``structures``,
-    ``emx_metrics``, ``default_layers`` (role -> position from the top metal,
-    1 = top) and ``role_labels``.  See docs/STRUCTURE_PACKS.md.
-    """
-    if not isinstance(definition, dict) or not NAME.fullmatch(str(definition.get('id', ''))) or not callable(builder):
-        raise ValueError('Invalid model definition or geometry builder.')
-    if _model_source(definition['id']) is not None:
-        raise ValueError('This model is already registered.')
-    if not all(key in definition for key in ('title', 'description', 'defaults', 'parameter_schema', 'layer_roles')):
-        raise ValueError('Model metadata is incomplete.')
-    if not isinstance(definition['parameter_schema'], list) or not all(
-            isinstance(field, dict) and isinstance(field.get('name'), str) for field in definition['parameter_schema']):
-        raise ValueError('parameter_schema must be a list of named fields.')
-    structures = definition.get('structures')
-    if structures is not None and (not isinstance(structures, list) or not structures or not all(
-            isinstance(item, dict) and NAME.fullmatch(str(item.get('id', ''))) for item in structures)):
-        raise ValueError('structures must be a non-empty list of {id, title, description}.')
-    _validate_definition(definition)
-    _public_definition(definition)  # must not raise once listed
-    EXTRA_MODELS.append(copy.deepcopy(definition))
-    MODEL_BUILDERS[definition['id']] = builder
-
-
-def unregister_model(model):
-    """Remove a pack-registered model (built-in models cannot be removed)."""
-    EXTRA_MODELS[:] = [item for item in EXTRA_MODELS if item['id'] != model]
-    MODEL_BUILDERS.pop(model, None)
-
-
-def contract_stack(tech):
-    """Metal names bottom -> top, aligned so that index -2 is the contract anchor (the thick inductor metal).
-
-    Flux writes structure metals relative to the top of the stack (-1 = the top metal, -2 = the one below).
-    A technology with ``contract_anchor`` (a stack with nothing above its thick metal) is aligned to the same
-    convention: the metals above the anchor are cut to one and a missing one is ``None`` (that role is unavailable).
-    Without ``contract_anchor`` the plain ordered stack is returned (unchanged behaviour).
-    """
-    names = [item['name'] for item in sorted(tech['layers'], key=lambda item: item.get('order', 0))]
-    anchor = tech.get('contract_anchor')
-    if not anchor or anchor not in names:
-        return names
-    index = names.index(anchor)
-    return names[:index + 1] + (names[index + 1:index + 2] or [None])
-
-
-def layer_defaults(tech, model=DEFAULT_MODEL):
+def layer_defaults(tech, model=None):
+    if model is None:                  # the library's own default set: the first transformer when its pack is loaded
+        model = 'transformer_implicit' if structure_rules.known('coplanar_transformer') else DEFAULT_MODEL
     if tech.get('contract_anchor'):
         return _anchored_layer_defaults(tech, model)
     stack = sorted(tech['layers'], key=lambda item: item['order'])
@@ -206,7 +230,6 @@ def layer_defaults(tech, model=DEFAULT_MODEL):
         raise ValueError('No identified PDK metal layers are available.')
     count = len(stack)
     result = {'body': stack[-min(2, count)]['name'], 'crossing': stack[-1]['name'],
-              'secondary': stack[-min(2, count)]['name'],
               'pgs': stack[0]['name'], 'ring': stack[-1]['name'],
               'ground_route': stack[min(1, count - 1)]['name'], 'tap': stack[-min(4, count)]['name']}
     if model == 'differential_inductor':
@@ -215,28 +238,33 @@ def layer_defaults(tech, model=DEFAULT_MODEL):
     if rule is not None:
         # a pack structure's own metals: pick(n) = the n-th metal from the top (the bottom one in a short stack)
         rule(tech, result, lambda position: stack[-min(position, count)]['name'], None)
-    source = _model_source(model) or {}
-    if any(item is source for item in EXTRA_MODELS):
-        # Structure-pack API v1 models: underpass two metals below the winding unless they declare their default
-        # metals as positions from the top metal.
-        result['crossing'] = stack[-min(3, count)]['name']
-        for role, position in (source.get('default_layers') or {}).items():
-            if isinstance(position, int) and not isinstance(position, bool) and position >= 1:
-                result[role] = stack[-min(position, count)]['name']
+    source = _pack_model(model)
+    if source is not None:
+        _pack_model_layers(source, result, lambda position: stack[-min(position, count)]['name'])
     return result
 
 
+def _pack_model_layers(definition, result, pick):
+    """Default metals of a register_model structure: the underpass two metals below the winding, a secondary beside
+    it, unless the model declares positions from the top metal (``default_layers``)."""
+    result['crossing'] = pick(3)
+    result.setdefault('secondary', result['body'])
+    for role, position in (definition.get('default_layers') or {}).items():
+        if isinstance(position, int) and not isinstance(position, bool) and position >= 1:
+            result[role] = pick(position)
+
+
 def _anchored_layer_defaults(tech, model):
-    """layer_defaults for a technology with ``contract_anchor``: same relative positions as the reference stack, a role that
+    """layer_defaults for a technology with ``contract_anchor``: same relative positions as without it, a role that
     would land above the anchor where no metal exists falls back to the anchor (ring, crossing of the implicit
     transformer) or to the explicit ``contract_roles`` of the technology.
 
-    ``contract_roles`` uses the Flux contract use names of the layout generator roles file (top_thick, crossing, tap, ring,
-    pgs, ground_route; ``flux_roles.technology_with_roles`` fills them from a roles file); top_thick is the body."""
+    ``contract_roles`` uses the Flux contract use names of a layout generator roles file (top_thick, crossing, tap, ring,
+    pgs, ground_route; ``layer_roles.technology_with_roles`` fills them from a roles file); top_thick is the body."""
     try:
-        import flux_roles
-        design_roles = flux_roles.DESIGN_ROLES
-    except ImportError:       # editions without the roles-file reader: contract_roles names the design roles directly
+        import layer_roles
+        design_roles = layer_roles.DESIGN_ROLES
+    except ImportError:       # without the roles-file reader, contract_roles names the design roles directly
         design_roles = {use: use for use in ('crossing', 'tap', 'ring', 'pgs', 'ground_route')}
         design_roles['top_thick'] = 'body'
     stack = contract_stack(tech)
@@ -255,6 +283,9 @@ def _anchored_layer_defaults(tech, model):
     if rule is not None:
         # a pack structure's own metals: pick(n) = the n-th metal from the top of the aligned stack (None: no metal)
         rule(tech, result, lambda position: at(-position), anchor)
+    source = _pack_model(model)
+    if source is not None:
+        _pack_model_layers(source, result, lambda position: at(-position) or anchor)
     fixed = structure_rules.hook(model, 'fixed_contract_roles')       # roles the contract roles do not override
     for role, value in roles.items():
         if role in result and isinstance(value, str) and not fixed:
@@ -306,7 +337,7 @@ def model_layer_defaults(entry, model, parameters=None):
     """Library default metals of a design: the one function every path uses.
 
     Preview/generate (effective_layers), flux_api, campaign candidates, the
-    F4 minimal-JSON import and the UI defaults all call this.  The metals
+    minimal-JSON import and the UI defaults all call this.  The metals
     follow the model and, where a pack structure says so, its parameters
     (layer_defaults_model: e.g. designs that keep the metals of a former
     model id, so migrated files without explicit metals are unchanged).
@@ -334,7 +365,7 @@ def switch_value(saved_parameters, defaults, name, schema_entry):
     return switch_default(defaults, name, schema_entry)
 
 
-def preferred_layer(library, model, role, desired=None, current=None, used=(), prefer_defaults=False, declared=None):
+def preferred_layer(library, model, role, desired=None, current=None, used=(), prefer_defaults=False):
     """The metal a role takes in a draft (no Tk): ``desired`` when the library has it, else the library default of
     the model (``prefer_defaults``: before the ``current`` value, else after it), else a position in the stack.
     ``used``: the metals the body / secondary / crossing / pgs roles hold now.  The one function behind the GUI's
@@ -358,11 +389,9 @@ def preferred_layer(library, model, role, desired=None, current=None, used=(), p
         available = [name for name in names if name not in set(used)]
         return available[-1] if available else ''
     offset = {'body': 1, 'secondary': 2, 'crossing': 2}
-    if declared is None:     # positions a structure-pack model declares (role -> position from the top metal)
-        declared = next((item.get('default_layers') for item in MODEL_DEFINITIONS + EXTRA_MODELS
-                         if item['id'] == model), None)
-    declared = declared or {}
-    offset.update({key: value for key, value in declared.items()
+    # positions a structure declares for its roles (role -> position from the top metal)
+    declared = next((item.get('default_layers') for item in models() if item['id'] == model), None)
+    offset.update({key: value for key, value in (declared or {}).items()
                    if isinstance(value, int) and not isinstance(value, bool) and value >= 1})
     return names[max(0, len(names) - offset.get(role, 1))]
 
@@ -409,7 +438,7 @@ def effective_layers(normalized, entry):
     layers.update(normalized['layers'])
     if 'lead' not in normalized['layers']:
         # stacked: no lead lift unless the design names a lead metal; the default (= crossing, no lift) is not
-        # written into the layers, so a design without one keeps the layers -- and em_dep (contract 27.7) -- it had
+        # written into the layers, so a design without one keeps the layers -- and em_dep -- it had
         # before the role existed
         layers.pop('lead', None)
     if 'tap' not in normalized['layers']:
@@ -434,7 +463,8 @@ def normalize_design(design):
         raise ValueError('Unsupported implicit-transformer routing variant.')
     definition = next((item for item in models() if item['id'] == model), None)
     if definition is None:
-        raise ValueError('Unsupported body model %r. If it comes from a structure pack, load that pack first.' % (model,))
+        raise ValueError('Unsupported body model %r. If it comes from a structure pack, load that pack first.'
+                         % (model,))
     supplied = design.get('parameters', {})
     layers = design.get('layers', {})
     if not isinstance(supplied, dict) or not isinstance(layers, dict):
@@ -450,7 +480,7 @@ def normalize_design(design):
     # Save one body only. Obsolete parameters from another model never survive.
     parameters.pop('ring_gap', None)
     # tap_lead_end 0 (the default) means "with the legs": dropped, so designs without it normalize -- and hash --
-    # exactly as before the parameter existed (em_dep v6, contract 27.7).
+    # exactly as before the parameter existed (em_dep v6).
     if not parameters.get('tap_lead_end'):
         parameters.pop('tap_lead_end', None)
     variants = [item['id'] for item in definition.get('structures') or []]
@@ -520,13 +550,45 @@ def register_library(name, workspace, cds_lib=None):
         return public
 
 
+def load_technology_file(filename):
+    """Offer the technology of a JSON file (``flux.technology.v1``) as a library without Cadence: layouts are checked and
+    drawn as usual, and exported as JSON geometry only."""
+    from technology import load_profile
+    tech = load_profile(filename)
+    name = tech.get('library', 'Offline')
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ValueError('The library name of the technology file must be letters, digits and underscores.')
+    entry = {'name': name, 'technology': tech.get('technology', name), 'layers': tech['layers'],
+             'defaults': copy.deepcopy(geometry.DEFAULTS),
+             'default_layers': layer_defaults(coil_anchored(tech)),
+             'model_default_layers': {item['id']: layer_defaults(coil_anchored(tech), item['id']) for item in models()},
+             'available': True, 'offline': True, 'source_file': str(Path(filename).expanduser().resolve()),
+             'grid': drawing_grid(tech), 'warnings': missing_rule_warnings(tech), '_tech': tech}
+    with CONTEXT_LOCK:
+        if name in LIBRARIES and not LIBRARIES[name].get('offline'):
+            raise ValueError('A Cadence library named {} is already loaded; rename the library in the technology file.'.format(name))
+        LIBRARIES[name] = entry
+        public = public_library(entry)
+        public['libraries'] = [public_library(item) for item in LIBRARIES.values()]
+        return public
+
+
+def load_file_context(filename):
+    """load_technology_file with the rest of a load_context answer: the call of v1.3 (flux_cli preview, scripts)."""
+    library = load_technology_file(filename)
+    name = library['name']
+    return dict(version='1.0.0', libraries=[public_library(LIBRARIES[name])], models=models(),
+                structure_packs=structure_pack_report(), defaults=copy.deepcopy(geometry.DEFAULTS),
+                parameter_schema=copy.deepcopy(geometry.PARAMETER_SCHEMA), presets=[], selected_library=name)
+
+
 def public_library(entry):
     return {key: copy.deepcopy(value) for key, value in entry.items() if not key.startswith('_')}
 
 
 def load_context(launch_context=None, workspace=None, cds_lib=None):
     from cadence import configure_context, list_libraries
-    from runtime_config import permitted_library, public_runtime
+    from runtime_config import NO_LIBRARIES, permitted_library, public_runtime
     global LIBRARY_SCOPE, RUNTIME, LAUNCH_CONTEXT
     source = copy.deepcopy(launch_context)
     if source is not None:
@@ -554,38 +616,19 @@ def load_context(launch_context=None, workspace=None, cds_lib=None):
                 continue
             sources.append((item['name'], actual_workspace, mapping))
         if not sources:
-            raise ValueError('No attached design libraries were found in the current mapping. Load another workspace or check TFGEN_WORKSPACE/TFGEN_CDS_LIB in flux_config.sh.')
+            raise ValueError(NO_LIBRARIES.format(mapping) + ' Choose another workspace, or set TFGEN_WORKSPACE / TFGEN_CDS_LIB in flux_config.sh.')
     for name, workspace, mapping in sources:
         try:
             register_library(name, workspace, mapping)
         except Exception as exc:
             LIBRARIES[name] = {'name': name, 'workspace': workspace, 'cds_lib': mapping,
                                'available': False, 'layers': [], 'error': str(exc)}
-    return {'version': '1.0.0', 'libraries': [public_library(entry) for entry in LIBRARIES.values()],
-            'models': models(), 'structure_packs': structure_pack_report(),
+    return {'version': '2.7.1', 'libraries': [public_library(entry) for entry in LIBRARIES.values()],
+            'models': models(), 'structures': structure_variants(),
+            'structure_packs': structure_pack_report(),
             'defaults': copy.deepcopy(geometry.DEFAULTS), 'parameter_schema': copy.deepcopy(geometry.PARAMETER_SCHEMA),
             'presets': preset_list(), 'selected_library': source.get('library') if source else None,
             'source_context': public_source_context(source), 'runtime': public_runtime(snapshot)}
-
-
-def load_file_context(filename):
-    """Register an offline profile. Its geometry can be exported as JSON only."""
-    from technology import load_profile
-    tech = load_profile(filename)
-    name = tech.get('library', 'Offline')
-    if not isinstance(name, str) or not NAME.fullmatch(name):
-        raise ValueError('Technology library must be a portable name')
-    definitions = models()
-    entry = dict(name=name, technology=tech.get('technology', name), available=True,
-                 offline=True, layers=tech['layers'], defaults=copy.deepcopy(geometry.DEFAULTS),
-                 default_layers=layer_defaults(tech),
-                 model_default_layers={item['id']: layer_defaults(tech, item['id']) for item in definitions},
-                 grid=drawing_grid(tech), warnings=missing_rule_warnings(tech), _tech=tech)
-    with CONTEXT_LOCK:
-        LIBRARIES[name] = entry
-    return dict(version='1.0.0', libraries=[public_library(entry)], models=definitions,
-                structure_packs=structure_pack_report(), defaults=copy.deepcopy(geometry.DEFAULTS),
-                parameter_schema=copy.deepcopy(geometry.PARAMETER_SCHEMA), presets=[], selected_library=name)
 
 
 def annotate_symmetry(model, parameters, result, grid):
@@ -620,13 +663,12 @@ def _preview_entry(normalized, entry, recorded_tap_landings=None):
     if not entry or not entry.get('available'):
         raise ValueError('Load an available target library first.')
     layers = effective_layers(normalized, entry)
-    source = _model_source(normalized['model']) or {}
     builder = MODEL_BUILDERS.get(normalized['model'], generate_model)
-    variant = normalized['structure'] if source.get('structures') else normalized['model']
     params = normalized['parameters']
     if recorded_tap_landings:
         params = dict(params, _recorded_tap_landings=recorded_tap_landings)
-    result = builder(params, layers, entry['_tech'], variant)
+    varied = (_model_source(normalized['model']) or {}).get('structures')
+    result = builder(params, layers, entry['_tech'], normalized['structure'] if varied else normalized['model'])
     if not isinstance(result, dict) or not isinstance(result.get('geometry'), dict):
         raise ValueError('The %s geometry builder returned an invalid result.' % normalized['model'])
     if normalized.get('leg_pins') and result.get('ok'):
@@ -657,7 +699,9 @@ def capture_generation_context(design, expected_library=None):
         raise RuntimeError('Technology loading is in progress. Retry after it finishes.')
     try:
         entry = LIBRARIES.get(normalized['library'])
-        if not entry or not entry.get('available') or entry.get('offline') or not RUNTIME:
+        if entry and entry.get('offline'):
+            raise ValueError('EM simulation needs a Cadence library; this technology comes from a file.')
+        if not entry or not entry.get('available') or not RUNTIME:
             raise ValueError('Load an available target library before starting EMX.')
         identity = dict(library=normalized['library'], workspace=entry['workspace'],
                         cds_lib=entry['cds_lib'], technology=entry['technology'],
@@ -675,6 +719,7 @@ def capture_generation_context(design, expected_library=None):
             if expected_path and Path(expected_path).resolve() != Path(identity['library_path']).resolve():
                 raise ValueError('The layout library binding changed. Reload and apply it again.')
         definition = next(item for item in models() if item['id'] == normalized['model'])
+        definition.pop('default_layers', None)     # library data, not part of the EM source
         definition['emx_metrics'] = list(definition.get('emx_metrics') or ['L', 'Q'])
         # Metals the design did not name were filled from library defaults; a
         # filled TAP metal is re-derived per candidate (resolve_candidate_layers).
@@ -697,7 +742,8 @@ def capture_generation_context(design, expected_library=None):
             fields.append(field)
         if definition.get('structures'):
             fields.append(dict(name='structure', label='Lead routing', type='enum',
-                               options=[item['id'] for item in definition['structures']], current=normalized['structure']))
+                               options=[item['id'] for item in definition['structures']],
+                               current=normalized['structure']))
         for role in definition['layer_roles']:
             fields.append(dict(name='layers.' + role, label=role.replace('_', ' ').title() + ' metal',
                                part='layers', type='enum', options=[item['name'] for item in entry['layers']],
@@ -866,6 +912,8 @@ def generate(design):
         # The snapshot and the library entry are taken together, first; the preview, the authorization and the write
         # all use these two, and a context refreshed meanwhile is refused instead of mixing two workspaces.
         runtime, entry = RUNTIME, LIBRARIES.get(normalized['library'])
+        if entry and entry.get('offline'):
+            raise ValueError('This technology comes from a file: JSON geometry export only. Writing a layout cell needs a Cadence library.')
         stale = dict(ok=False, part='library', code='context_changed', fields=['library'],
                      message='The library context changed between the preview and the write (another workspace or '
                              'mapping). Preview the design again.')
@@ -875,8 +923,6 @@ def generate(design):
         result = _preview_entry(normalized, entry)
         if not result['ok']:
             return result                    # no such / unusable library: the preview says so
-        if entry.get('offline'):
-            raise ValueError('Offline technology supports JSON geometry export only. Connect a native workspace to write OA.')
         if not runtime or not _same_source(entry, runtime):
             return refused()
         if RUNTIME is not runtime or LIBRARIES.get(normalized['library']) is not entry:
@@ -911,9 +957,7 @@ def save_preset(name, design):
         if file.exists():
             backup = file.with_name(file.name + '.bak-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
             backup.write_bytes(file.read_bytes())
-        temporary = file.with_suffix('.tmp')
-        temporary.write_text(json.dumps({'schema': 'tfgen.design.v2', 'design': normalized}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-        temporary.replace(file)
+        edautil.atomic_write_text(str(file), json.dumps({'schema': 'tfgen.design.v2', 'design': normalized}, ensure_ascii=False, indent=2, allow_nan=False))
     return {'ok': True, 'name': name, 'presets': preset_list()}
 
 

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import emx_adapter
 import emx_campaign
-from native_access import native_tempdir
+from native_access import NATIVE_USER, native_tempdir
 
 
 class EMXBlockerTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class EMXBlockerTests(unittest.TestCase):
         return SimpleNamespace(pw_uid=uid, pw_name=name)
 
     def test_root_design_user_runs_emx_unless_refused_by_tfgen_allow_root(self):
-        # r17: the design was opened by root (single-user machine): root runs EMX as it runs the layout
+        # The design was opened by root (single-user machine): root runs EMX as it runs the layout
         import emx_campaign
         with patch.object(emx_campaign.pwd, 'getpwnam', return_value=self._user(0, 'root')), \
                 patch.object(emx_campaign.os, 'geteuid', return_value=0), \
@@ -144,19 +144,19 @@ class ResultNamingTests(unittest.TestCase):
         source = {'fields': [{'name':'inner_diameter','part':'body'}, {'name':'width','part':'body'},
                              {'name':'spacing','part':'body'}, {'name':'turns','part':'body'},
                              {'name':'pgs_width','part':'pgs'}]}
-        row = {'id':'c00001_abc123', 'values':{}, 'design':{'model':'differential_inductor',
+        row = {'id':'c00001_abc123', 'values':{}, 'design':{'model':'octagonal_inductor',
                 'parameters':{'inner_diameter':100, 'width':8, 'spacing':8, 'turns':2, 'pgs_width':.4}}}
         name = emx_campaign._snp_name(source, row, 2)
         for token in ('inner_diameter100', 'width8', 'spacing8', 'turns2', 'c00001_abc123', '.s2p'):
             self.assertIn(token, name)
         self.assertNotIn('pgs_width', name)
 
-    def test_variant_structure_and_selected_axes_are_retained(self):
+    def test_implicit_structure_and_selected_axes_are_retained(self):
         source = {'fields':[{'name':'structure','part':'body'}, {'name':'inner_diameter','part':'body'}]}
-        row = {'id':'c00002_abc123', 'values':{'inner_diameter':120}, 'design':{'model':'example_tapped_inductor',
-                    'structure':'wide', 'parameters':{'inner_diameter':120, 'width':8}}}
+        row = {'id':'c00002_abc123', 'values':{'inner_diameter':120}, 'design':{'model':'transformer_implicit',
+                    'structure':'layout_v2', 'parameters':{'inner_diameter':120, 'width':8}}}
         name = emx_campaign._snp_name(source, row, 4)
-        self.assertIn('example_tapped_inductor_wide_inner_diameter120', name)
+        self.assertIn('transformer_implicit_layout_v2_inner_diameter120', name)
         self.assertNotIn('width8', name)
         self.assertTrue(name.endswith('_c00002_abc123.s4p'))
 
@@ -244,13 +244,13 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(completion['status'], 'partial')
 
     def test_structure_switch_preserves_candidate_specific_geometry_errors(self):
-        source = dict(fields=[dict(name='structure', type='enum', options=['compact', 'wide'])],
-                      design={'model':'fixture', 'structure':'compact'}, identity={}, runtime={})
+        source = dict(fields=[dict(name='structure', type='enum', options=['layout', 'layout_v2'])],
+                      design={'model':'fixture', 'structure':'layout'}, identity={}, runtime={})
         c = emx_campaign.Campaign(source, dict(mode='sweep', axes=[], emx={'frequencies_hz':[1e9]}, output_dir='/tmp'))
-        reasons = {'compact': {'part':'body', 'code':'same_layer_short', 'fields':[], 'message':'nets touch'},
-                   'wide': {'part':'crossing', 'code':'via_array_fit', 'fields':['width'], 'message':'via cannot fit'}}
+        reasons = {'layout': {'part':'body', 'code':'same_layer_short', 'fields':[], 'message':'nets touch'},
+                   'layout_v2': {'part':'crossing', 'code':'via_array_fit', 'fields':['width'], 'message':'via cannot fit'}}
         with patch('emx_campaign.backend.preview_in_context', side_effect=lambda design, source: {'ok':False, 'errors':[reasons[design['structure']]]}):
-            for index, structure in enumerate(('compact', 'wide'), 1):
+            for index, structure in enumerate(('layout', 'layout_v2'), 1):
                 row, job, _ = c._prepare({'structure':structure}, index, 0)
                 self.assertIsNone(job)
                 self.assertEqual(row['design']['structure'], structure)
@@ -401,7 +401,7 @@ class CampaignTests(unittest.TestCase):
     @unittest.skipUnless(os.geteuid() == 0, 'requires root to verify native ownership')
     def test_output_files_belong_to_native_user_under_restrictive_umask(self):
         try:
-            user = pwd.getpwnam('nobody')
+            user = pwd.getpwnam(NATIVE_USER)
         except KeyError:
             self.skipTest('native test account unavailable')
         with native_tempdir(self) as tmp:
@@ -443,7 +443,7 @@ class CampaignTests(unittest.TestCase):
 
     def test_nested_output_and_rejection_of_unwritable_existing_ancestor(self):
         if os.geteuid() != 0: self.skipTest('requires root and native test user')
-        try: user = pwd.getpwnam('nobody')
+        try: user = pwd.getpwnam(NATIVE_USER)
         except KeyError: self.skipTest('native test account unavailable')
         with native_tempdir(self) as tmp:
             os.chown(tmp, user.pw_uid, user.pw_gid); os.chmod(tmp, 0o700)

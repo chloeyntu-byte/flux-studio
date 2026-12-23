@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 import backend
 import structure_packs
 from pack_support import EXAMPLE_MODEL, EXAMPLE_PACK, isolate_packs
+from core_only import setUpModule  # noqa: F401,E402
 
 FIXTURES = ROOT / 'tests' / 'fixtures'
 

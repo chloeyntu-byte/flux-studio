@@ -21,6 +21,7 @@ DIR holds nport.json (Flux nport metadata) and its Touchstone file; writes nport
 """
 import argparse
 import json
+from _vendor.vco_shared import edautil
 import math
 import os
 import re
@@ -175,6 +176,9 @@ def spectre_command():
         if candidate.is_file() and os.access(str(candidate), os.X_OK):
             exe = str(candidate)
     exe = exe or shutil.which('spectre')
+    if not exe:                                      # not on PATH: an installation on this machine
+        import site_detect
+        exe = next((path for path, _source in site_detect.installations('spectre')), None)
     if not exe:
         return None
     return cadence_env(), exe
@@ -217,7 +221,14 @@ def spectre_q(snp, names, pair, ground, band_ghz, work, required=None):
     (work / 'tb.scs').write_text('\n'.join(text) + '\n')
     cmd = '%scd %s && %s tb.scs -format psfascii -raw psf +log spectre.log > spectre.out 2>&1' % (
         ('source %s >/dev/null 2>&1; ' % env) if env else '', work, exe)
-    code = subprocess.run(['bash', '-c', cmd], check=False).returncode
+    import command_hook
+    words = command_hook.prefix('spectre')
+    done = subprocess.run(command_hook.wrap_argv(['bash', '-c', cmd], 'spectre'), check=False,
+                          stderr=subprocess.PIPE if words else None)
+    code = done.returncode
+    if words and code and not (work / 'spectre.out').exists():       # the redirect of cmd never ran
+        return None, '%s (causality and Q comparison skipped)' % command_hook.failure(
+            words, code, (done.stderr or b'').decode('utf-8', 'replace'))
     log = (work / 'spectre.log').read_text(errors='replace') if (work / 'spectre.log').exists() else ''
     messages = [line.strip() for line in log.splitlines()
                 if re.search(r'passiv|causal|violat|enforce|warning|error', line, re.I) and 'Reading file' not in line]
@@ -242,9 +253,7 @@ def spectre_q(snp, names, pair, ground, band_ghz, work, required=None):
 
 
 def _write(path, text):
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text)
-    os.replace(str(tmp), str(path))
+    edautil.atomic_write_text(str(path), text)
 
 
 def run(directory, pair, band_ghz, ground=None, spectre=True, out=None, mono_band=None, companion=None, dq_max=0.03,

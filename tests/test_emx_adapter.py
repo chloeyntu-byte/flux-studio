@@ -19,7 +19,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import emx_adapter as emx
-from native_access import native_tmp_base, require_reachable
+from native_access import NATIVE_USER, native_tmp_base, require_reachable
 
 
 def record(kind, datatype, data=b''):
@@ -50,8 +50,8 @@ def gds(port_contract, top='Fixture', wrong_layer=False, omit_last=False):
             a, b = region['bbox']
             points = [(a[0], a[1]), (b[0], a[1]), (b[0], b[1]), (a[0], b[1]), (a[0], a[1])]
             xy = [round(v * 1000) for point in points for v in point]
-            data += record(8, 0) + record(13, 2, struct.pack('>h', 99 if wrong_layer else region.get('gds_layer', 256)))
-            data += record(14, 2, struct.pack('>h', region.get('gds_datatype', 20)))
+            data += record(8, 0) + record(13, 2, struct.pack('>h', 99 if wrong_layer else region.get('gds_layer', 91)))
+            data += record(14, 2, struct.pack('>h', region.get('gds_datatype', 7)))
             data += record(16, 3, struct.pack('>' + 'i' * len(xy), *xy))
             direction = emx._DIRECTIONS.get(region.get('access_direction'), 'TBLR')
             prop = '{} {} {} inputOutput'.format(direction, index, terminal['name']).encode('ascii')
@@ -88,10 +88,10 @@ class EMXAdapterTests(unittest.TestCase):
         self.install = self.root / 'software prefix'; self.install.mkdir()
         self.binary = self.install / 'emx'; self.binary.write_text('#!/bin/sh\nexit 0\n'); self.binary.chmod(0o755)
         self.strmout = self.install / 'strmout'; shutil.copy2(str(self.binary), str(self.strmout))
-        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L256T20\nconductor 1 1e7 m9\n')
-        self.layer_map = self.install / 'layer_map.txt'; self.layer_map.write_text('M9 drawing 256 20\n')
+        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L39T60\nconductor 1 1e7 m9\n')
+        self.layer_map = self.install / 'stack.layermap'; self.layer_map.write_text('M9 drawing 91 7\n')
         self.config_file = self.install / 'emxconfig.il'
-        self.config_file.write_text('EMX_path="."\nEMX_layer_table=\'(("ActualTech" "layer_map.txt"))\n'
+        self.config_file.write_text('EMX_path="."\nEMX_layer_table=\'(("ActualTech" "stack.layermap"))\n'
                                    'EMX_process_path=\'(("ActualTech" "."))\n'
                                    'EMX_process_name=\'(("ActualTech" "stack.proc"))\n')
         self.runtime = dict(workspace=str(self.workspace), cds_lib=str(self.mapping), virtuoso=str(self.install / 'virtuoso'),
@@ -102,6 +102,18 @@ class EMXAdapterTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_draw_only_needs_no_process_file(self):
+        (self.install / 'CANDIDATE.json').write_text('{"candidate": "stack.proc", "status": "NOT_APPROVED_AS_DEFAULT"}')
+        with self.assertRaisesRegex(ValueError, 'NOT_APPROVED'):
+            emx.prepare_job(self.source, geometry(), self.config(), self.root / 'refused')
+        with emx.drawing_only():
+            config = self.config()
+            job = emx.prepare_job(self.source, geometry(), config, self.root / 'drawn')
+        self.assertIsNone(config['process_file'])
+        self.assertNotIn('process_file', job['inputs'])
+        self.assertEqual(job['emx_argv'], [])
+        self.assertIn('-strmFile', job['stream_argv'])
 
     def config(self, **updates):
         overrides = dict(self.overrides, **updates)
@@ -115,7 +127,7 @@ class EMXAdapterTests(unittest.TestCase):
         data['ports'][0].update(access_direction='internal', emx_contact='bottom')
         job = emx.prepare_job(self.source, data, self.config(), self.root / 'bottom job')
         self.assertIn('--bottom=L1', job['emx_argv'])
-        # Internal ports always get --uniform-sources (tap_lead none: R +28 % without it, reference-stack tank inductor).
+        # Internal ports always get --uniform-sources (tap_lead none raise R without it).
         self.assertEqual(job['emx_argv'].count('--uniform-sources'), 1)
         plain = emx.prepare_job(self.source, geometry(), self.config(), self.root / 'plain job')
         self.assertNotIn('--uniform-sources', plain['emx_argv'])
@@ -227,12 +239,23 @@ class EMXAdapterTests(unittest.TestCase):
         cfg.write_text('EMX_program="emx"\n')
         runtime = dict(self.runtime, environment={'PATH': ''})
         with self.assertRaisesRegex(ValueError, 'native PATH program'):
-            emx.discover_config('ActualTech', runtime, {'config_file':str(cfg), 'strmout_executable':str(self.strmout)}, environment={'PATH':str(self.install)})
+            emx.discover_config('ActualTech', runtime, {'config_file':str(cfg), 'strmout_executable':str(self.strmout)},
+                                environment={'PATH':str(self.install), 'FLUX_SITE_SEARCH':'no'})
+
+    def test_installed_emx_is_used_when_no_path_names_one(self):
+        import site_detect
+        cfg = self.root / 'path-only-config.il'
+        cfg.write_text('EMX_program="emx"\n')
+        with patch.object(site_detect, 'installations', return_value=[(str(self.install / 'emx'), 'usual installation folder')]):
+            found = emx.discover_config('ActualTech', dict(self.runtime, environment={'PATH': ''}),
+                                        {'config_file':str(cfg), 'strmout_executable':str(self.strmout),
+                                         'process_file':str(self.process), 'layer_map':str(self.layer_map)}, environment={'PATH':''})
+        self.assertEqual(found['emx_executable'], str(self.install / 'emx'))
 
     def test_native_environment_hints_are_child_only_and_limited(self):
         if os.geteuid() != 0: user = pwd.getpwuid(os.geteuid())
         else:
-            try: user = pwd.getpwnam('nobody')
+            try: user = pwd.getpwnam(NATIVE_USER)
             except KeyError: self.skipTest('native user unavailable')
             require_reachable(self, self.root.parent, user)
         self.root.chmod(0o755); self.install.chmod(0o755)
@@ -285,7 +308,7 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertIn('--include=P002', job['emx_argv'])
         self.assertNotIn('--include=P003', job['emx_argv'])
         self.assertTrue(job['outputs']['touchstone'].endswith('response.s3p'))
-        self.assertEqual(job['ports']['terminals'][0]['regions'][0]['gds_datatype'], 20)
+        self.assertEqual(job['ports']['terminals'][0]['regions'][0]['gds_datatype'], 7)
 
     def test_manual_inputs_and_options_are_frozen_in_argv_without_running_emx(self):
         manual = self.workspace / 'manual tools'
@@ -356,7 +379,7 @@ class EMXAdapterTests(unittest.TestCase):
             emx.prepare_job(wrong, geometry(), self.config(), self.root / 'run')
         with self.assertRaisesRegex(ValueError, 'different attached technologies'):
             emx.prepare_job(dict(self.source, technology='OtherTech'), geometry(), self.config(), self.root / 'run')
-        self.layer_map.write_text('M8 drawing 255 21\n')
+        self.layer_map.write_text('M8 drawing 92 7\n')
         with self.assertRaisesRegex(ValueError, 'does not contain pin LPP'):
             self.job()
 
@@ -365,7 +388,7 @@ class EMXAdapterTests(unittest.TestCase):
         file.write_bytes(gds(job['ports']) + b'\0' * 2048)
         audit = emx.audit_gds(file, job['ports'], 'Fixture')
         self.assertEqual(audit['native_pin_count'], 5)
-        self.assertEqual({(p['layer'], p['datatype']) for p in audit['native_pins']}, {(256, 20)})
+        self.assertEqual({(p['layer'], p['datatype']) for p in audit['native_pins']}, {(91, 7)})
         self.assertEqual({p['direction'] for p in audit['native_pins']}, {'B'})
 
     def test_pins_of_an_instantiated_cell_are_not_labels(self):
@@ -479,7 +502,7 @@ class EMXAdapterTests(unittest.TestCase):
     def test_reported_frequency_metadata_survives_summary(self):
         frequency = 1234567890.1234
         sample = dict(frequency_hz=frequency, requested_frequency_hz=frequency,
-                      reported_frequency_hz=1234568000.0, **{'frequency_token': '1.234568e+09'}, frequency_resolution_hz=1000.0,
+                      reported_frequency_hz=1234568000.0, frequency_token='1.234568e+09', frequency_resolution_hz=1000.0,
                       s=[[.1+0j, .2+0j], [.2+0j, .1+0j]])
         network = dict(port_count=2, reference_ohms=50, rows=[sample])
         summary = emx.summarize_network(network, emx.port_contract(dict(ports=geometry()['ports'][:2])))
@@ -554,12 +577,45 @@ class EMXAdapterTests(unittest.TestCase):
                 self.assertEqual(job['stages'][-1]['last_source_marker'], last or 'not started (native initialization)')
                 shutil.rmtree(str(directory))
 
+    def test_source_initialization_timeout_is_retried_once_only(self):
+        for outcomes, marker, expect_runs, expect_ok in ((['timed_out', 'ok'], False, 2, True),
+                                                          (['timed_out', 'timed_out'], False, 2, False),
+                                                          (['timed_out', 'ok'], True, 1, False),
+                                                          (['failed', 'ok'], False, 1, False)):
+            with self.subTest(outcomes=outcomes, marker=marker):
+                job = self.job(); directory = Path(job['run_dir']); directory.mkdir()
+                names = []
+                def write_input(path, value, runtime): Path(path).write_text(value)
+                def stage(job, name, argv, runtime, timeout, cancel):
+                    names.append(name)
+                    self.assertIn(str(directory / 'logs' / (name + '-ocean.log')), argv)
+                    outcome = outcomes[len(names) - 1]
+                    job['stages'].append({'stage': name, 'status': 'completed' if outcome == 'ok' else outcome})
+                    if marker:
+                        (directory / 'source-progress.log').write_text('script_started\n')
+                    if outcome != 'ok':
+                        raise RuntimeError('source ' + outcome)
+                    (directory / 'logs').mkdir(exist_ok=True); (directory / 'logs' / (name + '-console.log')).write_text('FLUX_EMX_SOURCE_SUCCESS\n')
+                    (directory / 'source-pins.tsv').write_text('')
+                with patch.object(emx, '_write_native_input', side_effect=write_input), patch.object(emx, '_run_stage', side_effect=stage):
+                    try:
+                        emx._probe_source(job, self.runtime)
+                        ok = True
+                    except (RuntimeError, ValueError) as exc:
+                        ok = 'pin count' in str(exc)   # fixture has no pins: reaching the pin check means the probe succeeded
+                self.assertEqual(len(names), expect_runs)
+                self.assertEqual(ok, expect_ok)
+                if expect_runs == 2:
+                    self.assertEqual(names, ['source', 'source-retry1'])
+                    self.assertTrue(job['stages'][0]['retried'])
+                shutil.rmtree(str(directory))
+
     def test_owned_child_timeout_has_terminal_status_and_no_relaunch(self):
         job = self.job(); Path(job['run_dir']).mkdir()
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
             with self.assertRaisesRegex(RuntimeError, 'timed_out') as caught:
                 emx._run_stage(job, 'fixture', [sys.executable, '-c', 'import time; time.sleep(20)'], self.runtime, .1)
-        self.assertIn('Timeout in EMX Settings', str(caught.exception))
+        self.assertIn('Stop a simulation after', str(caught.exception))
         stage = job['stages'][0]
         self.assertEqual(stage['status'], 'timed_out')
         self.assertIsNotNone(stage['exit_code'])
@@ -567,7 +623,10 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertEqual(json.loads((Path(job['run_dir']) / 'job.json').read_text())['stages'][0]['pid'], stage['pid'])
 
     def test_native_inputs_owned_by_native_user_with_restrictive_umask(self):
-        user = pwd.getpwnam('nobody') if os.geteuid() == 0 else pwd.getpwuid(os.geteuid())
+        try:
+            user = pwd.getpwnam(NATIVE_USER) if os.geteuid() == 0 else pwd.getpwuid(os.geteuid())
+        except KeyError:
+            self.skipTest('native account unavailable')
         if user.pw_uid == 0:
             self.skipTest('requires a non-root native account')
         require_reachable(self, self.root.parent, user)
@@ -623,7 +682,7 @@ while True: time.sleep(1)
                 if timer: timer.start()
                 source = 'MODE = {!r}\n'.format(mode) + code
                 try:
-                    with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+                    with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
                         with self.assertRaises(RuntimeError):
                             emx._run_stage(job, 'fixture', [sys.executable, '-c', source], self.runtime,
                                            .6 if mode == 'timed_out' else 10, event)
@@ -643,7 +702,7 @@ while True: time.sleep(1)
             if not final:
                 time.sleep(.3)
                 raise KeyboardInterrupt()
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))), \
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))), \
              patch.object(emx._ResourceObserver, 'sample', interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 emx._run_stage(job, 'fixture', [sys.executable, '-c', code], self.runtime, 10)
@@ -655,7 +714,7 @@ while True: time.sleep(1)
     def test_cleanup_failure_cannot_report_success(self):
         job = self.job(); Path(job['run_dir']).mkdir()
         failure = {'process_group': 123, 'verified_stopped': False, 'live': [123], 'zombies': []}
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))), \
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))), \
              patch.object(emx, '_cleanup_group', return_value=failure):
             with self.assertRaisesRegex(RuntimeError, 'cleanup_failed'):
                 emx._run_stage(job, 'fixture', ['/bin/true'], self.runtime, 10)
@@ -664,14 +723,14 @@ while True: time.sleep(1)
     @unittest.skipUnless(os.geteuid() == 0, 'requires root for ownership check')
     def test_resource_log_owned_by_native_directory_user(self):
         try:
-            account = pwd.getpwnam('nobody')
+            account = pwd.getpwnam(NATIVE_USER)
         except KeyError:
             self.skipTest('native test account unavailable')
         job = self.job(); directory = Path(job['run_dir']); directory.mkdir()
         os.chown(str(directory), account.pw_uid, account.pw_gid)
         old = os.umask(0o077)
         try:
-            with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+            with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
                 result = emx._run_stage(job, 'fixture', ['/bin/true'], self.runtime, 10)
         finally:
             os.umask(old)
@@ -692,7 +751,7 @@ if pid == 0:
     os._exit(0)
 os.waitpid(pid, 0)
 """
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
             result = emx._run_stage(job, 'fixture', [sys.executable, '-c', code], self.runtime, 10)
         resources = result['resources']
         samples = [json.loads(line) for line in Path(resources['jsonl']).read_text().splitlines()]
@@ -706,7 +765,7 @@ os.waitpid(pid, 0)
 
     def test_resource_sampling_failure_does_not_mask_solver_failure(self):
         job = self.job(); Path(job['run_dir']).mkdir()
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))), \
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))), \
              patch.object(emx, '_resource_sample', side_effect=OSError('unavailable')):
             with self.assertRaisesRegex(RuntimeError, 'failed; exit 7'):
                 emx._run_stage(job, 'fixture', [sys.executable, '-c', 'raise SystemExit(7)'], self.runtime, 10)
@@ -717,7 +776,7 @@ os.waitpid(pid, 0)
         sample = emx._resource_sample(2147483647, str(self.root), True)
         self.assertEqual(sample['process_count'], 0)
         job = self.job(); Path(job['run_dir']).mkdir()
-        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+        with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
             result = emx._run_stage(job, 'fixture', ['/bin/true'], self.runtime, 10)
         samples = [json.loads(line) for line in Path(result['resources']['jsonl']).read_text().splitlines()]
         self.assertTrue(samples[-1]['final'])
@@ -728,7 +787,7 @@ os.waitpid(pid, 0)
         timer = threading.Timer(.5, cancelled.set); timer.start()
         code = "import os,time; os.fork(); time.sleep(20)"
         try:
-            with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime: (argv, dict(os.environ))):
+            with patch.object(emx, '_native_command', side_effect=lambda argv, _runtime, **kw: (argv, dict(os.environ))):
                 with self.assertRaisesRegex(RuntimeError, 'cancelled'):
                     emx._run_stage(job, 'fixture', [sys.executable, '-c', code], self.runtime, 10, cancelled)
         finally:

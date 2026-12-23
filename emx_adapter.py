@@ -5,9 +5,11 @@ run_job from its worker.  No extraction is submitted by discovery/preparation.
 Process/material accuracy is separate from a successful native-pin extraction.
 Only Python's standard library is required; native environments stay in children.
 """
+import contextlib
 import copy
 import hashlib
 import json
+from _vendor.vco_shared import edautil
 import logging
 import math
 import os
@@ -20,18 +22,21 @@ import shlex
 import stat
 import struct
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import em_solver
 import jobfiles
+import layer_map as layer_map_module
 import runtime_config
 
 LOG = logging.getLogger('flux.emx')
 
 _NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,79}$')
 _DIRECTIONS = {'bottom': 'B', 'top': 'T', 'left': 'L', 'right': 'R'}
+LOG_DIR = 'logs'          # every console / tool log of one run directory (docs/FLUX_API.md, Run log)
 _CONFIG_KEYS = ('EMX_path', 'EMX_program', 'EMX_layer_table', 'EMX_process_path', 'EMX_process_name')
 
 
@@ -45,11 +50,7 @@ def _hash_job(path):
 
 
 def _hash(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return edautil.sha256_file(path)
 
 
 def _file(value, field, base=None, executable=False):
@@ -134,7 +135,7 @@ def _native_tool_hints(runtime):
     if not runtime.get('env_file') or not runtime.get('user'):
         return {}
     script = 'printf "\\nFLUX_TOOL_HINTS\\0%s\\0%s\\0%s\\0" "${EMX_path-${EMX_PATH-}}" "${EMX_interface_path-${EMX_INTERFACE_PATH-}}" "${PATH-}"'
-    command, environment = _native_command(['/bin/bash', '-c', script], runtime)
+    command, environment = _native_command(['/bin/bash', '-c', script], runtime, queue=False)
     child = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -230,7 +231,7 @@ def _probe_argv(argv, runtime):
     as is in Flux's own (non-root) environment.  The run identity is checked first; nothing runs when it fails."""
     _require_native_identity(runtime)
     if runtime and runtime.get('user'):
-        return _native_command(argv, runtime)
+        return _native_command(argv, runtime, queue=False)
     return list(argv), dict(os.environ)
 
 
@@ -357,6 +358,78 @@ def process_candidate_status(process):
 
 
 
+def resolve_layer_map(technology, runtime, supplied, env, config_values, config_base, base):
+    """The stream layer map of the GDS export (the same for every solver): dict(path, source, candidates, searched).
+    Order: explicit field, TFGEN_LAYER_MAP / TFGEN_EMX_LAYER_MAP, EMX_layer_table of the emxconfig (only when it names
+    an existing file), automatic detection near the technology library (layer_map.auto_detect).  A named file that
+    does not exist is an error; nothing found is an error that lists what was searched."""
+    explicit = supplied.get('layer_map')
+    if explicit:
+        return dict(path=_file(explicit, 'layer map', base), source=layer_map_module.SOURCE_EXPLICIT, candidates=[], searched=[])
+    for name in layer_map_module.ENV_NAMES:
+        if env.get(name):
+            return dict(path=_file(env[name], 'layer map', base), source='environment ' + name, candidates=[], searched=[])
+    searched, given = [], []
+    table = _technology_value(config_values.get('EMX_layer_table'), technology) if config_values else None
+    if isinstance(table, str) and table:
+        named = Path(table).expanduser()
+        named = named if named.is_absolute() else Path(config_base) / named
+        if named.is_file() and os.access(str(named), os.R_OK):
+            return dict(path=str(named.resolve()), source=layer_map_module.SOURCE_EMXCONFIG, candidates=[], searched=[])
+        searched.append('EMX_layer_table names {} (does not exist)'.format(named))
+        given.append('EMX_layer_table names {}, which does not exist.'.format(named))
+    else:
+        searched.append('EMX_layer_table of emxconfig.il has no entry for {}'.format(technology))
+    found = layer_map_module.auto_detect(technology, runtime)
+    searched += found['searched'] + ['note: ' + n for n in found['notes']]
+    if found['candidates']:
+        best = found['candidates'][0]
+        LOG.info('Layer map %s auto-detected for %s; candidates: %s', best['path'], technology,
+                 ', '.join('{} ({} rows)'.format(c['path'], c['rows']) for c in found['candidates']))
+        return dict(path=best['path'], source=layer_map_module.SOURCE_AUTO, candidates=found['candidates'], searched=searched)
+    raise ValueError(layer_map_module.not_found_message(technology, '; '.join(searched[:25]) + ('; ...' if len(searched) > 25 else ''), given))
+
+
+def layer_map_status(technology, runtime=None, explicit=None, solver='emx', environment=None):
+    """What the layer map would be for this technology, for the settings page: dict(path, source, candidates, error).
+    Uses the full configuration discovery (so an emxconfig.il table counts); when that cannot finish (e.g. no strmout
+    for another solver's run) the explicit / environment / automatic sources are tried on their own.  Never raises."""
+    runtime = runtime or {}
+    overrides = dict(solver=solver)
+    if explicit:
+        overrides['layer_map'] = explicit
+    try:
+        found = discover_config(technology, runtime, overrides, environment)
+        return dict(path=found['layer_map'], source=found['layer_map_source'], candidates=found['layer_map_candidates'], error=None)
+    except Exception as exc:
+        first = str(exc)
+    env = dict(os.environ if environment is None else environment)
+    values = {}
+    workspace_config = Path(runtime.get('workspace') or os.getcwd()) / 'emxconfig.il'
+    try:
+        if workspace_config.is_file():
+            values = _literal_assignments(str(workspace_config))
+        result = resolve_layer_map(technology, runtime, overrides, env, values, str(workspace_config.parent), runtime.get('workspace') or os.getcwd())
+        return dict(path=result['path'], source=result['source'], candidates=result['candidates'], error=None)
+    except Exception as exc:
+        return dict(path=None, source=None, candidates=[], error=str(exc) if 'layer map' in str(exc).lower() else first)
+
+
+_DRAWING = threading.local()
+
+
+@contextlib.contextmanager
+def drawing_only():
+    """Within this block (this thread) discovery and job preparation serve a GDS stream only: no EMX process file is
+    resolved or required, and the prepared job has no solver command."""
+    previous = getattr(_DRAWING, 'active', False)
+    _DRAWING.active = True
+    try:
+        yield
+    finally:
+        _DRAWING.active = previous
+
+
 def discover_config(technology, runtime=None, overrides=None, environment=None):
     """Resolve existing tools and an exact techlib process/map association.
 
@@ -434,7 +507,7 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
     attempts = []
     executable = None
     if solver != 'emx':
-        pass                # external solver: no EMX executable is needed (the stream step still uses strmout and the layer map)
+        pass                # no EMX executable is needed (the stream step still uses strmout and the layer map)
     elif explicit_executable:
         attempts.append('explicit executable: ' + str(explicit_executable))
         executable = (shutil.which(explicit_executable, path=search_path) if '/' not in explicit_executable else explicit_executable)
@@ -467,6 +540,12 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
             else:
                 attempts.append('native PATH program: ' + program)
                 executable = shutil.which(program, path=search_path)
+        if not executable and program == 'emx':
+            import site_detect
+            attempts.append('installed EMX beside the Cadence tools')
+            folder = os.path.dirname(str(runtime.get('virtuoso') or ''))
+            offered = site_detect.installations('emx', dict(env, PATH=os.pathsep.join(filter(None, (folder, search_path)))))
+            executable = offered[0][0] if offered else None
         if not executable:
             raise ValueError('EMX executable is unavailable; tried {}. Configuration candidates: {}. Set emx_executable or config_file.'.format('; '.join(attempts), ', '.join(str(p) for p in candidates) or 'none'))
         executable = _file(executable, 'executable', config_base, executable=True)
@@ -485,13 +564,16 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
     if not strmout:
         strmout = shutil.which('strmout', path=search_path)
     strmout = _file(strmout, 'strmout executable', base, executable=True)
+    draw_only = getattr(_DRAWING, 'active', False)
     process = supplied.get('process_file') or (env.get('TFGEN_EMX_PROCESS') if solver == 'emx' else None)
     process_blocked = process_suggestion = None
-    if process:
+    if draw_only:
+        process, process_source = None, 'not needed (draw only)'
+    elif process:
         process = _file(process, 'process file', base)
         process_source = 'explicit project override'
     elif solver != 'emx':
-        process, process_source = None, 'not used by the external solver (its technology file is a setting of its own)'
+        process, process_source = None, 'not used by {0} (its technology file is a setting of its own)'.format(em_solver.solver_label(solver))
     else:
         directory = values.get('EMX_process_path')
         name = values.get('EMX_process_name')
@@ -508,11 +590,8 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
             process_blocked = ('Process file {} is marked {} ({}). Choose it explicitly in EMX settings (Process file) '
                                'to use it.'.format(process, status, note or 'CANDIDATE.json'))
             process_suggestion, process = process, ''
-    layer_map = supplied.get('layer_map') or env.get('TFGEN_EMX_LAYER_MAP')
-    if layer_map:
-        layer_map = _file(layer_map, 'layer map', base)
-    else:
-        layer_map = _file(_technology_value(values.get('EMX_layer_table'), technology), 'layer map for ' + technology, config_base)
+    layer_info = resolve_layer_map(technology, runtime, supplied, env, values, config_base, base)
+    layer_map = layer_info['path']
     qualification = supplied.get('process_qualification', 'unverified process accuracy')
     warnings = ['Process accuracy is not certified by an extraction completing; verify the destination PDK option and material provenance.']
     warnings.extend(probe_warnings)
@@ -522,29 +601,35 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         warnings.append('EMX configuration {} was selected; other configurations found and not used: {}.'.format(config_path, ', '.join(config_alternatives)))
     result = dict(supplied)
     run = dict(supplied.get('run') or {})
-    if solver == 'external':
-        explicit_tool = supplied.get('external_executable') or env.get(em_solver.USER_ENVIRONMENT['external_executable'])
-        try:
-            result['external_executable'] = em_solver.find_tool('', supplied.get('external_executable'),
-                                                                env.get(em_solver.USER_ENVIRONMENT['external_executable']), search_path)
-        except ValueError:
-            # A bare name that is not on PATH here may still exist on the server that runs the job.
-            if run.get('mode') != 'server' or '/' in str(explicit_tool):
-                raise
-            result['external_executable'] = None
-            result['external_program'] = str(explicit_tool)
-    if run.get('mode') == 'server':
-        try:
-            program = em_solver.submit_program(em_solver.resolve_run(dict(run=run), env))
-        except ValueError:
-            program = ''            # reported again, with its reason, when the job is prepared
-        result['submit_executable'] = em_solver.find_tool(program, run.get('submit_executable'), None, search_path)
+    mode = run.get('mode', 'local')
+    if solver != 'emx':
+        result.update(em_solver.profile(solver).tool(supplied, env, search_path, mode != 'local'))
+    submission = em_solver.submissions().get(mode)
+    if submission is not None:
+        result[submission.prefix + '_executable'] = submission.find(run, env, search_path)
+    def origin(field, env_name, found='configuration / PATH search'):
+        return ('explicit setting' if supplied.get(field) else 'environment ' + env_name if env.get(env_name) else found)
+    sources = dict(
+        emx_executable=origin('emx_executable', 'TFGEN_EMX', 'emxconfig / PATH search') if solver == 'emx' else None,
+        strmout_executable=origin('strmout_executable', 'TFGEN_STRMOUT', 'Virtuoso helper directories / PATH'),
+        process_file=process_source, config_file=config_source)
+    for name, item in em_solver.profiles().items():
+        key = name + '_executable'
+        sources[key] = origin(key, item.environment[key], 'PATH search') if solver == name else None
+    for item in em_solver.submissions().values():
+        key, env_name = item.prefix + '_executable', item.executable_variable
+        sources[key] = (('explicit setting' if run.get(key) else 'environment ' + env_name if env_name and env.get(env_name)
+                         else 'PATH search') if item is submission else None)
+    result['tool_sources'] = sources
     result.update(technology=technology, emx_executable=executable, strmout_executable=strmout,
-                  process_file=process, layer_map=layer_map, config_file=config_path,
+                  process_file=process, layer_map=layer_map, layer_map_source=layer_info['source'],
+                  layer_map_candidates=layer_info['candidates'], layer_map_searched=layer_info['searched'], config_file=config_path,
                   process_source=process_source, process_qualification=qualification, warnings=warnings,
                   config_source=config_source, config_alternatives=config_alternatives, config_sha256=_hash(config_path) if config_path else None,
                   emx_version=emx_probe.get('version'), emx_license=emx_probe.get('detail'),
                   process_requires_choice=process_blocked, process_suggestion=process_suggestion)
+    if draw_only:
+        result['draw_only'] = True
     return result
 
 
@@ -766,16 +851,16 @@ def resolve_settings(config):
 
 
 def resolve_run_settings(config):
-    """resolve_settings for the selected solver (EMX unchanged; external: its own validated settings, same record shape)."""
+    """resolve_settings for the selected solver (EMX unchanged; a profile: its own validated settings, same record shape)."""
     solver = em_solver.solver_name((config or {}).get('solver'))
     if solver == 'emx':
         return resolve_settings(config)
-    ew = em_solver.resolve_external(config)
-    base = {k: v for k, v in dict(config).items() if k not in ('options_text', 'extra_options', 'external', 'run', 'solver')}
-    base.update(edge_um=ew['edge_um'], thickness_um=ew['thickness_um'], via_merge_um=ew['via_merge_um'], parallel=ew['parallel'])
+    own = em_solver.profile(solver).resolve(config)
+    base = {k: v for k, v in dict(config).items() if k not in ('options_text', 'extra_options', solver, 'run', 'solver')}
+    base.update(edge_um=own['edge_um'], thickness_um=own['thickness_um'], via_merge_um=own['via_merge_um'], parallel=own['parallel'])
     settings = resolve_settings(base)
-    settings.update(solver='external', external={k: v for k, v in ew.items() if k != 'frequencies_hz'}, equal_current=ew['equal_current'])
-    settings['uniform_sources'] = ew['equal_current']
+    settings.update({'solver': solver, solver: {k: v for k, v in own.items() if k != 'frequencies_hz'},
+                     'equal_current': own['equal_current'], 'uniform_sources': own['equal_current']})
     return settings
 
 
@@ -813,15 +898,21 @@ def prepare_job(source, geometry, config, run_dir):
     inputs = {}
     solver = em_solver.solver_name(config.get('solver'))
     run = em_solver.resolve_run(config)
+    contract = port_contract(geometry, config)
+    required = sorted({(region['layer'], region['purpose']) for terminal in contract['terminals'] for region in terminal['regions']})
+    chosen_map, map_candidates = layer_map_module.choose_for_lpps(config, required)
+    if chosen_map != config.get('layer_map'):
+        config = dict(config, layer_map=chosen_map)
     for key in ('emx_executable', 'strmout_executable', 'process_file', 'layer_map'):
-        if solver == 'external' and key in ('emx_executable', 'process_file') and not config.get(key):
+        if solver != 'emx' and key in ('emx_executable', 'process_file') and not config.get(key):
+            continue
+        if key == 'process_file' and config.get('draw_only'):
             continue
         value = _file(config.get(key), key, executable=key.endswith('executable'))
         inputs[key] = dict(path=value, sha256=_hash(value))
     inputs['cds_lib'] = dict(path=source['cds_lib'], sha256=_hash(source['cds_lib']))
     for index, path in enumerate(oa_files):
         inputs['source_oa_' + str(index)] = dict(path=str(path), sha256=_hash(path))
-    contract = port_contract(geometry, config)
     mapping = {}
     for line in Path(inputs['layer_map']['path']).read_text(encoding='utf-8').splitlines():
         tokens = shlex.split(line, comments=True)
@@ -838,11 +929,15 @@ def prepare_job(source, geometry, config, run_dir):
         for region in terminal['regions']:
             key = (region['layer'], region['purpose'])
             if key not in mapping:
-                raise ValueError('Native stream map does not contain pin LPP {}.'.format('/'.join(key)))
+                raise ValueError('Native stream map {} ({}) does not contain pin LPP {}.{}'.format(
+                    inputs['layer_map']['path'], config.get('layer_map_source') or 'given', '/'.join(key),
+                    (' Candidates found by automatic detection: ' + ', '.join(
+                        '{} (missing {})'.format(c['path'], ','.join(c['missing'][:3])) for c in map_candidates) + '. Choose the right map in '
+                     'EMX settings > Layer map (GDS stream) or TFGEN_LAYER_MAP.') if map_candidates else ''))
             region['gds_layer'], region['gds_datatype'] = mapping[key]
     frequencies = config.get('frequencies_hz', [1e9])
-    if solver == 'external' and 'frequencies_hz' not in config:
-        frequencies = em_solver.resolve_external(config)['frequencies_hz']
+    if solver != 'emx' and 'frequencies_hz' not in config:
+        frequencies = em_solver.profile(solver).resolve(config)['frequencies_hz']
     if (not isinstance(frequencies, (list, tuple)) or not 1 <= len(frequencies) <= em_solver.max_points(solver) or
             any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f) or f < 0 for f in frequencies)
             or all(f == 0 for f in frequencies)):
@@ -856,8 +951,10 @@ def prepare_job(source, geometry, config, run_dir):
     stream = [inputs['strmout_executable']['path'], '-library', source['library'], '-topCell', source['cell'], '-view', source['view'],
               '-strmFile', gds, '-layerMap', inputs['layer_map']['path'], '-case', 'preserve', '-labelCase', 'preserve',
               '-convertPin', 'geometry', '-convertPcellPin', 'geometry', '-pinAttNum', '1',
-              '-logFile', str(directory / 'stream.log'), '-summaryFile', str(directory / 'stream-summary.txt')]
-    if solver == 'emx':
+              '-logFile', str(directory / LOG_DIR / 'stream.log'), '-summaryFile', str(directory / LOG_DIR / 'stream-summary.txt')]
+    if config.get('draw_only'):
+        argv = []                       # stream only: there is nothing to solve
+    elif solver == 'emx':
         argv = [inputs['emx_executable']['path'], gds, source['cell'], inputs['process_file']['path'], '--cadence-pins=1']
         argv.extend('--port={}={}'.format(row['solver_name'], row['label']) for row in contract['definitions'])
         argv.extend('--include=' + name for name in contract['included'])
@@ -898,10 +995,9 @@ def prepare_job(source, geometry, config, run_dir):
         argv.extend(['--no-flexnet-queue', '--format=touchstone', '--s-file=' + snp])
         argv.extend(format(f, '.17g') for f in frequencies)
     else:
-        command_line, external_info = _external_command(config, settings, inputs, source, contract, gds, directory, frequencies)
-        argv = em_solver.command_argv(command_line)
-        snp = external_info['touchstone']
-        contract = external_info['ports']
+        profile_line, argv, solver_info = _profile_command(solver, config, inputs, source, contract, gds, directory)
+        snp = solver_info['touchstone']
+        contract = solver_info['ports']
         settings['frequencies_hz'] = frequencies
     connectivity = None
     if (geometry.get('metrics') or {}).get('assembly'):
@@ -911,8 +1007,7 @@ def prepare_job(source, geometry, config, run_dir):
         connectivity = magconn.gds_spec(geometry, mapping, config.get('conductor_stack'),
                                         (geometry.get('metrics') or {}).get('shared_conductors'),
                                         proc=(inputs.get('process_file') or {}).get('path'))
-    if solver == 'emx':
-        command_line = em_solver.shell_line(argv)
+    command_line = em_solver.shell_line(argv) if solver == 'emx' or config.get('draw_only') else profile_line
     job = dict(schema='tfgen.emx.job.v1', status='prepared', created_utc=_utc(), source=source, connectivity_spec=connectivity,
                 run_dir=str(directory), inputs=inputs, geometry_sha256=hashlib.sha256(json.dumps(geometry, sort_keys=True).encode('utf-8')).hexdigest(),
                 ports=contract, frequencies_hz=frequencies, stream_argv=stream, emx_argv=argv,
@@ -920,62 +1015,59 @@ def prepare_job(source, geometry, config, run_dir):
                 config_provenance=dict(path=config.get('config_file'), source=config.get('config_source'), sha256=config.get('config_sha256')),
                 process_qualification=config.get('process_qualification', 'unverified process accuracy'),
                 warnings=list(config.get('warnings', [])), stages=[])
-    # Run record (external solver / server submission): which solver, its full command line, how it is executed.
-    job.update(solver=solver, command_line=command_line, execution=_execution(run, config, command_line))
-    if solver == 'external':
+    # Run record: which solver, its full command line, how it is executed.
+    tool_sources = dict(config.get('tool_sources') or {})
+    if solver != 'emx':
+        item = em_solver.profile(solver)
+        tool_sources[item.tech_input] = '{} setting / {}'.format(solver, item.environment[item.tech_input])
+    job.update(solver=solver, command_line=command_line, execution=_execution(run, config), tool_sources=tool_sources,
+               layer_map_info=dict(path=inputs['layer_map']['path'], source=config.get('layer_map_source') or 'given',
+                                   candidates=map_candidates, searched=list(config.get('layer_map_searched') or [])))
+    if solver != 'emx' and not config.get('draw_only'):
         job.pop('emx_argv', None)
-        job.update(solver_argv=argv, external=external_info['record'])
-        job['warnings'].extend(external_info['warnings'])
-        job['outputs'].update(touchstone=external_info['touchstone'])
+        job.update({'solver_argv': argv, solver: solver_info['record']})
+        job['warnings'].extend(solver_info['warnings'])
+        job['outputs'].update(touchstone=solver_info['touchstone'])
     note = em_solver.parallel_warning(settings.get('parallel'), run)
     if note:
         job['warnings'].append(note)
     return job
 
 
-def _execution(run, config, command_line):
-    """How the solver command runs: locally, or through the user's submission command (run.sh in the job directory;
-    the submission command waits until the server job has finished)."""
+def _execution(run, config):
+    """How the solver command runs: locally, or through a submission program (run.sh in the job directory; the program
+    waits until the server job has finished)."""
     if run['mode'] == 'local':
         return dict(mode='local')
-    exe = config.get('submit_executable') or None
-    return dict(run, submit_executable=exe or em_solver.submit_program(run), submit_argv=em_solver.submit_argv(run, exe),
-                submit_command=em_solver.submit_line(run, exe), script='run.sh', log='run.log')
+    submission = em_solver.submissions()[run['mode']]
+    prefix = submission.prefix
+    exe = config.get(prefix + '_executable') or submission.program_name
+    log = LOG_DIR + '/solver.log'
+    return dict(run, **{prefix + '_executable': exe or submission.program(run), prefix + '_argv': submission.argv(run, exe, log=log),
+                        prefix + '_command': submission.line(run, exe, log=log), 'script': 'run.sh', 'log': log})
 
 
-def _external_command(config, settings, inputs, source, contract, gds, directory, frequencies):
-    ew = em_solver.resolve_external(config)
-    ports, included = em_solver.external_ports(contract, ew['include_grounds'])
+def _profile_command(solver, config, inputs, source, contract, gds, directory):
+    profile = em_solver.profile(solver)
+    own = profile.resolve(config)
+    ports, included = em_solver.solver_ports(contract, own['include_grounds'])
     contract = dict(contract, included=included)
-    run = em_solver.resolve_run(config)
-    warnings = []
-    executable = config.get('external_executable')
-    if executable:
-        executable = _file(executable, 'external solver executable', executable=True)
-        inputs['external_executable'] = dict(path=executable, sha256=_hash(executable))
-    elif 'exe' not in ew['placeholders']:
-        executable = ''      # the command template names its program itself
-    elif run['mode'] == 'local':
-        raise ValueError('External solver executable is unavailable: set FLUX_EXTERNAL_SOLVER, put it on PATH or fill it in the settings.')
-    else:
-        executable = config.get('external_program') or ''
-        if not executable:
-            raise ValueError('The command template uses {exe}: fill "Solver executable" or set FLUX_EXTERNAL_SOLVER.')
-        warnings.append('{} was not found here; run.sh calls "{}" and the server environment must provide it.'.format(ew['label'], executable))
-    if ew['tech_file'] and os.path.isfile(ew['tech_file']):
-        inputs['external_tech_file'] = dict(path=ew['tech_file'], sha256=_hash(ew['tech_file']))
-    if not ew['include_grounds'] and contract['grounds']:
-        warnings.append('Ground pins are defined as ports but not in the output (include list), as in EMX.')
-    elif contract['grounds']:
-        warnings.append('Ground pins are in the output (all ports), so the S file has {} ports; L/Q use the signal ports with the '
-                        'ground ports as further ports.'.format(len(included)))
+    executable, local_file, note = profile.executable(own, config, em_solver.resolve_run(config)['mode'])
+    warnings = [note] if note else []
+    if local_file:
+        executable = _file(executable, solver + ' executable', executable=True)
+        inputs[solver + '_executable'] = dict(path=executable, sha256=_hash(executable))
+    if own['tech_file'] and os.path.isfile(own['tech_file']):
+        inputs[profile.tech_input] = dict(path=own['tech_file'], sha256=_hash(own['tech_file']))
+    if contract['grounds']:
+        warnings.append(profile.ground_note(own['include_grounds'], len(included)))
     top = source['cell']
-    line = em_solver.build_external_command(ew, executable, Path(gds).name, top, top, ports, included, directory)
+    line, argv = profile.command(own, executable, Path(gds).name, top, top, ports, included, directory)
     snp = str(directory / '{}.s{}p'.format(top, len(included)))
-    record = dict(settings={k: v for k, v in ew.items() if k != 'frequencies_hz'}, ports=ports, included=included, sparam=top,
-                  work_dir=str(directory), corners=ew['corners'], temperatures_c=ew['temperatures_c'],
-                  result_pattern=ew['result_pattern'], label=ew['label'])
-    return line, dict(touchstone=snp, ports=contract, record=record, warnings=warnings)
+    record = dict(settings={k: v for k, v in own.items() if k != 'frequencies_hz'}, ports=ports, included=included, sparam=top,
+                  work_dir=str(directory), corners=own['corners'], temperatures_c=own['temperatures_c'])
+    record.update(profile.record_extras(own))
+    return line, argv, dict(touchstone=snp, ports=contract, record=record, warnings=warnings)
 
 
 def _real8(data):
@@ -1165,6 +1257,7 @@ def _create_run(job, runtime):
     # A task-local include delegates resolution to the exact invoking mapping.
     _write_native_input(directory / 'cds.lib', 'INCLUDE ' + json.dumps(job['source']['cds_lib']) + '\n', runtime)
     _write(job)
+    jobfiles.make_dir(directory, LOG_DIR, 0o755, owner='dir')           # every console / tool log of this run goes here
 
 
 def _native_can_access(path, user, mode):
@@ -1181,8 +1274,10 @@ def _native_can_access(path, user, mode):
     return checked.returncode == 0
 
 
-def _native_command(argv, runtime):
-    """The shared entry of every native EMX child (hints, probes, stages): refuses an unconfirmed identity."""
+def _native_command(argv, runtime, queue=True, resource='emx'):
+    """The shared entry of every native EMX child (hints, probes, stages): refuses an unconfirmed identity.  With
+    ``queue`` (stages) the command goes behind the command wrapper (command_hook) with the ``{resource}``
+    name ``resource``; probes and tool-path hints pass ``queue=False``."""
     _require_native_identity(runtime)
     # Restore exact native unset/empty/value states before the child-only setup.
     environment = runtime_config.native_environment(dict(os.environ), runtime.get('environment', {}))
@@ -1190,14 +1285,15 @@ def _native_command(argv, runtime):
         if key.startswith('CDS_MPS_') or key.startswith('TFGEN_ORIGINAL_'):
             del environment[key]
     environment.update(LANG='C', LC_ALL='C')
-    wrapper = ('TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_VALUE="${CDS_LIC_FILE-}"; '
+    import command_hook
+    command_hook.mark_environment(environment, resource if queue else None)
+    wrapper = (command_hook.MARK_SHELL +
+               'TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_VALUE="${CDS_LIC_FILE-}"; '
                'TFGEN_LM_SET="${LM_LICENSE_FILE+x}"; TFGEN_LM_VALUE="${LM_LICENSE_FILE-}"; '
                'if [ -n "$1" ]; then . "$1" || exit $?; fi; '
                'if [ -n "$2" ]; then export PATH="$2${PATH:+:$PATH}"; fi; shift 2; '
-               'if [ "$TFGEN_CDS_SET" = x ]; then export CDS_LIC_FILE'
-               '="$TFGEN_CDS_VALUE"; fi; '
-               'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE'
-               '="$TFGEN_LM_VALUE"; fi; '
+               'if [ "$TFGEN_CDS_SET" = x ]; then export CDS_LIC_FILE="$TFGEN_CDS_VALUE"; fi; '
+               'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE="$TFGEN_LM_VALUE"; fi; '
                'export LANG=C LC_ALL=C; umask 022; exec "$@"')
     command = ['/bin/bash', '-c', wrapper, 'flux-emx-child', runtime.get('env_file') or '', ':'.join(runtime.get('helper_dirs', []))] + list(argv)
     if os.geteuid() == 0 and not runtime_config._is_root_account(runtime['user']):
@@ -1205,6 +1301,8 @@ def _native_command(argv, runtime):
         if not runuser:
             raise ValueError('The existing runuser utility is required for root automation.')
         command = [runuser, '-u', runtime['user'], '--'] + command
+    if queue:
+        command = command_hook.wrap_argv(command, resource)
     return command, environment
 
 
@@ -1383,16 +1481,58 @@ def _cleanup_group(child, grace_seconds=1.0, kill_seconds=2.0):
     return evidence
 
 
+OBSERVERS = {}            # run_dir -> run_log.RunLog (set by Campaign; never part of a job record)
+
+
+def _candidate_of(job):
+    return Path(str(job.get('run_dir') or '')).name or None
+
+
+def _observe(job, method, *args, **kwargs):
+    """Tell the run log (if one is registered for this run directory); logging never changes the run."""
+    target = OBSERVERS.get(str(job.get('run_dir')))
+    if target is None:
+        return
+    try:
+        getattr(target, method)(*args, **kwargs)
+    except Exception as exc:          # a log problem must not stop an extraction
+        LOG.warning('run log %s failed: %s', method, exc)
+
+
+class _NullPhase:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _phase(job, name, detail=None):
+    target = OBSERVERS.get(str(job.get('run_dir')))
+    return target.phase(name, _candidate_of(job), detail) if target is not None else _NullPhase()
+
+
+def stage_log_name(stage):
+    """Run-directory-relative console log of a stage: ``logs/solver.log`` for the solver and its submission, else
+    ``logs/<stage>-console.log`` (the strmout run is ``logs/stream-console.log``; strmout's own log is ``logs/stream.log``)."""
+    return '{}/{}'.format(LOG_DIR, 'solver.log' if stage in em_solver.stages() else stage + '-console.log')
+
+
 def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=None):
     _check_inputs(job)
-    command, environment = _native_command(argv, runtime)
+    import command_hook
+    resource = command_hook.resource_of(stage)
+    command, environment = _native_command(argv, runtime, queue=resource is not None, resource=resource)
     record = dict(stage=stage, argv=list(argv), cwd=job['run_dir'], started_utc=_utc(), status='running')
     job['stages'].append(record)
+    _observe(job, 'stage_begin', stage, _candidate_of(job), ' '.join(shlex.quote(str(a)) for a in argv)[:600])
     if cancel_event is not None and cancel_event.is_set():
         record.update(status='cancelled', exit_code=None, finished_utc=_utc(), seconds=0)
         _write(job)
+        _observe(job, 'stage_end', stage, _candidate_of(job), 'cancelled', None, 0, None)
         raise RuntimeError('EMX {} cancelled before process launch.'.format(stage))
-    log = Path(job['run_dir']) / (log_name or stage + '-console.log')
+    log = Path(job['run_dir']) / (log_name or stage_log_name(stage))
+    jobfiles.make_dir(job['run_dir'], LOG_DIR, 0o755, owner='dir')
     log_fd = jobfiles.create(log.parent, log.name, 0o644, owner='dir')
     with os.fdopen(log_fd, 'w', encoding='utf-8') as output:
         try:
@@ -1400,6 +1540,7 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
         except OSError as exc:
             record.update(status='launch_failed', exit_code=None, finished_utc=_utc(), seconds=0, log=str(log), error=str(exc))
             _write(job)
+            _observe(job, 'stage_end', stage, _candidate_of(job), 'launch_failed', None, 0, str(log), str(exc))
             raise RuntimeError('EMX {} could not launch {}: {}. See {}.'.format(stage, argv[0], exc, log)) from exc
         started = time.monotonic()
         record.update(pid=child.pid, process_group=child.pid, log=str(log))
@@ -1442,12 +1583,16 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
             if cleanup_error:
                 record['error'] = cleanup_error
             _write(job)
+            _observe(job, 'stage_end', stage, _candidate_of(job), record['status'], child.returncode, record['seconds'], str(log),
+                     record.get('error'))
     if cleanup_error:
         raise RuntimeError('EMX {} cleanup_failed: {}. See {}.'.format(stage, cleanup_error, log)) from caught
     if caught is not None:
         raise caught
     if stopped or child.returncode:
-        advice = (' The run exceeded its {:g} s time limit: raise Timeout in EMX Settings.'.format(timeout)
+        if not stopped:
+            command_hook.check_started(resource, child.returncode, jobfiles.read_text(log.parent, log.name))
+        advice = (' The run exceeded its {:g} s time limit: raise "Stop a simulation after" in EM settings (Jobs).'.format(timeout)
                   if record['status'] == 'timed_out' and timeout else '')
         raise RuntimeError('EMX {} {}; exit {}.{} See {}.'.format(stage, record['status'], child.returncode, advice, log))
     return record
@@ -1491,7 +1636,7 @@ def _probe_source(job, runtime, cancel_event=None):
     attempt = 0
     while True:
         stage = 'source' if attempt == 0 else 'source-retry{}'.format(attempt)
-        argv = [runtime['virtuoso'], '-ocean', '-nograph', '-nocdsinit', '-restore', str(script), '-log', str(directory / (stage + '-ocean.log'))]
+        argv = [runtime['virtuoso'], '-ocean', '-nograph', '-nocdsinit', '-restore', str(script), '-log', str(directory / LOG_DIR / (stage + '-ocean.log'))]
         try:
             _run_stage(job, stage, argv, runtime, SOURCE_STAGE_TIMEOUT, cancel_event)
             break
@@ -1511,7 +1656,7 @@ def _probe_source(job, runtime, cancel_event=None):
                 attempt += 1
                 continue
             raise RuntimeError('{} Last source marker: {}.'.format(exc, last)) from exc
-    if not records.is_file() or 'FLUX_EMX_SOURCE_SUCCESS' not in jobfiles.read_text(directory, stage + '-console.log'):
+    if not records.is_file() or 'FLUX_EMX_SOURCE_SUCCESS' not in jobfiles.read_text(directory, stage_log_name(stage)):
         raise ValueError('Native EMX source pin verification did not create its record.')
     native = []
     for line in jobfiles.read_text(records.parent, records.name).splitlines():
@@ -1541,87 +1686,74 @@ def export_layout(job, runtime, cancel_event=None):
     if job.get('status') != 'prepared':
         raise ValueError('Only a prepared EMX job may export a new layout.')
     _check_inputs(job)
-    _create_run(job, runtime)
-    try:
-        _probe_source(job, runtime, cancel_event)
-        _run_stage(job, 'stream', job['stream_argv'], runtime, 120, cancel_event)
-        job['gds_audit'] = audit_gds(job['outputs']['gds'], job['ports'], job['source']['cell'])
-        if job.get('connectivity_spec'):
-            import magconn
-            report = magconn.check_gds(job['outputs']['gds'], job['connectivity_spec'], top=job['source']['cell'],
-                                       process_file=(job['inputs'].get('process_file') or {}).get('path'))
-            job['gds_audit']['connectivity'] = report
-            if not report['ok']:
-                raise ValueError('Streamed GDS connectivity (%s): %s' % (report['method'], '; '.join(report['problems'][:4])))
-        job['status'] = 'exported'
-    except Exception as exc:
-        job.update(status='export_failed', error=str(exc))
-        _write(job)
-        raise
+    with _phase(job, 'export', 'source check, strmout to GDS, GDS audit; run dir {}'.format(job['run_dir'])):
+        _create_run(job, runtime)
+        try:
+            _probe_source(job, runtime, cancel_event)
+            _run_stage(job, 'stream', job['stream_argv'], runtime, 120, cancel_event)
+            with _phase(job, 'gds-audit', job['outputs']['gds']):
+                job['gds_audit'] = audit_gds(job['outputs']['gds'], job['ports'], job['source']['cell'])
+                if job.get('connectivity_spec'):
+                    import magconn
+                    report = magconn.check_gds(job['outputs']['gds'], job['connectivity_spec'], top=job['source']['cell'],
+                                               process_file=(job['inputs'].get('process_file') or {}).get('path'))
+                    job['gds_audit']['connectivity'] = report
+                    if not report['ok']:
+                        raise ValueError('Streamed GDS connectivity (%s): %s' % (report['method'], '; '.join(report['problems'][:4])))
+            job['status'] = 'exported'
+        except Exception as exc:
+            job.update(status='export_failed', error=str(exc))
+            _write(job)
+            raise
     _write(job)
     return job
 
 
-def read_touchstone(path, port_count, frequencies=None):
-    """Read finite classic Touchstone S RI/MA/DB with exact complete records."""
-    option, values, tokens = None, [], []
-    for line in jobfiles.read_text_file(path, 'ascii').splitlines():
+def _frequency_tokens(text, port_count):
+    """The printed frequency token of every record of a classic Touchstone text (first token of each record)."""
+    tokens = []
+    for line in text.splitlines():
         line = line.split('!', 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith('#'):
-            if option is not None:
-                raise ValueError('Touchstone options changed inside the result.')
-            option = line[1:].upper().split()
-            continue
-        if line.startswith('['):
-            raise ValueError('This EMX adapter requires classic Touchstone output, not an unparsed v2 matrix.')
+        if line and not line.startswith('#') and not line.startswith('['):
+            tokens.extend(line.split())
+    return tokens[::1 + 2 * port_count * port_count]
+
+
+def read_touchstone(path, port_count, frequencies=None):
+    """Read finite classic Touchstone S RI/MA/DB with exact complete records.
+
+    The format checks and the per-value arithmetic are the vendored ``touchstone.read(strict=True)``.  What stays here: the symlink-safe file read (``jobfiles.read_text_file``) and the exact
+    requested-frequency matching by the printed precision of each token (Decimal), with its EMX messages."""
+    from _vendor.vco_shared import touchstone          # needs numpy: imported where Touchstone is read / written
+    text = jobfiles.read_text_file(path, 'ascii')
+    tokens = _frequency_tokens(text, port_count)
+    option = [line.split('!', 1)[0].strip()[1:].upper().split() for line in text.splitlines()
+              if line.split('!', 1)[0].strip().startswith('#')]
+    scale = {'HZ': 1, 'KHZ': 1e3, 'MHZ': 1e6, 'GHZ': 1e9}.get(option[0][0] if option and option[0] else None)
+    own = None
+    if frequencies is not None and scale is not None:
+        # Flux's rule: with requested frequencies the file order is not checked (the matching below decides), but
+        # the vendored reader checks "strictly increasing" unless it is given frequencies; pass the file's own printed
+        # frequencies (what Flux reports as frequency_hz) so only the format and value checks apply here.
         try:
-            numbers = [float(value.replace('D', 'E').replace('d', 'e')) for value in line.split()]
-        except ValueError as exc:
-            raise ValueError('Invalid numeric Touchstone output.') from exc
-        if any(not math.isfinite(value) for value in numbers):
-            raise ValueError('Non-finite Touchstone output.')
-        values.extend(numbers)
-        tokens.extend(line.split())
-    if not option or len(option) < 5 or option[1] != 'S' or option[2] not in ('RI', 'MA', 'DB') or option[3] != 'R':
-        raise ValueError('Touchstone must declare S RI/MA/DB and a real reference impedance.')
-    scales = {'HZ': 1, 'KHZ': 1e3, 'MHZ': 1e6, 'GHZ': 1e9}
-    if option[0] not in scales:
-        raise ValueError('Unsupported Touchstone frequency unit.')
-    impedance = float(option[4])
-    if not math.isfinite(impedance) or impedance <= 0:
-        raise ValueError('Touchstone reference impedance must be positive.')
-    count = 1 + 2 * port_count * port_count
-    if not values or len(values) % count:
-        raise ValueError('Touchstone is empty/header-only or has incomplete network records.')
+            own = [float(token.replace('D', 'E').replace('d', 'e')) * scale for token in tokens]
+        except ValueError:
+            own = None                       # the reader reports the invalid number
+    network = touchstone.read(str(path), ports=port_count, strict=True, frequencies=own)
+    decimal_scale = Decimal(str(scale))
     rows = []
-    decimal_scale = Decimal(str(scales[option[0]]))
-    for start in range(0, len(values), count):
-        frequency = values[start] * scales[option[0]]
-        token = tokens[start]
+    for index, token in enumerate(tokens):
+        frequency = float(network.freq_hz[index])
         try:
             printed = Decimal(token.replace('D', 'E').replace('d', 'e'))
             decimal_frequency = printed * decimal_scale
             resolution = Decimal(1).scaleb(printed.as_tuple().exponent) * decimal_scale
         except (InvalidOperation, ValueError, OverflowError) as exc:
             raise ValueError('Invalid Touchstone frequency precision.') from exc
-        flattened = []
-        for index in range(start + 1, start + count, 2):
-            a, b = values[index:index + 2]
-            if option[2] == 'RI':
-                flattened.append(complex(a, b))
-            else:
-                magnitude = 10 ** (a / 20) if option[2] == 'DB' else a
-                flattened.append(magnitude * complex(math.cos(math.radians(b)), math.sin(math.radians(b))))
-        # Classic two-port output alone has the historical column-major order.
-        matrix = [[flattened[j * port_count + i] if port_count == 2 else flattened[i * port_count + j]
-                   for j in range(port_count)] for i in range(port_count)]
-        if frequency < 0:
-            raise ValueError('Touchstone frequencies must not be negative.')
         rows.append(dict(frequency_hz=frequency, reported_frequency_hz=frequency,
                          frequency_token=token, frequency_resolution_hz=float(resolution),
-                         _decimal_frequency=decimal_frequency, _decimal_resolution=resolution, s=matrix))
+                         _decimal_frequency=decimal_frequency, _decimal_resolution=resolution,
+                         s=network.s[index].tolist()))
     if frequencies is not None:
         if len(rows) != len(frequencies):
             raise ValueError('EMX did not return every exact requested frequency: point count differs.')
@@ -1637,11 +1769,9 @@ def read_touchstone(path, port_count, frequencies=None):
             used.add(matches[0])
             row['requested_frequency_hz'] = float(frequencies[index])
             row['frequency_hz'] = float(frequencies[index])
-    elif any(rows[i]['frequency_hz'] <= rows[i-1]['frequency_hz'] for i in range(1, len(rows))):
-        raise ValueError('Touchstone frequencies must be strictly increasing.')
     for row in rows:
         del row['_decimal_frequency'], row['_decimal_resolution']
-    return dict(reference_ohms=impedance, port_count=port_count, rows=rows)
+    return dict(reference_ohms=network.z0, port_count=port_count, rows=rows)
 
 
 def _inverse(matrix):
@@ -1760,51 +1890,57 @@ def summarize_network(network, ports, metric_specs=None):
 
 
 def _port_count(job):
-    """Ports of the Touchstone: the excited ones (EMX: the signals; external: the include list, grounds included unless
+    """Ports of the Touchstone: the excited ones (EMX: the signals; a profile: its include list, grounds included unless
     switched off)."""
-    return len(job['ports']['included']) if job.get('solver') == 'external' else len(job['ports']['signals'])
+    return len(job['ports']['included']) if job.get('solver', 'emx') != 'emx' else len(job['ports']['signals'])
 
 
 def _launch_solver(job, runtime, cancel_event):
-    """Run the solver stage: EMX / the external solver locally, or run.sh through the user's submission command (a
-    managed child; that command returns when the server job ends, so it is neither backgrounded nor detached)."""
+    """Run the solver stage: locally, or run.sh through the submission program (a managed child; it returns when the
+    server job ends, so it is neither backgrounded nor detached)."""
     solver = job.get('solver', 'emx')
     execution = job.get('execution') or {}
+    mode = execution.get('mode', 'local')
     timeout = job['resources']['timeout_seconds']
-    if execution.get('mode') != 'server' and solver == 'emx':
+    if mode == 'local' and solver == 'emx':
         return _run_stage(job, 'emx', job['emx_argv'], runtime, timeout, cancel_event)
-    line = job['command_line'] if solver == 'external' else em_solver.shell_line(job['emx_argv'])
+    submission = None if mode == 'local' else em_solver.submissions().get(mode)
+    if mode != 'local' and submission is None:
+        raise ValueError('This job runs in mode {!r}, which is not available here.'.format(mode))
+    line = job['command_line'] if solver != 'emx' else em_solver.shell_line(job['emx_argv'])
     job['command_line'] = line
     jobfiles.replace(job['run_dir'], 'run.sh', em_solver.run_script_text(line), 0o755, owner='dir')
-    if execution.get('mode') == 'server':
-        return _run_stage(job, 'submit', execution['submit_argv'], runtime, timeout, cancel_event, log_name=execution.get('log', 'run.log'))
+    if submission is not None:
+        return _run_stage(job, submission.prefix, execution[submission.prefix + '_argv'], runtime, timeout, cancel_event,
+                          log_name=execution.get('log', LOG_DIR + '/solver.log'))
     return _run_stage(job, solver, ['/bin/bash', './run.sh'], runtime, timeout, cancel_event)
 
 
-def _import_external(job, count):
-    """Locate the external solver's Touchstones (result-file pattern), import every one, n = 0 is the primary."""
-    info = job['external']
-    label = info.get('label') or em_solver.DEFAULT_EXTERNAL_LABEL
+def _import_profile(job, count):
+    """Locate the solver's Touchstones (its result-file pattern), import every one, n = 0 is the primary."""
+    solver = job['solver']
+    info = job[solver]
+    label = em_solver.solver_label(solver, {solver: info.get('settings')})
     found = em_solver.locate_sparam(info['work_dir'], info['sparam'], count, info['corners'], info['temperatures_c'],
-                                    info.get('result_pattern') or em_solver.EXTERNAL_DEFAULTS['result_pattern'])
+                                    info.get('result_pattern') or em_solver.DEFAULT_RESULT_PATTERN, label)
     results, primary = [], None
     for item in found['results']:
         if item['ports'] != count:
-            raise ValueError('{} wrote {} ({} ports) but the job defines {} output ports.'.format(label, item['path'], item['ports'], count))
+            raise ValueError('{} wrote {} ({} ports) but the job defines {} excited ports.'.format(label, item['path'], item['ports'], count))
         network = read_touchstone(item['path'], count)
         entry = dict(item, frequencies_hz=[r['frequency_hz'] for r in network['rows']], sha256=_hash_job(item['path']))
         results.append(entry)
         if primary is None:
             primary = network
-    pattern = info.get('result_pattern') or ''
+    by_pattern = found['how'] in ('corner/temperature/n', 'pattern')
     expected = len(info['corners']) * len(info['temperatures_c'])
-    if found['how'] == 'pattern' and '{corner}' in pattern and '{temperature}' in pattern and len(results) < expected:
+    if found['how'] == 'corner/temperature/n' and len(results) < expected:
         job['warnings'].append('{} wrote {} of {} corner/temperature results; found: {}.'.format(
             label, len(results), expected, ', '.join('{} {:g}C n={}'.format(r['corner'], r['temperature_c'], r['n']) for r in results)))
-    if found['how'] != 'pattern':
+    if not by_pattern:
         job['warnings'].append('{} result found by fallback name match ({}): {}.'.format(label, found['how'], found['path']))
     job['outputs']['touchstone'] = found['path']
-    job['external_results'] = results
+    job[solver + '_results'] = results
     job['frequencies_hz'] = results[0]['frequencies_hz']
     grid = job['effective_settings'].get('frequencies_hz') or []
     if grid and [round(f) for f in grid] != [round(f) for f in job['frequencies_hz']]:
@@ -1828,18 +1964,23 @@ def run_job(job, runtime, cancel_event=None):
         _write(job)
         if solver == 'emx' and mode == 'local':
             _run_stage(job, 'version', [job['inputs']['emx_executable']['path'], '--version'], runtime, 30, cancel_event)
-            job['tool_version'] = jobfiles.read_text(job['run_dir'], 'version-console.log').strip()[:4096]
+            job['tool_version'] = jobfiles.read_text(job['run_dir'], stage_log_name('version')).strip()[:4096]
         else:
-            job['tool_version'] = 'not queried ({})'.format('submitted to a server' if mode == 'server' else solver)
+            note = solver if mode == 'local' else 'submitted ' + em_solver.submissions()[mode].where.strip()
+            job['tool_version'] = 'not queried ({})'.format(note)
         if solver == 'emx':
             job['command_line'] = em_solver.shell_line(job['emx_argv'])
-        _launch_solver(job, runtime, cancel_event)
+        with _phase(job, 'solve', job.get('command_line')):
+            _launch_solver(job, runtime, cancel_event)
         count = _port_count(job)
-        if solver == 'external':
-            network = _import_external(job, count)
-        else:
-            network = read_touchstone(job['outputs']['touchstone'], count, job['frequencies_hz'])
-        summary = summarize_network(network, job['ports'], job.get('metric_specs'))
+        with _phase(job, 'import', job['outputs']['touchstone']):
+            if solver != 'emx':
+                network = _import_profile(job, count)
+            else:
+                network = read_touchstone(job['outputs']['touchstone'], count, job['frequencies_hz'])
+            _observe(job, 'path', 'touchstone result', job['outputs']['touchstone'], None, _candidate_of(job))
+        with _phase(job, 'validate', 'S-parameter summary (L/Q/k)'):
+            summary = summarize_network(network, job['ports'], job.get('metric_specs'))
         skipped = [row['frequency_hz'] for row in summary['samples'] if row.get('skipped')]
         if skipped:
             job['warnings'].append('Open-circuit Z is singular at %s Hz; those points have no L/Q (the SNP is complete).'
@@ -1869,21 +2010,17 @@ def _rename_in_directory(source, target):
 
 
 def write_touchstone(path, network, comment):
-    """Write a classic RI Touchstone with the exact frequencies of its input rows."""
-    count = network['port_count']
+    """Write a classic RI Touchstone with the exact frequencies of its input rows.  The text is the vendored
+    ``touchstone.format_lines`` (byte-identical to Flux's former writer); the file is still created exclusively and
+    owned by the directory owner (``jobfiles.create``), which ``touchstone.write`` does not do."""
+    import numpy as np
+    from _vendor.vco_shared import touchstone
     path = Path(path)
+    freq = [row['frequency_hz'] for row in network['rows']]
+    s = np.array([row['s'] for row in network['rows']], dtype=complex).reshape(len(freq), network['port_count'],
+                                                                                network['port_count'])
     with os.fdopen(jobfiles.create(path.parent, path.name, 0o644, owner='dir'), 'w', encoding='ascii') as stream:
-        stream.write('! %s\n' % comment)
-        stream.write('# Hz S RI R %.17g\n' % network['reference_ohms'])
-        for row in network['rows']:
-            prefix = '%.17g' % row['frequency_hz']
-            matrix = list(zip(*row['s'])) if count == 2 else row['s']
-            lines = [[value for values in matrix for value in values]] if count <= 2 else matrix
-            for values in lines:
-                for start in range(0, len(values), 4):
-                    print(prefix, *('%.17g %.17g' % (value.real, value.imag)
-                                    for value in values[start:start + 4]), file=stream)
-                    prefix = ''
+        stream.writelines(touchstone.format_lines(freq, s, network['reference_ohms'], comment))
 
 
 def _frequency_segment(job, frequencies, directory):
@@ -1905,7 +2042,7 @@ def run_frequency_segments(job, runtime, batch_size, before_solve=None):
     if type(batch_size) is not int or batch_size < 2:
         raise ValueError('EMX frequency batches require at least two points per batch.')
     if job.get('solver', 'emx') != 'emx':
-        raise ValueError('Frequency batching is EMX only; the external solver sweeps its own frequencies.')
+        raise ValueError('Frequency batching is EMX only; {} sweeps its own frequencies.'.format(em_solver.solver_label(job['solver'])))
     frequencies = job['frequencies_hz']
     if len(frequencies) <= batch_size:
         if job.get('status') == 'prepared':
@@ -1939,7 +2076,7 @@ def run_frequency_segments(job, runtime, batch_size, before_solve=None):
             impedance = native['reference_ohms']
             rows.extend(native['rows'])
             job['tool_version'] = segment['tool_version']
-            stage = next(s for s in segment['stages'] if s['stage'] in ('emx', 'submit'))
+            stage = next(s for s in segment['stages'] if s['stage'] in em_solver.stages())
             job['frequency_segments'].append(dict(job=str(directory / 'job.json'), frequencies_hz=subset,
                                                   argv=segment['emx_argv'], outputs=segment['outputs'],
                                                   output_sha256=segment['output_sha256'], seconds=stage['seconds'],

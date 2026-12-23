@@ -1,5 +1,6 @@
 """Real application construction on a private display, without EDA processes."""
 import os
+from pathlib import Path
 import tempfile
 import tkinter as tk
 import unittest
@@ -11,7 +12,9 @@ class ThemeSmoke(unittest.TestCase):
     def test_flux_window_uses_theme_and_starts_offline(self):
         from app import TransformerApp
         root = tk.Tk()
-        with patch('backend.load_context', side_effect=AssertionError('no native discovery on first launch')):
+        # the library this machine used last is not part of the test: no automatic load at start
+        with patch('backend.load_context', side_effect=AssertionError('no native discovery on first launch')), \
+                patch.object(TransformerApp, 'startup_library', lambda self: None):
             app = TransformerApp(root)
             root.update()
             self.assertEqual(root._fw_accent, fw.accent('flux'))
@@ -26,6 +29,7 @@ class ThemeSmoke(unittest.TestCase):
             dialogs[0].destroy()
             app.destroy()
 
+    @unittest.skipUnless((Path(__file__).resolve().parents[1] / 'snpfit').is_dir(), 'SNPFit is not bundled here')
     def test_independent_snpfit_window_uses_theme(self):
         from snpfit.studio_gui import App
         root = tk.Tk()

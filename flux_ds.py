@@ -5,6 +5,8 @@ docs/FLUX_API.md sections 11.9 - 11.14.
 import copy
 import math
 
+import edition_data
+
 TAP_CAPABILITY_SCHEMA = 'flux.tap_capability.v1'
 EXTENT_SCHEMA = 'flux.extent.v1'
 LAYOUTS_SCHEMA = 'flux.feasible_layouts.v1'
@@ -66,13 +68,13 @@ def _rule_sized(base, structure, metals, tech_dict, factor, grid):
     return p
 
 
-# A secondary radial offset a structure bisects for its TAP stacks (min_offset): {structure: parameter}; structure
-# packs add theirs.
+# An offset parameter a structure bisects for its TAP stacks (min_offset): {structure: parameter}; structure packs add
+# theirs.
 OFFSET_PARAM = {}
 
 
 def min_offset(design, technology, hi=None, grid=None):
-    """Smallest ``coupling_gap`` (stacked secondary radial offset) at which ``design`` generates.
+    """Smallest offset parameter (OFFSET_PARAM) at which ``design`` generates.
 
     Upper-bound candidates: the design's own offset when it draws (the caller's verified value), then 0.25 .. 4 x the
     winding build; the first that draws is bisected down on the drawing grid against the largest failing value below
@@ -110,7 +112,7 @@ def min_offset(design, technology, hi=None, grid=None):
     own = flux_form.normalize_value(params.get(name), 'float')
     own_ok = False
     if isinstance(own, float) and math.isfinite(own) and own > 0 and own < 1e6:
-        # the caller's offset, as the digest reads it ("12.5" == 12.5): a candidate only when it draws
+        # the caller's offset, as the digest reads it ("6.005" == 6.005): a candidate only when it draws
         own = snap(own)
         own_ok = draws(own)[0]
         if own_ok:
@@ -170,7 +172,7 @@ def tap_capability(technology=None, structures=None, design=None, offsets=True):
     """Which centre TAPs each structure can draw on a technology, decided by generating probe designs.
 
     Probes per structure and TAP case (CT; PCT, SCT, PCT+SCT): the structure defaults with PGS / ring off, each of
-    its switch candidates (e.g. the stacked secondary offset by a fraction of its build), and the same sized up to
+    its switch candidates (e.g. an offset by a fraction of a winding build), and the same sized up to
     1.5 / 2 / 3 x the PDK minimum width / spacing of the metals in use (from the technology rules), on each registry
     layer set of the stack and on the library default metals; ``tap_lead`` auto.  The first probe that generates
     makes the case ``capable: true`` (``probe``: parameters, metals, registry layer-set index).  When every probe
@@ -179,7 +181,7 @@ def tap_capability(technology=None, structures=None, design=None, offsets=True):
     the structure defaults (else ``condition``).  ``design`` (a Flux design of one structure): that design is
     generated with each TAP case switched on (``design_check`` {ok, codes}; ok makes the case capable).  Without
     ``technology`` the nominal stack is used and the result says ``nominal: true``.  ``offsets`` (default true): the
-    stacked cases add ``min_offset`` (bisection per layer set; the slow part, about 20 s on the reference stack).
+    structures with an offset parameter add ``min_offset`` (bisection per layer set; the slow part, about 20 s on a nine-metal stack).
     """
     import flux_api
     import passive_registry as reg
@@ -208,8 +210,7 @@ def tap_capability(technology=None, structures=None, design=None, offsets=True):
             reason = 'not_in_passive_registry' if structure in models else 'unknown_structure'
             out['structures'][structure] = dict(supported=False, reason=reason, message=(
                 'Structure %s has no passive-registry data (layer sets, size model); TAP capability is not probed.'
-                % structure if structure in models else
-                'Structure %s is not registered (unknown id, or its structure pack is not loaded).' % structure))
+                % structure))
             continue
         data = reg.STRUCTURE_DATA[structure]
         cls = reg.structure_class(structure)
@@ -264,7 +265,8 @@ def tap_capability(technology=None, structures=None, design=None, offsets=True):
             if found is None:
                 item['reason'] = 'no_feasible_probe_found'
             if structure in OFFSET_PARAM and design is None and offsets:
-                # smallest secondary offset per registry layer set, on the structure defaults
+                # smallest offset per registry layer set, on the structure defaults (the probe's own value is not a
+                # lower bound)
                 offsets = {}
                 for set_index, layers in layer_sets:
                     if set_index is None:
@@ -312,8 +314,14 @@ def _tech_name(tech):
 # ---------------------------------------------------------------------------------------------------------------------
 # Compat: from which Flux commit a structure / feature exists, contract sections, em_dep version.
 
-# Public edition: the first commits of the development history are not published (since = null).
-REFERENCE = None
+# The commit a record dates from belongs to one development history: it comes from edition_data.json when present
+# (``since`` is null without it).  ``reference`` is the Flux commit the layout chain is pinned at.
+_HISTORY = edition_data.get('compat_history') or {}
+REFERENCE = _HISTORY.get('reference')
+
+
+def _since(key):
+    return (_HISTORY.get('since') or {}).get(key)
 
 
 def _rec(commit, marker, path, contract, note=''):
@@ -321,22 +329,26 @@ def _rec(commit, marker, path, contract, note=''):
 
 
 STRUCTURE_COMPAT = {
-    'differential_inductor': _rec(None, "'differential_inductor'", 'structures.py', 'passive class inductor'),
+    'differential_inductor': _rec(_since('differential_inductor'), "'differential_inductor'", 'structures.py', 'passive class inductor'),
 }
 # Records of pack structures and their layouts are added by the structure packs.
 LAYOUT_COMPAT = {}
 FEATURES = {
-    'passive_registry': _rec(None, 'STRUCTURE_DATA = {', 'passive_registry.py', 'passive classes, structure switch'),
-    'tap_lead': _rec(None, '_TAP_LEAD = ', 'structures.py', 'structure pack docs'),
-    'tap_lead_lateral': _rec(None, "'lateral'", 'structures.py', 'structure pack docs'),
-    'tap_lead_end': _rec(None, '_TAP_LEAD_END', 'structures.py', 'TAP lead end'),
+    'passive_registry': _rec(_since('passive_registry'), 'STRUCTURE_DATA = {', 'passive_registry.py', 'passive classes, structure switch'),
+    'tap_lead': _rec(_since('tap_lead'), '_TAP_LEAD = ', 'structures.py', 'structure pack docs'),
+    'tap_lead_lateral': _rec(_since('tap_lead_lateral'), "'lateral'", 'structures.py', 'structure pack docs'),
+    'tap_lead_end': _rec(_since('tap_lead_end'), '_TAP_LEAD_END', 'structures.py', 'TAP lead end'),
+    'em_dep_v6': _rec(_since('em_dep_v6'), 'EM_DEP_VERSION = 6', 'interface_v1.py', 'em_dep v6'),
     'external_ui_api': _rec(None, 'def form_rules', 'flux_api.py', 'docs/FLUX_API.md 11',
                             'version, sketch, form rules, semantics'),
     'ground_port': _rec(None, "GROUND_PORT = 'GND'", 'passive_registry.py', 'docs/FLUX_API.md 11.8',
                         'registry GND port, switch layout= / PGS-ring overrides'),
 }
+if not _since('em_dep_v6'):           # a record about the interface-file writer of one history only
+    del FEATURES['em_dep_v6']
 # whether each record is in the layout chain's pin (data; the test re-derives it with git merge-base)
-IN_REFERENCE = {None: False}
+IN_REFERENCE = dict(_HISTORY.get('in_reference') or {})
+IN_REFERENCE[None] = False
 
 
 def _with_reference(record):
@@ -349,18 +361,16 @@ def compat():
     """Per structure, port layout and feature: ``since`` (first master commit with it; null = this branch only),
     ``contract`` section, ``in_reference`` (present in the layout chain's pinned commit ``reference``) and the
     em_dep version of this Flux."""
-    import backend
     import flux_api
     import passive_registry as reg
-    backend.models()                 # structure packs register their registry data on first use
     out = dict(schema='flux.compat.v1', reference=REFERENCE, em_dep_version=flux_api.em_dep_version(),
-               em_dep_version_in_reference=None, structures={},
+               em_dep_version_in_reference=6 if REFERENCE else None, structures={},
                features={k: _with_reference(v) for k, v in FEATURES.items()},
                rule='a structure / layout can be drawn by the layout chain at reference when in_reference is true '
-                    'for it (and for the features the design uses: tap_lead_end, the stacked lead role, ...); the '
+                    'for it (and for the features the design uses: tap_lead_end, a lead metal role, ...); the '
                     'em_dep hash of a magnet must use em_dep_version_in_reference')
     for structure in sorted(reg.STRUCTURE_DATA):
-        # a structure registered by a structure pack this table does not know: no history record
+        # a structure of a pack this table does not know has no history record
         record = STRUCTURE_COMPAT.get(structure) or _rec(None, None, None, 'structure pack', 'registered at run time')
         out['structures'][structure] = _with_reference(record)
         out['structures'][structure]['layouts'] = {
@@ -373,9 +383,8 @@ def compat():
 # Extent
 
 # Leg root below / above the body edge: the drawn leg end lies at most this far beyond body half width + leg_length
-# (same-side paired coplanar windings: the wider margin of their inner-lead channel).
+# (margin below); a structure with a deeper reach adds its own margin (hook ``leg_reach_margin``).
 LEG_ROOT_MARGIN_UM = 9.0
-PAIRED_CHANNEL_MARGIN_UM = 21.0
 # Declared tolerance of every side of coil_bounds / bounds against the drawn geometry (an estimate, not a guaranteed
 # bound for every structure and technology; generate() gives the exact box).
 EXTENT_UNCERTAINTY_UM = 20.0
@@ -395,7 +404,7 @@ def _routed_sides(model, values, taps):
     inductor (legs at the bottom); a pack structure answers with its hook ``routed_tap_sides``."""
     import structure_rules
     if not structure_rules.known(model):
-        return set()                       # a structure whose pack is not loaded: no exit side is known
+        return set()                       # a structure whose pack is not loaded has no exit side here
     rule = structure_rules.hook(model, 'routed_tap_sides')
     return set(rule(values, taps)) if rule else {'top'}
 
@@ -405,7 +414,7 @@ def extent(design, technology=None):
     ``bounds`` (everything drawn: legs, TAP leads, PGS, ring), for warning that a ring / PGS extent is below the
     coil.  Estimated from the parameters (passive_registry size model, leg_length, tap_lead / tap_lead_end,
     pgs_extent, ring_extent + ring_width); nothing is drawn.  ``uncertainty_um``: the declared accuracy of every
-    side (EXTENT_UNCERTAINTY_UM, the largest error measured over the test matrix).
+    side (EXTENT_UNCERTAINTY_UM).
     """
     import flux_api
     import flux_form
@@ -421,7 +430,7 @@ def extent(design, technology=None):
             return dict(schema=EXTENT_SCHEMA, ok=False, estimate=True, errors=[dict(
                 part='design', code='invalid_design', fields=['model'],
                 message='extent() estimates from the passive-registry size model; structure %s has none (a structure '
-                        'pack without registry data). Generate the design for its exact bounds.' % model)])
+                        'pack registered with API 1): generate the layout and read its bounds instead.' % model)])
         half = round(reg.extent_estimate(model, p), 6)
     except structures.PackRequired as exc:
         return dict(schema=EXTENT_SCHEMA, ok=False, estimate=True, errors=[exc.issue()])
@@ -519,7 +528,7 @@ ACTIVE_SIGNATURE_DRAFT = {
             'order: position along that side counted left -> right (bottom / top) or bottom -> top (left / right); '
             'any numbers (um or ranks), only their relative order on the same side matters}; main ports only; TAPs '
             'and GND are not part of a signature',
-    'source': 'flux_interface active.legs / connection_points of one magnet, in the magnet frame (R0): the side a leg '
+    'source': 'interface_v1 active.legs / connection_points of one magnet, in the magnet frame (R0): the side a leg '
               'leaves the coil on and the order of the legs along it (passive_registry.signature)',
     'optional': {'sense': 'same | opposite: keep only layouts whose windings run that way (transformers)',
                  'moves': 'orientation moves allowed (default R0, MY, MX, R180)'},
@@ -579,7 +588,7 @@ def feasible_layouts(active, structures=None):
                             registry_when=[list(pred) for pred in layout['when']],
                             when=copy.deepcopy(sem.get('when', True)), sense=layout.get('sense'),
                             switch='switch_structure(magnet, %r, layout=%r)' % (structure, layout['id'])))
-        # layouts only in the catalog semantics (coplanar legacy_spiral): never chosen by a switch
+        # layouts only in the catalog semantics: never chosen by a switch
         for layout_id, sem in semantic[structure].items():
             if sem.get('registry_layout') is not None:
                 continue
@@ -592,12 +601,3 @@ def feasible_layouts(active, structures=None):
                                     note='catalog semantics only: structure switches do not offer it'))
     return dict(schema=LAYOUTS_SCHEMA, ok=True, errors=[], **{'class': cls}, signature=target, layouts=out,
                 draft=copy.deepcopy(ACTIVE_SIGNATURE_DRAFT))
-
-
-# Tables structure packs extend: their first read loads the packs (structure_rules.LazyDict / LazyList), so a
-# caller that reads them before the model list gets the same content as later.
-import structure_rules as _structure_rules  # noqa: E402
-IN_REFERENCE = _structure_rules.LazyDict(IN_REFERENCE)
-LAYOUT_COMPAT = _structure_rules.LazyDict(LAYOUT_COMPAT)
-STRUCTURE_COMPAT = _structure_rules.LazyDict(STRUCTURE_COMPAT)
-TAP_CASES = _structure_rules.LazyDict(TAP_CASES)

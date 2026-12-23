@@ -25,6 +25,8 @@ import runtime_config
 import geometry
 from structures import structure_options
 import emx_search
+import edition_data
+import run_log
 
 _NATIVE_LOCK = threading.Lock()
 _SOLVER_SLOTS = threading.BoundedSemaphore(2)
@@ -253,9 +255,14 @@ def snp_port_order(ports):
 
 
 def guess_process(technology):
-    """Process key for the model-pack launcher: FLUX_FMP_PROCESS (no built-in guess in this edition)."""
-    import os
-    return os.environ.get('FLUX_FMP_PROCESS') or None
+    """Process key for the model-fitter launcher.  The name patterns are data (edition_data.json); only an
+    unambiguous match counts.  Without that file: FLUX_FMP_PROCESS, else None."""
+    rules = edition_data.get('fitter_process')
+    if rules is None:
+        return os.environ.get('FLUX_FMP_PROCESS') or None
+    text = re.sub(r'[_\-\s]', '', str(technology or '').lower())
+    found = [key for key, pattern in rules.items() if re.search(pattern, text)]
+    return found[0] if len(found) == 1 else None
 
 
 def classify_failure(stage, message='', errors=None):
@@ -357,6 +364,7 @@ class Campaign:
         self._preflight_warnings = []
         self.rows = []
         self.output_dir = None
+        self.runlog = run_log.NullRunLog()
         self.space = emx_search.SearchSpace(self.source['fields'], self.config.get('axes', []))
         if self.config.get('mode', 'sweep') not in ('sweep', 'optimize'):
             raise ValueError('Unknown campaign mode.')
@@ -378,7 +386,8 @@ class Campaign:
                 or all(f == 0 for f in frequencies)):
             raise ValueError('EMX frequencies must be finite and non-negative (0 Hz allowed), with at least one positive value.')
         if len(frequencies) > em_solver.max_points(self.solver):
-            raise ValueError('At most {} {} frequencies are supported.'.format(em_solver.max_points(self.solver), em_solver.solver_label(self.solver, self.emx)))
+            raise ValueError('At most {} {} frequencies are supported.'.format(em_solver.max_points(self.solver),
+                                                                                em_solver.solver_label(self.solver, self.emx)))
         for spec in self.config.get('objectives', []) + self.config.get('constraints', []):
             freq = spec['frequency_hz']
             matches = [f for f in frequencies if abs(f - freq) <= max(abs(freq) * 1e-12, 1e-12)]
@@ -493,6 +502,34 @@ class Campaign:
         self.output_dir = str(directory)
         self._campaign_meta = self._campaign_metadata()
         self._write_campaign()
+        self._start_run_log()
+
+    def _start_run_log(self):
+        """flux_run.log / flux_run.json of this run: header and every effective setting (docs/FLUX_API.md, Run log)."""
+        log = self.runlog = run_log.RunLog(self.output_dir, self.run_id, self.solver)
+        log.header(self.source, self.source.get('runtime'))
+        log.kv('campaign', 'mode', self.config.get('mode', 'sweep'))
+        log.kv('campaign', 'candidates', 'up to {}'.format(self.space.size))
+        log.kv('campaign', 'concurrency', self.concurrency)
+        log.kv('campaign', 'output_dir', self.output_dir)
+        log.kv('campaign', 'cleanup_intermediates', bool(self.config.get('cleanup_intermediates')))
+        log.kv('solver', 'solver', self.solver)
+        log.kv('solver', 'run mode', self.run_mode)
+        for key, value in sorted((self.settings or {}).items()):
+            if key in ('environment',) or value in (None, [], {}, ''):
+                continue
+            if key == 'frequencies_hz':
+                value = '{} points, {:g} .. {:g} Hz'.format(len(value), min(value), max(value))
+            log.kv('settings', key, value)
+        for key, value in sorted(self.emx.items()):
+            if key in ('environment', 'frequencies_hz') or value in (None, [], {}, ''):
+                continue
+            log.kv('emx config', key, value)
+        log.log_file('campaign index', os.path.join(self.output_dir, 'index.json'))
+        log.log_file('campaign setup errors', os.path.join(self.output_dir, 'setup.log'))
+        log.log_file('index of runs', os.path.join(os.path.dirname(self.output_dir), run_log.INDEX_NAME))
+        for warning in self._preflight_warnings:
+            log.warning(warning, stage='preflight')
 
     def _campaign_metadata(self):
         public_config = copy.deepcopy(self.config)
@@ -613,9 +650,14 @@ class Campaign:
                    retention={'state': 'not_created'})
         job = None
         stage = 'preview'
+        if self.output_dir:
+            row['run_dir'] = str(Path(self.output_dir) / identifier)
+        self.runlog.stage_begin('setup', identifier, 'layout preview, generation and job preparation for parameters {}'.format(
+            json.dumps(values, sort_keys=True, default=str)[:300]))
         try:
             if self.cancel_event.is_set():
                 row['status'] = 'cancelled'
+                self.runlog.stage_end('setup', identifier, 'cancelled')
                 return row, None, started
             design = complete_parameters(emx_search.apply_values(self.source['design'], values), self.source.get('fields'))
             # Record the metals this candidate actually uses (a filled-in TAP
@@ -657,6 +699,7 @@ class Campaign:
                 # Symmetry of the drawn candidate (structure_options.symmetry).
                 row.setdefault('geometry', {}).setdefault('metrics', {})['symmetry_measured'] = measured
             if not preview.get('ok'):
+                self.runlog.fail_open(identifier, 'layout validation failed')
                 row['errors'] = copy.deepcopy(preview.get('errors', []))
                 row['error'] = 'Layout validation failed: ' + str(preview.get('errors', []))
                 row['failure'] = classify_failure('preview', row['error'], row['errors'])
@@ -670,6 +713,7 @@ class Campaign:
             generated = backend.generate_in_context(design, self.source)
             row['warnings'] = _merge_warnings(row['warnings'], generated.get('warnings'))
             if not generated.get('ok'):
+                self.runlog.fail_open(identifier, 'layout generation failed')
                 row['retention']['state'] = 'generation_unverified'
                 row['errors'] = copy.deepcopy(generated.get('errors', []))
                 row['error'] = 'Layout generation failed: ' + str(generated.get('errors', []))
@@ -696,6 +740,9 @@ class Campaign:
             if handoff is not None:
                 job['inputs']['ds_handoff'] = copy.deepcopy(handoff)
             self._note_process(job)
+            self.runlog.stage_end('setup', identifier, 'completed')
+            self.runlog.job(job, identifier)
+            emx_adapter.OBSERVERS[str(job['run_dir'])] = self.runlog
             job['metric_specs'] = emx_search.metric_specs(self.config.get('objectives', []), self.config.get('constraints', []))
             row['source'] = {k: job['source'][k] for k in ('library', 'cell', 'view', 'technology', 'workspace', 'cds_lib', 'library_path')}
             row['job_dir'] = str(job_dir)
@@ -706,6 +753,7 @@ class Campaign:
             row['status'] = 'cancelled' if self.cancel_event.is_set() else 'failed'
             row['error'] = str(exc)
             row['failure'] = classify_failure(stage, 'cancelled' if row['status'] == 'cancelled' else str(exc))
+            self.runlog.fail_open(identifier, exc)
             if row.get('retention', {}).get('state') == 'generation_in_progress':
                 row['retention']['state'] = 'generation_unverified'
                 row['retention']['error'] = 'Generation did not return a verified write receipt; inspect the cell and native logs.'
@@ -721,13 +769,18 @@ class Campaign:
                 row['status'] = 'cancelled'
                 row['error'] = 'Cancelled before EMX solver launch.'
                 return row
-            label = em_solver.solver_label(job.get('solver', 'emx'), dict(external=(job.get('external') or {})))
-            where = ' on a server' if (job.get('execution') or {}).get('mode') == 'server' else ''
+            solver = job.get('solver', 'emx')
+            label = em_solver.solver_label(solver, {solver: (job.get(solver) or {}).get('settings')})
+            execution = job.get('execution') or {}
+            submission = em_solver.submissions().get(execution.get('mode'))
+            where = submission.where if submission else ''
+            submitted = execution.get(submission.prefix + '_command') if submission else None
             self._event('state', stage='solver', message='{}: running {} solver{}'.format(row['id'], label, where))
-            self._event('log', message='{}: {}'.format(row['id'], (job.get('execution') or {}).get('submit_command') or job.get('command_line') or ''))
+            self._event('log', message='{}: {}'.format(row['id'], submitted or job.get('command_line') or ''))
             row.update(solver=job.get('solver', 'emx'), run_mode=(job.get('execution') or {}).get('mode', 'local'),
                        command_line=job.get('command_line'))
             emx_adapter.run_job(job, self.source['runtime'], self.cancel_event)
+            self.runlog.info('solver finished; tool version: {}'.format(str(job.get('tool_version') or '')[:200]), stage='solve', candidate=row['id'])
             row['command_line'] = job.get('command_line')
             row['metrics'] = _metrics(job['network_summary'])
             row['warnings'] = _merge_warnings(row['warnings'], job.get('warnings'),
@@ -740,13 +793,11 @@ class Campaign:
                 os.chown(str(destination), owner.st_uid, owner.st_gid)
             row['snp_path'] = str(destination)
             extras = []
-            for item in job.get('external_results') or []:
+            for item in job.get(solver + '_results') or []:
                 if item['path'] == job['outputs']['touchstone']:
-                    row['external_primary'] = dict(corner=item['corner'], temperature_c=item['temperature_c'], n=item['n'])
+                    row[solver + '_primary'] = dict(corner=item['corner'], temperature_c=item['temperature_c'], n=item['n'])
                     continue
-                parts = ([item['corner']] if item['corner'] is not None else []) + \
-                    (['{:g}C'.format(item['temperature_c'])] if item['temperature_c'] is not None else []) + ['n{}'.format(item['n'])]
-                suffix = '__' + '_'.join(parts)
+                suffix = '__{}_{:g}C_n{}'.format(item['corner'], item['temperature_c'], item['n'])
                 target = destination.with_name(destination.name[:destination.name.rindex('.s')] + suffix + Path(item['path']).suffix)
                 shutil.copyfile(item['path'], str(target))
                 if os.geteuid() == 0:
@@ -776,6 +827,7 @@ class Campaign:
             row['status'] = 'cancelled' if self.cancel_event.is_set() else 'failed'
             row['error'] = str(exc)
             row['failure'] = classify_failure('solver', 'cancelled' if row['status'] == 'cancelled' else str(exc))
+            self.runlog.fail_open(row['id'], exc)
         finally:
             stages = job.get('stages', [])
             if stages:
@@ -794,12 +846,29 @@ class Campaign:
                     os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
                 out.write('Candidate {}: {}\n'.format(row['id'], row['error']))
             row['setup_log_path'] = str(path)
+            self._copy_setup_log(row)
             existing = row.get('log_path')
             if not existing or not Path(existing).is_file():
                 row['log_path'] = str(path)
         except OSError:
             row['setup_log_path'] = None
             row['warnings'] = _merge_warnings(row.get('warnings'), ['Could not save the setup error log.'])
+
+    def _copy_setup_log(self, row):
+        """The same error text as <candidate>/logs/setup.log, beside the solver / strmout logs.  The root-level
+        <id>-setup.log stays (campaign readers and receipts name it); the candidate directory is created here when the
+        run failed before one existed."""
+        import jobfiles
+        try:
+            jobfiles.make_dir(self.output_dir, row['id'], 0o700, owner='dir')
+            jobfiles.make_dir(Path(self.output_dir) / row['id'], emx_adapter.LOG_DIR, 0o755, owner='dir')
+            text = 'Candidate {}: {}\n'.format(row['id'], row['error'])
+            if row.get('log_path'):
+                text += 'Detail log: {}\n'.format(row['log_path'])
+            jobfiles.write_new(Path(self.output_dir) / row['id'] / emx_adapter.LOG_DIR, 'setup.log', text, 0o644, owner='dir')
+            row['setup_log_copy'] = str(Path(self.output_dir) / row['id'] / emx_adapter.LOG_DIR / 'setup.log')
+        except (OSError, ValueError) as exc:
+            row['warnings'] = _merge_warnings(row.get('warnings'), ['Could not save logs/setup.log: ' + str(exc)])
 
     def _global_error_log(self, message):
         if not self.output_dir:
@@ -831,6 +900,7 @@ class Campaign:
         try:
             self._open_output()
             self._event('state', stage='running', message='Campaign started')
+            self.runlog.info('campaign started', stage='campaign')
             for warning in self._preflight_warnings:
                 self._event('log', message=warning)
             mode = self.config.get('mode', 'sweep')
@@ -885,6 +955,11 @@ class Campaign:
                                 row['warnings'].append('Cell cleanup failed; retry handle retained: ' + str(exc))
                         self._record_failure(row)
                         self._cleanup_job_dir(row)
+                        emx_adapter.OBSERVERS.pop(str(Path(self.output_dir) / row['id']), None)
+                        if row.get('intermediates') == 'removed':
+                            self.runlog.info('intermediates (job directory with its logs/) removed after success; flux_run.log keeps the record',
+                                             stage='cleanup', candidate=row['id'])
+                        self.runlog.candidate_done(row)
                         self.rows.append(row)
                         batch_rows.append(row)
                         _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), row)
@@ -893,6 +968,7 @@ class Campaign:
                             self._save_manifest()
                         self._event('candidate', row=copy.deepcopy(row))
                         self._event('progress', completed=len(self.rows), total=total_visible, total_expected=str(total_expected), generation=generation)
+                        self.runlog.progress(len(self.rows), total_visible, generation)
                     if optimizer is not None and not self.cancel_event.is_set():
                         optimizer.tell([dict(values=r['values'], objectives=r['objectives'], violation=r['violation'] if r['violation'] is not None else 0.0, ok=r['status'] == 'completed') for r in batch_rows])
                         _atomic(Path(self.output_dir) / 'optimizer-checkpoint.json', dict(algorithm=optimizer.algorithm, generation=optimizer.generation, seen=sorted(optimizer.seen), history=optimizer.history, parents=optimizer.parents, random_state=optimizer.rng.getstate(), objective_count=optimizer.objective_count))
@@ -908,10 +984,12 @@ class Campaign:
             frontier = emx_search.pareto(successful) if self.config.get('objectives') else []
             counts = _counts(self.rows)
             _atomic(Path(self.output_dir) / 'completion.json', dict(status=status, pareto_ids=[r['id'] for r in frontier], candidates=len(self.rows), counts=counts))
+            self.runlog.close(status, self.rows, self.output_dir)
             self._event('complete', status=status, output_dir=self.output_dir, rows=copy.deepcopy(self.rows), pareto_ids=[r['id'] for r in frontier], counts=counts)
             return self.rows
         except Exception as exc:
             log_path = self._global_error_log(str(exc))
+            self.runlog.close('failed', self.rows, self.output_dir, error=exc, error_log=log_path)
             message = (str(exc) if log_path or isinstance(exc, EMXUnavailable) else
                        str(exc) + ' (Unable to save an error log: the campaign output directory could not be created.)')
             self._event('error', message=message, log_path=log_path)

@@ -1,11 +1,9 @@
 """Winding model metadata, parameter screening and the TAP-lead resolution shared by all structures.
 
-The open-source core builds one structure, the symmetric differential inductor (passive_symmetric.py).
-Every other structure is registered at run time by a structure pack (structure_packs.py,
-docs/STRUCTURE_PACKS.md) through ``register_structure``.  The rules of a pack structure (option
-combinations, inferred parameters, TAP metal use, symmetry, stored-design migration) are registered
-with it (structure_rules.py); the functions here dispatch to them and give a neutral answer for a
-structure whose pack is not loaded.
+Every structure is registered by a structure pack (structure_packs.py, docs/STRUCTURE_PACKS.md), which brings its
+geometry builder and its rules (structure_rules.py): option combinations, inferred parameters, TAP metal use,
+symmetry, stored-design migration.  The functions here dispatch to them and give a neutral answer for a structure
+without such a rule.
 """
 import copy
 import math
@@ -46,7 +44,7 @@ _DIFFERENTIAL_SCHEMA.append(copy.deepcopy(_LEG_QUANTIZATION))
 # (pin directly on the TAP stack's landing on the TAP metal; no lead at all).
 _TAP_LEAD = {'name': 'tap_lead', 'label': 'TAP lead', 'part': 'body', 'type': 'enum',
              'options': ['auto', 'routed', 'lateral', 'none'], 'default': 'auto', 'import_default': 'routed'}
-# TAP lead end (contract 27.9 item 2): where a routed TAP lead stops, as the distance from the coil centre along
+# TAP lead end: where a routed TAP lead stops, as the distance from the coil centre along
 # its exit (the outer edge of the TAP pin); 0 = with the legs (leg_length, as before).  Lets the TAP reach the
 # landing Active planned while the coil is retuned (passive_registry.locate_taps).
 _TAP_LEAD_END = dict(_field('tap_lead_end', 'Routed TAP lead end from the coil centre (blank = with the legs)', None, 0, 2000),
@@ -57,13 +55,8 @@ _DIFFERENTIAL_SCHEMA.append(copy.deepcopy(_TAP_LEAD_END))
 
 
 def _known(model):
-    """Whether ``model`` is a registered model (built in, structure pack or register_model)."""
-    if not isinstance(model, str):
-        return False
-    if model in _MODELS:
-        return True
-    import backend
-    return backend._model_source(model) is not None
+    """Whether ``model`` is a registered model (structure pack or register_model)."""
+    return structure_rules.known(model)
 
 
 def style_defaults():
@@ -107,8 +100,8 @@ def import_default_value(model, field, parameters, fallback=None):
 
 # Reason codes of the option checks (catalog reason_codes, precedence order): read as structures.REASONS /
 # REASON_PRECEDENCE (module __getattr__ below: the packs are discovered first); structure packs add theirs.
-_REASONS = structure_rules.LazyDict()
-dict.update(_REASONS, leg_gaps.REASONS)
+_REASONS = {}
+_REASONS.update(leg_gaps.REASONS)
 _REASON_PRECEDENCE = ['leg_gap_infeasible']
 _PACK_TABLES = {'REASONS': '_REASONS', 'REASON_PRECEDENCE': '_REASON_PRECEDENCE'}
 
@@ -225,9 +218,10 @@ def apply_import_defaults(design):
     First rewrites a design stored under a former model id (migrate_design).
     A schema field whose ``import_default`` is a value (not the boolean
     'fill on import' marker) states what files written before the field
-    existed meant (import_default_value).  Used by every path that reads a
-    stored design (presets, design files, minimal JSON, campaign history,
-    feasibility CLI); new designs keep the schema default.
+    existed meant (a structure may derive it from the other parameters, hook
+    ``import_default``).  Used by every path that reads a stored design
+    (presets, design files, minimal JSON, campaign history, feasibility CLI);
+    new designs keep the schema default.
 
     A design that omits ``parameters`` is migrated as if it had ``{}``.  Never
     raises: malformed input is returned unchanged for the normal validation to
@@ -263,35 +257,33 @@ def _definition(model_id, title, description, schema, roles):
             'parameter_schema': schema, 'layer_roles': roles}
 
 
-# The model registries and the rule tables packs extend load the structure packs on their first read
-# (structure_rules.LazyDict / LazyList), whichever entry point reads them first.
-MODEL_DEFINITIONS = structure_rules.LazyList([
-    _definition('differential_inductor', 'Differential inductor · Symmetric / optional TAP',
-                'Mirror-symmetric serial winding, alternating crossovers, optional true midpoint TAP.',
-                _DIFFERENTIAL_SCHEMA, ['body', 'crossing', 'tap']),
-])
-_MODELS = structure_rules.LazyDict((definition['id'], definition) for definition in list.__iter__(MODEL_DEFINITIONS))
-# Defaults field_applies reads for a missing key; structure packs add the style defaults of their schemas.
-_STYLE_DEFAULTS = structure_rules.LazyDict(list.__getitem__(MODEL_DEFINITIONS, 0)['defaults'])
-# Builders of structures registered by structure packs: model -> builder(result, layers, technology, model)
+# Model registry: every structure is registered by a structure pack (structure_packs.py), in a fixed order.  The
+# first read loads the packs.
+MODEL_DEFINITIONS = structure_rules.LazyList()
+_MODELS = structure_rules.LazyDict()
+# Builders of the registered structures: model -> builder(result, layers, technology, model)
 _STRUCTURE_BUILDERS = {}
+# Defaults field_applies reads for a missing key; structure packs add the style defaults of their schemas.
+_STYLE_DEFAULTS = dict(_definition('_style', '', '', _DIFFERENTIAL_SCHEMA, ['body'])['defaults'])
 
 
 def register_structure(definition, builder):
-    """Add a structure-pack model to the catalog; ``builder(result, layers, technology, model)`` draws it
-    after the shared parameter validation (result['parameters'] holds the screened values)."""
-    if definition['id'] in _MODELS:
+    """Add a structure-pack model to the catalog; ``builder(result, layers, technology, model)`` draws it after the
+    shared parameter validation and TAP-lead resolution (result['parameters'] holds the screened values)."""
+    if not isinstance(definition, dict) or not isinstance(definition.get('id'), str) or not callable(builder):
+        raise ValueError('Invalid structure definition or geometry builder.')
+    if not all(key in definition for key in ('title', 'description', 'defaults', 'parameter_schema', 'layer_roles')):
+        raise ValueError('Structure metadata is incomplete.')
+    if dict.__contains__(_MODELS, definition['id']):
         raise ValueError('Structure %r is already registered.' % definition['id'])
-    MODEL_DEFINITIONS.append(definition)
-    _MODELS[definition['id']] = definition
+    list.append(MODEL_DEFINITIONS, definition)
+    dict.__setitem__(_MODELS, definition['id'], definition)
     _STRUCTURE_BUILDERS[definition['id']] = builder
 
 
 def unregister_structure(model):
-    if model == 'differential_inductor':
-        return
-    MODEL_DEFINITIONS[:] = [item for item in MODEL_DEFINITIONS if item['id'] != model]
-    _MODELS.pop(model, None)
+    MODEL_DEFINITIONS[:] = [item for item in list.__iter__(MODEL_DEFINITIONS) if item['id'] != model]
+    dict.pop(_MODELS, model, None)
     _STRUCTURE_BUILDERS.pop(model, None)
 
 
@@ -487,7 +479,7 @@ def _generate_model(parameters, layers, technology, model='differential_inductor
                                         definition)
             routed['parameters']['tap_lead'] = 'auto'
             _mark_resolved(routed, 'routed', 'off-axis contact; tap_side opposite_side asks for a lead')
-            # Still tap_lead auto: its acceptance (section 8.7) binds these leads too, the spacing included.
+            # Still tap_lead auto: its acceptance binds these leads too, the spacing included.
             wanted = (first.get('geometry') or {}).get('metrics', {}).get('tap_lead_spacing')
             if wanted is not None:
                 routed['geometry'].setdefault('metrics', {})['tap_lead_spacing'] = wanted
@@ -558,13 +550,9 @@ def _generate_resolved(p, layers, technology, model, definition):
     result['errors'].extend(validate_parameters(model, p))
     if result['errors']:
         return result
-    if model == 'differential_inductor':
-        from passive_symmetric import generate_differential
-        return generate_differential(p, layers, technology)
     builder = _STRUCTURE_BUILDERS.get(model)
     if builder is None:
-        result['errors'].append(_error('body', 'unsupported_model', 'Structure %s is not available (structure pack not '
-                                       'loaded).' % model, ['model']))
+        result['errors'].append(_error('body', 'unsupported_model', 'Unknown winding model.', ['model']))
         return result
     return builder(result, layers, technology, model)
 
@@ -747,14 +735,7 @@ def screen_parameters(definition, parameters):
 def __getattr__(name):
     # names structure packs install here (structure_packs extend) and the tables they add to are looked up after
     # loading the packs
-    import structure_rules
     if name in _PACK_TABLES:
-        structure_rules._ensure_packs()
+        structure_rules.packs_ready()
         return globals()[_PACK_TABLES[name]]
     return structure_rules.lazy_extension(__name__, name)
-
-
-# Tables structure packs extend: their first read loads the packs (structure_rules.LazyDict / LazyList), so a
-# caller that reads them before the model list gets the same content as later.
-import structure_rules as _structure_rules  # noqa: E402
-_REASON_PRECEDENCE = _structure_rules.LazyList(_REASON_PRECEDENCE)

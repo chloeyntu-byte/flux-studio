@@ -22,7 +22,7 @@ COUPLED = Path(__file__).resolve().parent / 'fixtures' / 'ideal_coupled.s4p'
 class GoalPinTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk(); self.root.geometry('1100x760')
-        self.current = dict(design=dict(model='differential_inductor', library='work', cell='base'),
+        self.current = dict(design=dict(model='transformer', library='work', cell='base'),
                             fields=[dict(name='width', label='Width', type='float', current=2, min=1, max=10)],
                             definition=dict(emx_metrics=['Lp', 'Ls', 'k', 'Qp', 'Qs']),
                             pins=list(PINS), custom_pins=True)
@@ -204,7 +204,7 @@ class GoalPinTests(unittest.TestCase):
         page._goal_text_changed()
         keys = ('Lp[pin_1,pin_2]', 'Lp[pin_3,pin_4]', 'k[pin_1,pin_2,pin_3,pin_4]')
         self.assertEqual(tuple(page.results.cget('columns'))[-3:], keys)
-        self.assertEqual(tuple(page.results.cget('displaycolumns')), ('status',) + keys + ('values', 'objectives', 'constraint', 'snp'))
+        self.assertEqual(tuple(page.results.cget('displaycolumns')), ('status',) + keys + ('values', 'objectives', 'constraint'))
         self.assertEqual(page.results.heading(keys[0], 'text'), 'Lp[pin_1,pin_2] (nH)')
         self.assertEqual(page.results.heading(keys[2], 'text'), 'k[pin_1,pin_2,pin_3,pin_4]')
         rows = [dict(id='a', status='completed', metrics=[{'frequency_hz': 1e9, keys[0]: 2.0, keys[1]: 1.5, keys[2]: .5}]),
@@ -262,7 +262,7 @@ class GoalPinTests(unittest.TestCase):
         path, frequencies, network = self.snp_fixture()
         objectives = [dict(metric='Ls', pins=['pin_3', 'pin_4'], frequency_hz=frequencies[0], direction='maximize', scale=1.0)]
         constraints = [dict(metric='Qp', pins=['pin_1', 'pin_2'], frequency_hz=frequencies[0], operator='>=', limit=1, scale=1.0)]
-        meta = dict(schema='flux.emx.campaign.v1', run_id='old', identity=dict(workspace='/none'), design=dict(model='differential_inductor'),
+        meta = dict(schema='flux.emx.campaign.v1', run_id='old', identity=dict(workspace='/none'), design=dict(model='transformer'),
                     config=dict(mode='sweep', axes=[], objectives=objectives, constraints=constraints, emx=dict(frequencies_hz=frequencies)))
         rows = [dict(id='old-1', status='completed', snp_path=str(path), network=network, values={}, metrics=[{'L': 99}])]
         directory = Path(self.temp) / 'campaign'; directory.mkdir()

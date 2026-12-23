@@ -1,13 +1,14 @@
-# Flux Studio v1.3.3
+# Flux Studio v1.4.0
 
-A usability release on top of v1.3.2.
+A new interface, and less to configure.
 
-- **EMX on a single-user machine.** When everything runs as root, root now runs EMX itself, as it already ran the layout (`TFGEN_ALLOW_ROOT=0` turns this off). Multi-user setups keep the non-root design user. When root may not run EMX, or the design user cannot be confirmed, nothing runs EMX, not even path detection's license check: Flux asks you to name the design user or choose the EMX program.
-- **A working EMX is picked for you.** Path detection checks the license of the `emx` it finds and falls back to another licensed version of the same installation; EMX Settings shows which binary and version are used. Process files marked as not approved for default use are only used when you choose them.
-- **Clear errors.** When the design user cannot read the PDK or the workspace `cds.lib`, the message names the path and the directory that blocks it.
-- **Hand-offs without geometry.** A `ds.flux_handoff.v1` package may carry only the structure, its flags, pins, library and EM frequency hint; Flux uses your own sizes for that structure, or its defaults, applies the hand-off at start, and fills the EMX frequencies from the hint. The default winding metal is the technology's top thick metal.
-- **Quieter start.** PDK rule warnings are listed in the validation results instead of a modal dialog; all messages are in English.
-- **External EM solver via command template.** Besides EMX, the EM solver page can run any command-line EM solver: write its command once as a template (layout, top cell, technology file, ports, frequencies, corners, temperatures) and tell Flux how its result files are named; results of every corner and temperature are imported.
-- **Submit runs to a server via your own submission command.** Choose Submit to server and give your scheduler's command with `{script}`; Flux writes `run.sh`, waits for the job, and imports the result as for a local run.
+- **Two pages instead of three.** Draw on **Layout**, simulate on **EM simulation**. The preview follows while you type, and only what you need is on the screen.
+- **Single run, Sweep, Optimize.** Three separate modes, each with its own settings and a sentence saying what it does. The start button shows how many simulations a sweep takes.
+- **EM settings in a window.** Frequencies, accuracy, files, parallel jobs and the solver choice open from one button and apply to all three modes; the current values are summed up beside it.
+- **Finds your tools.** Flux looks for the installed Virtuoso, Spectre and EMX, the license file, the process file and its layer map by itself; `flux_config.sh` is only needed when something is not found. `python3 flux_doctor.py` shows what was found.
+- **Works without Cadence.** Open a technology file (or the fictional example), draw, and save the geometry.
+- **Logs in one place.** One run log per results folder; right-click a result for its solver log.
+
+Design files, structure packs, presets, earlier results and the command line of v1.3 keep working.
 
 See CHANGELOG.md for the full history.

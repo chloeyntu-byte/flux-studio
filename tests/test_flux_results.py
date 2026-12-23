@@ -19,7 +19,7 @@ class ResultServiceTests(unittest.TestCase):
         for winding in ('P','S'):
             for endpoint,suffix in [('positive','1'),('negative','2')]:terminals.append(dict(name=winding+suffix,winding=winding,endpoint=endpoint,kind='signal'))
         network=dict(ports=dict(signals=signals,terminals=terminals,grounds=[]),frequencies_hz=list(frequency),snp_sha256=hashlib.sha256(snp.read_bytes()).hexdigest())
-        row=dict(id='candidate',status='completed',snp_path=str(snp),source=identity,design=dict(model='differential_inductor',parameters={},library='DesignLib',cell='SelectedCandidate'),network=network,metrics=[dict(frequency_hz=f,Lp=.3,Qp=20) for f in frequency])
+        row=dict(id='candidate',status='completed',snp_path=str(snp),source=identity,design=dict(model='transformer_implicit',parameters={},library='DesignLib',cell='SelectedCandidate'),network=network,metrics=[dict(frequency_hz=f,Lp=.3,Qp=20) for f in frequency])
         source=dict(identity=dict(identity,cell='OtherCell'),runtime=dict(workspace=str(workspace),cds_lib=str(mapping),environment={},user='root'))
         return row,source
 

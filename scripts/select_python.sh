@@ -23,7 +23,11 @@ tfgen_load_config() {
     local tfgen_complete=no tfgen_part tfgen_remaining tfgen_normalized tfgen_origin
     local -A tfgen_inherited_values=() tfgen_inherited_present=()
     local -A tfgen_config_values=() tfgen_config_present=()
-    local -a tfgen_config_keys=(TFGEN_PYTHON TFGEN_VIRTUOSO TFGEN_CADENCE_ENV TFGEN_WORKSPACE TFGEN_DESIGN_ROOT TFGEN_CDS_LIB TFGEN_LIBRARY TFGEN_RUN_USER TFGEN_ALLOW_ROOT TFGEN_EMX_LICENSE_PROBE TFGEN_JOB_ROOT TFGEN_PYTHON_LD_LIBRARY_PATH TFGEN_PYTHONHOME TFGEN_PYTHONPATH TFGEN_TCL_LIBRARY TFGEN_TK_LIBRARY TFGEN_EMX TFGEN_EMX_CONFIG TFGEN_EMX_PROCESS TFGEN_EMX_LAYER_MAP TFGEN_STRMOUT TFGEN_SNPFIT_ROOT FLUX_VL3D_ROOT FLUX_VL3D_PYTHONPATH FMP_APP FLUX_EXTERNAL_SOLVER FLUX_EXTERNAL_SOLVER_COMMAND FLUX_EXTERNAL_SOLVER_RESULT FLUX_EXTERNAL_SOLVER_LABEL FLUX_EXTERNAL_SOLVER_TECH FLUX_EXTERNAL_SOLVER_KEY FLUX_SUBMIT_COMMAND FLUX_SUBMIT_ACCOUNT FLUX_SUBMIT_QUEUE FLUX_SUBMIT_CPU FLUX_SUBMIT_MEM)
+    local -a tfgen_config_keys=(TFGEN_PYTHON TFGEN_VIRTUOSO TFGEN_CADENCE_ENV TFGEN_WORKSPACE TFGEN_DESIGN_ROOT TFGEN_CDS_LIB TFGEN_LIBRARY TFGEN_RUN_USER TFGEN_ALLOW_ROOT TFGEN_EMX_LICENSE_PROBE TFGEN_JOB_ROOT TFGEN_PYTHON_LD_LIBRARY_PATH TFGEN_PYTHONHOME TFGEN_PYTHONPATH TFGEN_TCL_LIBRARY TFGEN_TK_LIBRARY TFGEN_EMX TFGEN_EMX_CONFIG TFGEN_EMX_PROCESS TFGEN_EMX_LAYER_MAP TFGEN_LAYER_MAP TFGEN_STRMOUT TFGEN_SNPFIT_ROOT FLUX_VL3D_ROOT FLUX_VL3D_PYTHONPATH FMP_APP FLUX_EXTERNAL_SOLVER FLUX_EXTERNAL_SOLVER_COMMAND FLUX_EXTERNAL_SOLVER_KEY FLUX_EXTERNAL_SOLVER_LABEL FLUX_EXTERNAL_SOLVER_RESULT FLUX_EXTERNAL_SOLVER_TECH FLUX_SUBMIT_COMMAND FLUX_SUBMIT_ACCOUNT FLUX_SUBMIT_QUEUE FLUX_SUBMIT_CPU FLUX_SUBMIT_MEM FLUX_SITE_SEARCH FLUX_SMOOTH_FONTS FLUX_TK_LIB_DIR)
+    local tfgen_site_commands=' ' tfgen_site_literals=' '
+    local tfgen_scripts="${BASH_SOURCE[0]%/*}"
+    [[ "$tfgen_scripts" == "${BASH_SOURCE[0]}" ]] && tfgen_scripts=.
+    if [[ -f "$tfgen_scripts/site_keys.sh" ]]; then . "$tfgen_scripts/site_keys.sh"; fi
     tfgen_python_override_source=automatic
     for tfgen_key in "${tfgen_config_keys[@]}"; do
         if [[ -v "$tfgen_key" ]]; then
@@ -104,8 +108,9 @@ TFGEN_CONFIG_CHILD
             tfgen_python_override_source="$tfgen_origin"
         fi
         if [[ -v "$tfgen_key" && "$tfgen_key" != TFGEN_RUN_USER && "$tfgen_key" != TFGEN_LIBRARY && "$tfgen_key" != TFGEN_ALLOW_ROOT && "$tfgen_key" != TFGEN_EMX_LICENSE_PROBE ]]; then
+            if [[ "$tfgen_site_literals" == *" $tfgen_key "* ]]; then export "$tfgen_key"; continue; fi
             case "$tfgen_key" in
-                FLUX_EXTERNAL_SOLVER_COMMAND|FLUX_EXTERNAL_SOLVER_RESULT|FLUX_EXTERNAL_SOLVER_LABEL|FLUX_EXTERNAL_SOLVER_KEY|FLUX_SUBMIT_*)
+                FLUX_EXTERNAL_SOLVER_COMMAND|FLUX_EXTERNAL_SOLVER_RESULT|FLUX_EXTERNAL_SOLVER_LABEL|FLUX_EXTERNAL_SOLVER_KEY|FLUX_SUBMIT_*|FLUX_SITE_SEARCH|FLUX_SMOOTH_FONTS)
                     # command templates, names and numbers: passed on as written, never anchored as paths
                     export "$tfgen_key"
                     continue
@@ -121,6 +126,14 @@ TFGEN_CONFIG_CHILD
                         while :; do
                             tfgen_part="${tfgen_remaining%%:*}"
                             tfgen_value="$(tfgen_anchor_path "$tfgen_part" "$tfgen_base")"
+                            if [[ ! -d "$tfgen_value" && "$tfgen_key" == FLUX_VL3D_PYTHONPATH ]]; then
+                                # optional 3D preview: a missing directory (a config copied from another machine)
+                                # turns the preview off instead of stopping the launch
+                                printf 'Flux launch stage=config-path field=%s source=%s path=%q: directory does not exist; the 3D preview is turned off.\n' "$tfgen_key" "$tfgen_origin" "$tfgen_value" >&2
+                                tfgen_normalized=
+                                tfgen_vl3d_off=yes
+                                break
+                            fi
                             if [[ ! -d "$tfgen_value" ]]; then
                                 printf 'Flux launch stage=config-path field=%s source=%s path=%q exit=2: directory does not exist.\n' "$tfgen_key" "$tfgen_origin" "$tfgen_value" >&2
                                 return 2
@@ -132,11 +145,15 @@ TFGEN_CONFIG_CHILD
                     fi
                     printf -v "$tfgen_key" '%s' "$tfgen_normalized"
                     export "$tfgen_key"
+                    if [[ "${tfgen_vl3d_off:-}" == yes ]]; then
+                        FLUX_VL3D_ROOT=
+                        export FLUX_VL3D_ROOT
+                    fi
                     continue
                     ;;
             esac
             tfgen_command=no
-            if [[ "$tfgen_key" == TFGEN_PYTHON || "$tfgen_key" == TFGEN_VIRTUOSO || "$tfgen_key" == TFGEN_EMX || "$tfgen_key" == TFGEN_STRMOUT || "$tfgen_key" == FMP_APP || "$tfgen_key" == FLUX_EXTERNAL_SOLVER ]]; then
+            if [[ "$tfgen_key" == TFGEN_PYTHON || "$tfgen_key" == TFGEN_VIRTUOSO || "$tfgen_key" == TFGEN_EMX || "$tfgen_key" == TFGEN_STRMOUT || "$tfgen_key" == FMP_APP || "$tfgen_key" == FLUX_EXTERNAL_SOLVER || "$tfgen_site_commands" == *" $tfgen_key "* ]]; then
                 tfgen_command=yes
             fi
             tfgen_value="$(tfgen_anchor_path "${!tfgen_key}" "$tfgen_base" "$tfgen_command")"

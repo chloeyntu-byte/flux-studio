@@ -4,21 +4,22 @@ The GUI binds one existing design library of a workspace (``cds.lib``) at the st
 into it, so it shows in Virtuoso's Library Manager.  The technology read itself stays ``backend.register_library``
 (native); this module only reads the mapping text and resolves what the user or the environment named.
 
-``parse_cds_lib`` rules: DEFINE / UNDEFINE are applied in order (a later DEFINE wins); SOFTDEFINE adds a library only
-when its directory exists; names and paths may be quoted; ``$VAR`` / ``~`` are expanded; ``#`` and ``--`` start a
-comment only as a word of their own (so ``./#models`` and ``--lib`` stay arguments) and never inside quotes;
-INCLUDE / SOFTINCLUDE are followed (cycles end); a relative path is relative to the directory of the real file holding
-the line (a symlinked cds.lib uses its target's directory).
+``parse_cds_lib`` is ``edautil.cdslib.read`` with its default (Virtuoso IC 6.1.8) semantics:
+a later DEFINE wins (also across INCLUDE); SOFTDEFINE adds a library only when its directory exists; ``$VAR`` / ``~``
+are expanded; double quotes group, single quotes are ordinary characters; a word that starts with ``#`` after a
+complete statement or with ``--`` anywhere is a comment, ``#`` / ``--`` inside a word is text; INCLUDE / SOFTINCLUDE are
+followed (a missing INCLUDE only warns, cycles end); a relative path is relative to the directory of the cds.lib as
+named, i.e. of the link for a symlinked file (not of its target), and to the directory of an included file for its
+own lines.
 """
 import os
-import shlex
 from pathlib import Path
+
+from _vendor.vco_shared import edautil
 
 ENV_LIBRARY = 'TFGEN_LIBRARY'
 ENV_WORKSPACE = 'TFGEN_WORKSPACE'
 ENV_CDS_LIB = 'TFGEN_CDS_LIB'
-
-_KNOWN = ('DEFINE', 'SOFTDEFINE', 'UNDEFINE', 'INCLUDE', 'SOFTINCLUDE', 'ASSIGN')
 
 
 class LibraryNotFound(ValueError):
@@ -29,84 +30,16 @@ class LibraryNotFound(ValueError):
         self.available = list(available)
 
 
-def strip_cds_comment(line):
-    """``line`` without its comment: a ``#`` or ``--`` that starts the line, or stands alone as a word outside quotes."""
-    quote = None
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote:
-                quote = None
-        elif ch in '"\'':
-            quote = ch
-        elif ch == '#' or line.startswith('--', i):
-            n = 1 if ch == '#' else 2
-            if i == 0 or (line[i - 1].isspace() and (len(line) == i + n or line[i + n].isspace())):
-                return line[:i]
-    return line
-
-
-def _path(text, base):
-    p = Path(os.path.expanduser(os.path.expandvars(text)))
-    return p if p.is_absolute() else Path(base) / p
-
-
 def parse_cds_lib(cds_lib):
-    """(libraries, warnings): ``libraries`` is {name: Path} in definition order, ``warnings`` lists skipped lines.
-    A missing top file is a ValueError, so is a missing INCLUDE target (a missing SOFTINCLUDE is skipped)."""
-    libraries, warnings = {}, []
-    _read(Path(cds_lib), libraries, warnings, [], True)
-    return libraries, warnings
-
-
-def _read(path, libraries, warnings, chain, required):
-    real = os.path.realpath(str(path))
-    if real in chain:
-        return
-    if not os.path.isfile(real):
-        if required:
-            raise ValueError('cds.lib {} does not exist.'.format(path))
-        warnings.append('{}: skipped, included file does not exist'.format(path))
-        return
-    base = os.path.dirname(real)
+    """(libraries, warnings): ``libraries`` is {name: Path} in definition order, ``warnings`` lists what Virtuoso warns
+    about or the reader skipped.  A missing or unreadable top file is a ValueError.  An INCLUDE / SOFTINCLUDE target
+    that is missing or exists but cannot be read (a PDK mapping of someone else's) only warns and is skipped
+    (``strict_include`` False), so it never blocks choosing a library."""
     try:
-        with open(real, errors='replace') as handle:
-            lines = handle.read().splitlines()
-    except OSError as exc:
-        if required:
-            raise ValueError('cds.lib {} cannot be read ({}).'.format(path, exc.strerror or exc))
-        # an included mapping of someone else's that this user cannot read: its libraries are just not offered
-        warnings.append('{}: skipped, cannot be read ({})'.format(path, exc.strerror or exc))
-        return
-    for number, raw in enumerate(lines, 1):
-        text = strip_cds_comment(raw).strip()
-        if not text:
-            continue
-        try:
-            fields = shlex.split(text, comments=False, posix=True)
-        except ValueError as exc:
-            warnings.append('{}:{}: skipped, cannot parse ({})'.format(path, number, exc))
-            continue
-        word = fields[0].upper()
-        if word not in _KNOWN:
-            warnings.append('{}:{}: skipped, unknown statement {!r}'.format(path, number, fields[0]))
-        elif word == 'ASSIGN':
-            continue
-        elif len(fields) < (3 if word in ('DEFINE', 'SOFTDEFINE') else 2):
-            warnings.append('{}:{}: skipped, incomplete {}'.format(path, number, word))
-        elif word == 'DEFINE':
-            libraries[fields[1]] = _path(fields[2], base)
-        elif word == 'SOFTDEFINE':
-            target = _path(fields[2], base)
-            if _is_dir(target):
-                libraries[fields[1]] = target
-        elif word == 'UNDEFINE':
-            libraries.pop(fields[1], None)
-        else:
-            target = _path(fields[1], base)
-            if word == 'INCLUDE' and not _is_file(target):
-                warnings.append('{}:{}: INCLUDE file {} does not exist or cannot be read; skipped'.format(path, number, target))
-                continue
-            _read(target, libraries, warnings, chain + [real], False)
+        doc = edautil.cdslib.read(str(cds_lib), strict_include=False)
+    except OSError as exc:                   # CdsLibError (missing / unreadable top file) is itself a ValueError
+        raise ValueError('cds.lib {} cannot be read ({}).'.format(cds_lib, exc.strerror or exc))
+    return {name: Path(path) for name, path in doc['libs'].items()}, list(doc['warnings'])
 
 
 def _is_file(path):

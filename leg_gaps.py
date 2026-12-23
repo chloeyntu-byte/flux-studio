@@ -1,11 +1,10 @@
 """Leg (terminal) gaps: exact drawing on the grid, allowed ranges and their measurement.
 
-Shared by the generators (the differential inductor here, the generators of the structure packs) and flux_api
-(check, leg_gap_range, generate).  ``terminal_gap`` is the inner-edge distance of a winding's two legs (um), a
-lower bound the caller needs (switched-capacitor array width plus clearance); the generator draws it exactly,
-rounded *up* to the drawing grid, or reports ``leg_gap_infeasible`` with the range the current geometry allows.
-It never draws a smaller gap.  Structure packs install their own leg options here (per-winding gaps, TAP exit
-side) through structure_packs ``extend``.
+Shared by the generators (passive_symmetric and the builders of structure packs) and flux_api (check,
+leg_gap_range, generate).  ``terminal_gap`` is the inner-edge distance of a winding's two legs (um), a lower bound the
+caller needs (switched-capacitor array width plus clearance); the generator draws it exactly, rounded *up* to the
+drawing grid, or reports ``leg_gap_infeasible`` with the range the current geometry allows.  It never draws a smaller
+gap.  Structure packs install their own leg options here through structure_packs ``extend``.
 
 Everything here except :func:`measure` is decided from the parameters alone.
 """
@@ -63,7 +62,7 @@ def grid_ceil(value, grid):
 
 def field_domain(parameter):
     """(min, max) the schema accepts for the field that sets a gap (terminal_gap, per-winding gaps): the first
-    registered structure that has the field (the built-in differential inductor first)."""
+    registered structure that has the field (every structure that has a gap field gives it the same domain)."""
     import structures
     for definition in structures.MODEL_DEFINITIONS:
         for field in definition['parameter_schema']:

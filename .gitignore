@@ -7,6 +7,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 /flux_config.sh
+/flux_site.json
 local-runtime/
 *_runtime/
 runtime/

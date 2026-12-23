@@ -10,6 +10,7 @@ import textwrap
 import unittest
 
 import flux_api
+from core_only import setUpModule  # noqa: F401,E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TECH = json.loads((ROOT / 'tests' / 'fixtures' / 'generic_a.json').read_text())

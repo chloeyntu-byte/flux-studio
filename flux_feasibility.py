@@ -13,6 +13,7 @@ CLI (JSON lines, one design per line on stdin; one result per line on stdout):
 import argparse
 import copy
 import json
+from _vendor.vco_shared import edautil
 import sys
 import time
 from pathlib import Path
@@ -33,9 +34,7 @@ def save_snapshot(library, path):
     import backend
     snap = snapshot_from_entry(backend.LIBRARIES.get(library))
     path = Path(path)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(snap, indent=1, sort_keys=True))
-    tmp.replace(path)
+    edautil.atomic_write_text(str(path), json.dumps(snap, indent=1, sort_keys=True))
     return snap
 
 

@@ -1,4 +1,4 @@
-"""The headless API on the public core: one built-in structure, no structure pack, no interface-file module.
+"""The headless API of the core alone: one built-in structure, no structure pack, no interface-file module.
 
 Covers catalog / version / check / generate / sketch / form rules / passive registry / compat / extent and the
 structured refusal of a structure whose pack is not loaded.  Only the fictional example technology is used.
@@ -20,6 +20,7 @@ DESIGN = {'model': 'differential_inductor', 'parameters': {'turns': 2, 'width': 
                                                            'ring_enabled': False}}
 
 
+@unittest.skipIf((ROOT / 'builtin_packs').is_dir(), 'for a tree without the built-in structure packs')
 class PublicApiCoreTests(unittest.TestCase):
     def setUp(self):
         isolate_packs(self)

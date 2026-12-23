@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.4.0 — 2026-12-23
+
+- **New interface.** Two pages: **Layout** and **EM simulation**. The preview follows while you type; validation is one line with the details behind **Show**; library, files and rarely used actions moved to the title bar and **More**. Every setting explains itself on hover.
+- **Single run, Sweep and Optimize are separate modes** of the EM simulation page, each with its own settings. The solver settings no longer have a page of their own: **EM settings…** opens them in a window (Frequency, Accuracy, Files, Jobs, Advanced).
+- Results: a first chart appears by itself, results opened later offer the metrics that were measured, the run log and the solver log of each result open from its right-click menu.
+- **Environment detection without configuration** (`site_detect.py`): when `PATH` and the environment name none, Flux looks for the installed Virtuoso, Spectre and EMX (installation variables, the installation the workspace `cds.lib` points into, beside other Cadence tools, usual folders) and for the license file; `FLUX_SITE_SEARCH=no` switches it off. The EMX layer map is matched to the process file. Load library offers recent workspaces; `flux_doctor.py` reports what was found.
+- Technology files: **More > Open technology file…** or `--technology FILE` (`example` for the bundled one) works on the full Layout page and saves geometry with **Save geometry…**.
+- EM solvers are described by profiles (`solver_profiles/`); the external command-line solver keeps its template, placeholders and result pattern. Command hooks can wrap every native child (`--command-wrapper`, `VCO_COMMAND_WRAPPER`).
+- **Changed:** in a Passive_TOP assembly a leg on another layer (`assembly_leg_layer`), undeclared metal under a leg (`assembly_undeclared_area`) and missing leg-layer rules are warnings, no longer errors. Relative paths in a symlinked `cds.lib` start at the folder of the link, as in Virtuoso.
+- One run log (`flux_run.log`) per results folder, with an index of all runs.
+- Structure-specific geometry and rules left the core: `differential_pack.py` holds the one built-in structure and uses the same interface as every other pack. The repository is now a plain copy of the development tree without the separate structure packs.
+
 ## v1.3.3 — 2026-12-21
 
 - EMX as root: when the design user is root itself (the design was opened by root, as on a single-user machine), root runs EMX directly, as it already ran the layout; solver outputs are written with umask 022. `TFGEN_ALLOW_ROOT=0` refuses it; multi-user setups keep the non-root design user.

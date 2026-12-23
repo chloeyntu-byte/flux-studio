@@ -8,17 +8,19 @@
     out['pins']                                      # every pin incl. PCT/SCT: name, role, layer, bbox
     flux_api.version()                               # commit, dirty, catalog_sha256, em_dep_version
     flux_api.sketch(design)                          # offline drawing, nominal stack without a technology
-    flux_api.form_rules('coplanar_transformer')      # form: groups, zh labels, enabled_when, constraints
+    flux_api.form_rules('differential_inductor')     # form: groups, zh labels, enabled_when, constraints
 
 ``design`` is the usual Flux design dict ``{"model", "parameters", "layers"}``
-(library/cell optional).  Stored designs (former transformer_implicit files,
-files without winding_style / leg_placement) are migrated exactly as when the
+(library/cell optional).  Stored designs (former model ids, files without the
+newer options) are migrated exactly as when the
 UI imports them.  ``technology`` is a Flux technology snapshot
 (``flux.technology.snapshot.v1``, see flux_feasibility.save_snapshot), a path
 to one, or a raw technology dict as loaded by ``technology.load_technology``.
 Nothing here runs Virtuoso or EMX.  See docs/FLUX_API.md.
 """
 import copy
+import functools
+import inspect
 import json
 from pathlib import Path
 
@@ -26,6 +28,7 @@ import leg_gaps
 import structures
 
 CATALOG_SCHEMA = 'flux.catalog.v1'
+QUICK_SCHEMA = 'flux.quick_model.v1'
 RESULT_SCHEMA = 'flux.generate.v1'
 
 PIN_ROLES = {
@@ -251,10 +254,10 @@ def _input_issues(design):
 def normalize(design, stored=False):
     """Migrated, defaults-completed design (raises ValueError when invalid).
 
-    A former transformer_implicit design is always migrated.  ``stored=True``
-    reads the design like a saved file (a missing winding_style means
-    legacy_spiral); otherwise missing keys take the schema defaults of a new
-    design (symmetric_interwoven; leg_placement inferred from the turns).
+    A design under a former model id is always migrated.  ``stored=True``
+    reads the design like a saved file (a missing option means what files
+    written before it existed meant); otherwise missing keys take the schema
+    defaults of a new design.
     """
     import backend
     errors, unused = _input_issues(design)
@@ -343,11 +346,10 @@ def _verify_range_ends(design, technology, stored, built, ranges):
     """Make min/max values that really generate when written back.
 
     The geometric range (legs on the outer flat, nested enclosure, TAP lead
-    between legs, field domain) does not see everything a gap changes: a
-    paired winding's half-length point, and so its TAP stack, moves with its
-    leg gap.  Each end is therefore generated with that value written into
-    the winding's own field (coplanar: primary_/secondary_terminal_gap; the
-    differential inductor: terminal_gap); if it fails, the end moves towards
+    between legs, field domain) does not see everything a gap changes (a TAP
+    stack can move with it).  Each end is therefore generated with that value
+    written into the winding's own gap field (the differential inductor:
+    terminal_gap); if it fails, the end moves towards
     the design's own (working) gap by bisection on the grid.  The geometric
     bounds stay as ``geometric_min`` / ``geometric_max``; ``verified`` is True.
     """
@@ -624,12 +626,75 @@ def passive_assemble_interface(iface, technology, legs=True, reroot=False, desig
                                               options=options, include_geometry=include_geometry)
 
 
+def passive_top_build(iface=None, assembly=None, technology=None, out_dir=None, native=None, cell=None, designs=None,
+                      options=None, write_oa=True, export_gds=True, write_interface=True):
+    """Assemble Passive_TOP of an interface (or a flux.assembly.v1) and, with a ``native`` context, write the OA cell
+    and stream the GDS.  Returns ``flux.passive_top.build.v1`` ``{ok, status: built|assembled|failed, stage, errors,
+    warnings, interface, assembly, gds, cell, oa, geometry_hash, em_dep_hash, em_status: not_solved}``; never raises.
+    docs/FLUX_API.md section 15."""
+    import flux_flow
+    return flux_flow.passive_top_build(iface=iface, assembly=assembly, technology=technology, out_dir=out_dir,
+                                       native=native, cell=cell, designs=designs, options=options, write_oa=write_oa,
+                                       export_gds=export_gds, write_interface=write_interface)
+
+
+def passive_top_emx(build=None, run_dir=None, em_spec=None, emx_options=None, quick=False, spectre=True, capacity=True,
+                    emx='solve', **build_args):
+    """EMX of a built Passive_TOP (``build``: the passive_top_build result of this process, or the build arguments),
+    the nport checks and the EM record.  ``emx='none'`` draws only.  Returns ``flux.passive_top.emx.v1`` ``{ok,
+    status: trusted|untrusted|stale|quick|geometry_only|failed, interface, gds, snp, em_status, trusted, errors,
+    warnings}``; never raises.  docs/FLUX_API.md section 15."""
+    import flux_flow
+    return flux_flow.passive_top_emx(build=build, run_dir=run_dir, em_spec=em_spec, emx_options=emx_options, quick=quick,
+                                     spectre=spectre, capacity=capacity, emx=emx, **build_args)
+
+
+def em_status(iface, expected_solver=None):
+    """Is the EM result of an interface up to date?  Flux is the only judge (interface_v1.em_status, scheme b).
+    ``{ok, status: fresh|stale|missing, fresh, reasons: [{code, message}], em_dep, errors, warnings}``; never raises."""
+    import flux_flow
+    return flux_flow.em_status(iface, expected_solver=expected_solver)
+
+
+def passive_top_flow(profile, command_wrapper=None, status_interval=10.0, install_signals=True):
+    """Run a ``flux.flow.profile.v1`` profile (dict or JSON file): build, EMX or draw only, em_status; writes
+    status.json.  ``exit_code`` 0 / 1 / 2 / 3 as the tool rules.  docs/FLUX_API.md section 15."""
+    import flux_flow
+    return flux_flow.passive_top_flow(profile, command_wrapper=command_wrapper, status_interval=status_interval,
+                                      install_signals=install_signals)
+
+
+def describe():
+    """Capability list (``flux describe --json``): version, commit, API list, schema versions, commands, exit codes."""
+    import flux_flow
+    return flux_flow.describe()
+
+
 def passive_tune(iface, magnet, technology, structures=None, prior=None, bias=None, tolerance=0.10, top_k=5, seed=0,
                  confirm_k=3, search=None, limits=None, legs=None, require_k=None, q_floor=None):
-    """Auto-tuning of interface magnets: not part of this edition (status ``fmp_unavailable``)."""
-    return dict(schema='flux.passive.tune.v1', ok=False, status='fmp_unavailable', warnings=[],
-                errors=[dict(code='fmp_unavailable', message='Auto-tuning is not part of this edition of '
-                                                           'Flux Studio.')])
+    """Auto-tune one interface magnet over every structure of its class: quick models of a separate model fitter,
+    Flux feasibility, then the best candidates confirmed with the exact structure switch in the interface.  Returns
+    flux.passive.tune.v1 with ``selected.switch_spec``.  Never raises (``tune_failed``; status ``fmp_unavailable`` in
+    an edition without the tuner).  ``legs``: leg limits of the magnet, making leg length and per-winding pitch search
+    variables.  ``require_k``: a transformer's k must meet its signed target for ``target_met``; by default L alone
+    decides and k is a soft search term.  ``q_floor``: the minimum winding Q the result must keep."""
+    try:
+        import passive_tune as pt
+    except ImportError as exc:
+        if getattr(exc, 'name', None) != 'passive_tune':
+            raise
+        return dict(schema='flux.passive.tune.v1', ok=False, status='fmp_unavailable', warnings=[],
+                    errors=[dict(code='fmp_unavailable', message='Auto-tuning is not part of this edition of Flux Studio.')])
+    try:
+        return pt.tune(iface, magnet, technology, structures=structures, prior=prior, bias=bias, tolerance=tolerance,
+                       top_k=top_k, seed=seed, confirm_k=confirm_k, search=search, limits=limits, legs=legs,
+                       require_k=require_k, q_floor=q_floor)
+    except Exception as exc:
+        _reraise_optional(exc)
+        import traceback
+        return dict(schema=pt.TUNE_SCHEMA, ok=False, warnings=[],
+                    errors=[dict(code='tune_failed', message='%s: %s' % (type(exc).__name__, exc),
+                                 trace=traceback.format_exc()[-2000:])])
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -659,10 +724,10 @@ def catalog_sha256(body):
 def em_dep_version():
     """EM dependency scheme of the interface-file writer; None in an edition without it."""
     try:
-        import flux_interface
+        import interface_v1
     except ImportError:
         return None
-    return flux_interface.EM_DEP_VERSION
+    return interface_v1.EM_DEP_VERSION
 
 
 def _version(body):
@@ -887,7 +952,8 @@ def tap_capability(technology=None, structures=None, design=None, offsets=True):
     """{structures: {id: {CT | PCT | SCT | PCT+SCT: {capable, probe, tried, codes, reason?, design_check?}}},
     nominal, ...}: which centre TAPs each structure draws on this technology, decided by generating probe designs
     (nominal stack without one); capable null = no probe drew it (not proven impossible); ``design`` checks the
-    caller's own parameters too; ``offsets``: stacked min_offset (g_min of coupling_gap) per layer set."""
+    caller's own parameters too; ``offsets``: min_offset (smallest offset parameter) per layer set, where a
+    structure has one."""
     import flux_ds
     return flux_ds.tap_capability(technology, structures, design, offsets)
 
@@ -1015,7 +1081,7 @@ def default_layers(model, technology, parameters=None, layers=None):
     design_digest is the hand-off's ``flux_design_sha256``: the library default (backend.fill_layers) of every role
     the design uses (``tap`` / ``secondary_tap`` only when it has such a TAP, ``lead`` never; ``tap`` is moved off
     the body and underpass metals only when the stack has a third metal, with two metals it may equal one of them;
-    same-side paired coplanar transformers keep their own set), and None for a given role the design does not use.
+    a structure pack may keep its own set), and None for a given role the design does not use.
     With ``layers=None`` it is the complete default set.  ``parameters`` (defaults filled in) decide which roles
     are used.  Raises ValueError for an unknown model or an unusable technology."""
     import backend
@@ -1046,22 +1112,51 @@ def design_digest(design, stored=False):
 
 def quick_model(design, technology=None, f_hz=None, f0_hz=None, legs=None, elements=True, name=None, gate=None,
                 pack=None):
-    """flux.quick_model.v1 of one design (docs/FLUX_API.md 12.2): the quick parametric model of a separate model-fitting tool,
-    not part of this edition: ``status`` is ``fmp_unavailable`` for a valid design (with design_sha256 and the Flux
-    version) and ``invalid_input`` for a bad one.  Never raises."""
-    import flux_quick
+    """flux.quick_model.v1 of one design (docs/FLUX_API.md 12.2): the quick parametric model of a separate model
+    fitter on the realized design, plus design_sha256 (design_digest) and the Flux version.  ``legs``: None (only the
+    design's own leads), {'length_um': x} or {std port: {'length_um': x}}.  Never raises: status ok /
+    fit_gate_failed / out_of_domain / unsupported_structure / invalid_input / fmp_unavailable (no fitter)."""
+    try:
+        import flux_quick
+    except ImportError:
+        return _quick_unavailable(design)
     try:
         return flux_quick.quick_model(design, technology=technology, f_hz=f_hz, f0_hz=f0_hz, legs=legs,
                                       elements=elements, name=name, gate=gate, pack=pack)
     except Exception as exc:
         _reraise_optional(exc)
-        return dict(schema=flux_quick.QUICK_SCHEMA, status='invalid_input', warnings=[], reasons=[str(exc)],
+        return dict(schema=QUICK_SCHEMA, status='invalid_input', warnings=[], reasons=[str(exc)],
                     errors=[dict(code='quick_model_failed', message='%s: %s' % (type(exc).__name__, exc))])
 
 
+def _quick_unavailable(design):
+    """quick_model without the fitter: check the design and digest it, then report ``fmp_unavailable``."""
+    import passive_registry as reg
+    ident = _source_version()
+    out = dict(schema=QUICK_SCHEMA, status='ok', structure=None, reasons=[], errors=[], warnings=[],
+               flux={k: ident.get(k) for k in ('commit', 'dirty', 'source')})
+    issues, unused = _input_issues(design)
+    if issues:
+        out.update(status='invalid_input', errors=issues, reasons=[e['message'] for e in issues])
+        return out
+    try:
+        canonical = canonical_design(design)
+        out['design_sha256'] = design_digest(design)
+    except ValueError as exc:
+        out.update(status='invalid_input', reasons=[str(exc)], errors=[dict(code='invalid_design', message=str(exc))])
+        return out
+    structure = canonical['model']
+    out['structure'] = structure
+    out['class'] = reg.structure_class(structure) if structure in reg.STRUCTURE_DATA else None
+    out['parameters'] = copy.deepcopy(canonical['parameters'])
+    reason = 'The quick-model fitter is not part of this edition.'
+    out.update(status='fmp_unavailable', reasons=[reason], errors=[dict(code='fmp_unavailable', message=reason)])
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------------
-# Optional modules: editions without them answer with a structured "unavailable" result instead of an ImportError.
-OPTIONAL_MODULES = frozenset(('flux_interface', 'flux_roles', 'flux_tune'))
+# Optional modules: an edition without one answers with a structured "unavailable" result, not an ImportError.
+OPTIONAL_MODULES = frozenset(('interface_v1', 'layer_roles', 'passive_tune', 'flux_flow', 'flux_quick'))
 
 
 def _reraise_optional(exc):
@@ -1078,8 +1173,6 @@ def _unavailable(name, module):
 
 
 def _guard_optional(function):
-    import functools
-
     @functools.wraps(function)
     def call(*args, **kwargs):
         try:
@@ -1092,11 +1185,9 @@ def _guard_optional(function):
 
 
 def _guard_public_functions():
-    import inspect
     namespace = globals()
     for name, value in list(namespace.items()):
-        if (not name.startswith('_') and inspect.isfunction(value) and value.__module__ == __name__
-                and not hasattr(value, '__wrapped__')):
+        if not name.startswith('_') and inspect.isfunction(value) and value.__module__ == __name__:
             namespace[name] = _guard_optional(value)
 
 

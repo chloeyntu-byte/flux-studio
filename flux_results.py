@@ -4,8 +4,8 @@ SNPFit is a sibling application with its own interpreter and public JSON API.
 Native environment snapshots are passed only in private requests, never logs.
 """
 import copy
-import hashlib
 import json
+from _vendor.vco_shared import edautil
 import os
 from pathlib import Path
 import pwd
@@ -20,10 +20,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def _sha(path):
-    digest=hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda:stream.read(1024*1024),b''):digest.update(block)
-    return digest.hexdigest()
+    return edautil.sha256_file(path)
 
 
 def _private_json(path,value):
@@ -85,10 +82,12 @@ def discover_snpfit():
         candidates=[Path(override).expanduser()]
     else:
         siblings=ROOT.parent
-        candidates=[ROOT/'snpfit_launcher'] if (ROOT/'snpfit_launcher'/'launch').is_file() else [siblings/'snpfit_studio']+sorted(siblings.glob('snpfit_studio_*'))
+        bundled=ROOT/'snpfit_launcher'
+        candidates=[bundled] if (bundled/'launch').is_file() else [siblings/'snpfit_studio']+sorted(siblings.glob('snpfit_studio_*'))
     valid=[]
     for p in candidates:
-        if p.is_dir() and (p/'launch').is_file() and ((p/'snpfit'/'integration_api.py').is_file() or (p == ROOT/'snpfit_launcher' and (ROOT/'snpfit'/'integration_api.py').is_file())):
+        if p.is_dir() and (p/'launch').is_file() and ((p/'snpfit'/'integration_api.py').is_file() or
+                                                 (p==ROOT/'snpfit_launcher' and (ROOT/'snpfit'/'integration_api.py').is_file())):
             resolved=p.resolve()
             if resolved not in valid:valid.append(resolved)
     if not valid:raise ValueError('SNPFit Studio integration was not found beside Flux. Set TFGEN_SNPFIT_ROOT to its application directory.')
@@ -103,7 +102,7 @@ def _request(row,source,out,require_fit=True):
     r=_selected(row,source);identity=r['source'];network=r['network'];ports=network['ports']
     freq=sorted({float(m.get('reported_frequency_hz',m['frequency_hz'])) for m in r['metrics']})
     if require_fit and len(freq)<2:
-        raise ValueError('Fitting needs at least two actual simulated frequencies. Add frequencies in EMX Settings and rerun.')
+        raise ValueError('Fitting needs at least two actual simulated frequencies. Add frequencies in EM settings… and run it again.')
     signals=ports['signals'];terminals=ports['terminals'];windings={}
     for t in terminals:
         if t['name'] in signals and t.get('endpoint') in ('positive','negative'):

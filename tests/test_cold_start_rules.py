@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from core_only import setUpModule  # noqa: F401,E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CASE = r'''

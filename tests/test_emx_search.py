@@ -29,7 +29,7 @@ class SearchTests(unittest.TestCase):
                        {'name': 'flag', 'type': 'boolean'},
                        {'name': 'optional', 'optional': True},
                        {'name': 'layers.body', 'type': 'enum', 'options': ['M1', 'M2']},
-                       {'name': 'structure', 'type': 'enum', 'options': ['compact', 'wide']}]
+                       {'name': 'structure', 'type': 'enum', 'options': ['layout', 'layout_v2']}]
 
     def test_sweep_pairs_and_independent(self):
         axes = [{'name': name, 'sampling': 'step', 'minimum': 0, 'maximum': 2.5, 'step': 1, 'group': 'pair'} for name in ('x', 'y')]
@@ -51,9 +51,9 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(list(SearchSpace(self.fields, [dict(name='optional', sampling='choices', values=[None, 1])]).iter_sweep()), [{'optional':None},{'optional':1.0}])
 
     def test_apply_does_not_mutate(self):
-        original = {'parameters': {'x': 1}, 'layers': {'body': 'M1'}, 'structure':'compact'}
-        result = apply_values(original, {'x':2, 'layers.body':'M2', 'structure':'wide'})
-        self.assertEqual(result, {'parameters': {'x': 2}, 'layers': {'body': 'M2'}, 'structure':'wide'})
+        original = {'parameters': {'x': 1}, 'layers': {'body': 'M1'}, 'structure':'layout'}
+        result = apply_values(original, {'x':2, 'layers.body':'M2', 'structure':'layout_v2'})
+        self.assertEqual(result, {'parameters': {'x': 2}, 'layers': {'body': 'M2'}, 'structure':'layout_v2'})
         self.assertEqual(original['parameters']['x'], 1)
 
     def test_objectives_constraints_and_full_pareto(self):

@@ -10,10 +10,14 @@ import re
 import shutil
 import stat
 
+import site_detect
+
 ROOT = Path(__file__).resolve().parent
 LAST_RUNTIME = None      # the most recent discovery, for diagnostics only: authorization uses the snapshot that runs the job
 NATIVE_ISOLATION_KEYS = ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONHOME',
     'PYTHONPATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'QT_PLUGIN_PATH')
+NO_WORKSPACE = 'Cannot locate a workspace with cds.lib.'      # the UI starts empty on these two, they are no failure
+NO_LIBRARIES = 'No design library with a technology is in {}.'
 ENVIRONMENT_KEYS = frozenset(('PATH', 'CDS_LIC_FILE', 'LM_LICENSE_FILE',
     'CDSHOME', 'IC_HOME', 'CDS_ROOT', 'CDS_INST_DIR', 'OA_HOME',
     'CDS_AUTO_64BIT') + NATIVE_ISOLATION_KEYS)
@@ -136,6 +140,16 @@ def discover_source_process(workspace=None):
     if len(candidates) == 1:
         return candidates[0]
     return None
+
+
+def editor_workspaces():
+    """Working folders of this account's open Virtuoso sessions that hold a cds.lib."""
+    found = []
+    for entry in Path('/proc').iterdir():
+        item = _process(entry.name) if entry.name.isdigit() else None
+        if item and item['uid'] == os.getuid() and item['workspace'] not in found and (Path(item['workspace']) / 'cds.lib').is_file():
+            found.append(item['workspace'])
+    return found
 
 
 def _workspace(start):
@@ -446,7 +460,7 @@ def discover_runtime(context=None, workspace=None, cds_lib=None):
     else:
         target_workspace = initial or (Path(source['workspace']) if source else None)
     if target_workspace is None:
-        raise ValueError('Cannot locate a workspace with cds.lib. Put the project beside the workspace cds.lib, launch from a layout menu, or set TFGEN_WORKSPACE in flux_config.sh.')
+        raise ValueError(NO_WORKSPACE + ' Put the project beside the workspace cds.lib, launch from a layout menu, or set TFGEN_WORKSPACE in flux_config.sh.')
     target_workspace = target_workspace.resolve()
     mapping_value = cds_lib or context.get('cds_lib') or os.environ.get('TFGEN_CDS_LIB')
     mapping = resolve_mapping(target_workspace, mapping_value)
@@ -472,6 +486,14 @@ def discover_runtime(context=None, workspace=None, cds_lib=None):
     environment.update(_captured_environment(context.get('environment', {})))
     explicit = os.environ.get('TFGEN_VIRTUOSO')
     binary = _executable(explicit or (source or {}).get('executable') or 'virtuoso', environment.get('PATH'))
+    found_by, warnings = None, []
+    if not binary and not explicit and not source:
+        offered = site_detect.installations('virtuoso', dict(os.environ, PATH=environment.get('PATH') or ''), mapping)
+        if offered:
+            binary, found_by = offered[0]
+            if len(offered) > 1:
+                warnings.append('Virtuoso {} is used ({}); also installed: {}. TFGEN_VIRTUOSO selects another one.'.format(
+                    binary, found_by, ', '.join(path for path, _source in offered[1:])))
     if not binary:
         raise ValueError('Cannot find a usable Virtuoso executable. Launch Flux from its layout menu, or set TFGEN_VIRTUOSO in flux_config.sh.')
     env_file = cadence_env_file(default=default_cadence_env())   # same discovery as nport_checks: bridge script beside Flux / on PATH
@@ -491,7 +513,6 @@ def discover_runtime(context=None, workspace=None, cds_lib=None):
         raise ValueError('Cannot choose the design user: Flux runs as uid {} but {} not owned by it (expected uid {}). '
                          'Run Flux as the workspace owner, or set TFGEN_RUN_USER in flux_config.sh.'.format(
                              mine, '; '.join('{} is {}'.format(p, t) for p, t in wrong), mine))
-    warnings = []
     if pwd.getpwnam(run_user).pw_uid == 0:
         if wrong:
             raise ValueError('Refusing to run native tools as root: {} not owned by the running account (expected '
@@ -501,12 +522,17 @@ def discover_runtime(context=None, workspace=None, cds_lib=None):
         if problem:
             raise ValueError('Refusing to run native tools as root: ' + problem +
                              '. Fix the owner and permissions, or run Flux as the workspace owner.')
-        warnings = check_root_mapping(mapping, environment)
+        warnings += check_root_mapping(mapping, environment)
+    license_path = None
+    if not env_file:
+        license_path = site_detect.license_file(binary, environment)
+        if license_path:
+            environment['CDS_LIC_FILE'] = license_path
     helpers = helper_directories(binary)
     snapshot = dict(workspace=str(target_workspace), cds_lib=str(mapping), virtuoso=binary,
         user=run_user, environment=environment, env_file=env_file,
         helper_dirs=helpers, source='explicit configuration' if explicit else
-        ('running Virtuoso' if source else 'launch PATH'), source_pid=(source or {}).get('pid'), warnings=warnings,
+        ('running Virtuoso' if source else found_by or 'launch PATH'), license_file=license_path, source_pid=(source or {}).get('pid'), warnings=warnings,
         design_root=os.environ.get('TFGEN_DESIGN_ROOT') or None)
     LAST_RUNTIME = snapshot
     return snapshot
@@ -608,7 +634,7 @@ def root_native_allowed(runtime):
 
 
 def public_runtime(snapshot):
-    return {key: value for key, value in snapshot.items() if key != 'environment'}
+    return {key: value for key, value in snapshot.items() if key not in ('environment', 'license_file')}
 
 
 def permitted_library(library_path, workspace, technology, context=None, runtime=None):

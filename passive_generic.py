@@ -187,7 +187,7 @@ def reroot_legs(assembly, iface, technology, only=None):
     ``{magnet, leg, old, new, delta_um}``; a leg whose first segment does not run along the terminal's access
     direction is reported with ``code: leg_reroot_unsupported`` and left as it is.
     """
-    import flux_interface
+    import interface_v1
     import passive_top
     frame_magnets = {m['name']: m for m in (iface.get('passive') or {}).get('magnets', [])}
     records = []
@@ -237,17 +237,17 @@ def assemble_interface(iface, technology, legs=True, reroot=False, designs=None,
 
     ``legs=False``: every magnet at its placement, coil stage, no legs, no connection-point pins, no PGS lead
     (not a contract Passive_TOP: for viewing, coil-only EM and the quick models).  ``legs=True``:
-    flux_interface.assembly_from_interface (contract mode); ``reroot=True`` moves the leg roots onto the coil
+    interface_v1.assembly_from_interface (contract mode); ``reroot=True`` moves the leg roots onto the coil
     terminals first (see :func:`reroot_legs`; needed after a structure switch that moved a terminal);
     ``reroot='auto'`` assembles as written and re-roots only the legs that then fail to meet their coil
     (``assembly_leg_disconnected`` / ``assembly_leg_over_coil``).
     Returns the assembly result plus ``stage``, ``reroot`` and ``ports`` ({magnet: {std port: [pin names]}}).
     """
     import flux_api
-    import flux_interface
+    import interface_v1
     import passive_top
     if legs:
-        asm = flux_interface.assembly_from_interface(iface, designs=designs, options=options)
+        asm = interface_v1.assembly_from_interface(iface, designs=designs, options=options)
         records, stage = [], 'coil+legs'
         if reroot == 'auto':
             first = flux_api.generate_assembly(copy.deepcopy(asm), technology)

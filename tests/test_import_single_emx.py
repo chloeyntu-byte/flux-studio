@@ -1,4 +1,4 @@
-"""import a minimal optimized-parameter JSON and run one EMX point of the applied layout."""
+"""F4: import a minimal optimized-parameter JSON and run one EMX point of the applied layout."""
 import copy
 import json
 import os
@@ -120,7 +120,7 @@ class SingleEMXButtonTests(unittest.TestCase):
             page = EMXPage(root, lambda: copy.deepcopy(current))
             page.pack(fill='both', expand=True)
             root.update()
-            self.assertEqual(page.single_btn.cget('text'), 'Run single EMX')
+            self.assertIn('single', page.mode_switch.buttons)
             page.v['output'].set(tempfile.gettempdir())
             page.mode.set('optimize')
             page.axes = {'width': dict(name='width', sampling='linear', minimum=1, maximum=3, count=3)}

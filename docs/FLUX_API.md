@@ -450,11 +450,11 @@ print([pin['name'] for pin in out['pins']])
 | `point_tolerance_um` | 0.005 | a connection point must be drawn at its point in both coordinates within this |
 | `check_spacing` | true | same-layer spacing/shorts between instances and rings |
 
-- `constraints` (hierarchy contract 13.2; `"contract"` = the layer groups the technology file declares in `contract_constraints`, example: `examples/generic_technology.json`; without that declaration contract mode reports `assembly_contract_constraints`):
-  `leg_layers` (signal legs only on these: `assembly_leg_layer`; a TAP lead elsewhere warns `assembly_tap_lead_layer`),
+- `constraints` (hierarchy contract 13.2; `"contract"` = the layer groups the technology file declares in `contract_constraints`, example: `examples/generic_technology.json`; without that declaration the leg-layer and leg-shadow rules are not applied and contract mode warns `assembly_no_leg_layer_rules`):
+  `leg_layers` (signal legs only on these; a leg elsewhere warns `assembly_leg_layer`; a TAP lead elsewhere warns `assembly_tap_lead_layer`),
   `leg_shadow_layers` (no Passive shape or via metal with area inside a leg's metal footprint beyond its winding:
   `assembly_leg_shadow`), `keepouts` (`[{layer, bbox, name}]`, any shared area: `assembly_keepout`), `passive_areas`
-  (declared Passive areas; other Passive metal in a leg footprint must lie inside one: `assembly_undeclared_area`),
+  (declared Passive areas; other Passive metal in a leg footprint should lie inside one; otherwise it warns `assembly_undeclared_area`),
   `min_leg_width` (`assembly_min_leg_width`). Overlaps are shared areas of the actual shapes (> 1e-6 um^2), so
   touching shapes are not reported.
 
@@ -1037,7 +1037,7 @@ flux_api.default_layers('differential_inductor', tech, params, {'body': 'M9'})  
 ```
 
 The library default metals of a structure on a technology (snapshot or technology dict) -- `backend.final_layers` /
-`backend.fill_layers` over `backend.model_layer_defaults`, the one rule the Load JSON import (the GUI draft) and this
+`backend.fill_layers` over `backend.model_layer_defaults`, the one rule the design-file import (**Open…**, the GUI draft) and this
 function share. The result is the **overlay** to lay over `layers` (the roles the design names) to get the layers the
 draft Flux builds holds, i.e. `{**layers, **default_layers(...)}`: the library default of every role the design uses
 (`pgs`, `ring`, `ground_route` always; `tap` / `secondary_tap` only when the design has such a TAP); `tap` is the
@@ -1058,7 +1058,7 @@ dirty, source}` and `status: fmp_unavailable` with the reason. It never raises a
 
 ### 12.3 Hand-off package ds.flux_handoff.v1
 
-`app.py --design FILE` and the menu Load JSON accept `{"schema": "ds.flux_handoff.v1", "design": {...},
+`app.py --design FILE` and **Open…** accept `{"schema": "ds.flux_handoff.v1", "design": {...},
 "ds_handoff": {...}}`, the package VCO Design Studio writes. Module `ds_handoff.py` (pure helpers, no Tk, no disk).
 The schema and key names are a frozen interface shared with VCO Design Studio, which reads the records below.
 
@@ -1103,7 +1103,7 @@ workspace folder in a file dialog, choose one of the libraries it defines; or `T
 docs/PORTABILITY.md). Flux does not create libraries: every generated cell is written into that library
 (`backend.register_library` -> `backend.generate` -> `cadence.write_cell`, checked against the library's `readPath`
 and attached technology). `workspace_library.py` is the pure part (cds.lib parsing: quotes, INCLUDE / SOFTINCLUDE,
-UNDEFINE, relative paths from the real file's folder, `#` / `--` as separate words only).
+UNDEFINE, relative paths from the folder of the file as named, i.e. of the link for a symlink, `#` / `--` as separate words only).
 
 While a library is bound the session is **locked to its technology**: the library list shows only that library and
 every metal comes from its attached technology. A hand-off package whose `design.layers` name a metal that technology
@@ -1122,11 +1122,11 @@ table and the status line after the import.
 ### 12.4 app.py --design FILE [--context JSON]
 
 Loads FILE (tfgen.design.v1 / v2, minimal JSON, ds.flux_handoff.v1) into the draft on start, via `load_design_file`,
-the Load JSON path. Until a library with a PDK is bound the file waits and is applied as soon as one is loaded -- no
+the **Open…** path. Until a library with a PDK is bound the file waits and is applied as soon as one is loaded -- no
 error exit. While it waits the draft already shows the file's parameters and the status names what is missing.
 A hand-off's `ds_handoff.em_hint` (`{f_min_hz, f_max_hz, f0_hz}`) fills the EMX solver frequencies once per hand-off
 (a low point of at most 0.2 GHz, `f0`, `2*f0`, a regular grid up to `f_max_hz`; `ds_handoff.em_hint_frequencies`),
-as a list the user can edit in EMX Settings.
+as a list the user can edit in EM settings.
 
 ### 12.5 switch_structure without an interface
 
@@ -1148,7 +1148,7 @@ layout; inductors are always `L1 L2 [CTAP]`. Callers map by the labels of `snp_p
 
 Code: `em_solver.py` (command templates, ports, run.sh text, result location, user defaults) and `emx_adapter.py`
 (jobs, stages, import).  EMX is unchanged: its command line is byte-identical to before (locked by
-`tests/test_em_solver.py`).  The page selects the solver (EMX / external solver) at the top of "EM solver"; both share
+`tests/test_em_solver.py`).  **EM settings…** on the EM simulation page selects the solver (EMX / external solver) at its top; both share
 one set of fields that load the values of the selected solver (each solver keeps its own values).  The external
 solver's name on the page is its Label setting (default "External solver", or `FLUX_EXTERNAL_SOLVER_LABEL`).
 
@@ -1195,7 +1195,7 @@ the requested grid in the record (a warning notes a difference).
 
 ### 13.2 Submit to server
 
-Run group: Local run / Submit to server, for EMX and the external solver.  "Submit command" (or
+EM settings > Jobs: On this machine / Submit to server, for EMX and the external solver.  "Submit command" (or
 `FLUX_SUBMIT_COMMAND`) is the command of your own scheduler with `{script}` (required: the run.sh of the job) and
 optional `{account}` `{queue}` `{cpu}` `{mem}` `{log}`, filled from the Account / Queue / CPU / Mem fields (or
 `FLUX_SUBMIT_ACCOUNT` ...).  The command must wait until the server job has finished (a blocking / interactive
@@ -1204,7 +1204,7 @@ submission).  Flux writes `run.sh` (mode 0755, through `jobfiles`) into the job 
 managed child (stdout and stderr to `run.log`, the same as `2>&1 |tee run.log`; no `&`).  Timeout and Stop apply to
 that process (Stop ends the local submission client; whether the server job is also cancelled depends on your
 scheduler).  Afterwards the result is located and imported like a local run.  The equivalent command is shown
-(read-only) in the Run group and recorded as `execution.submit_command`.  `parallel` larger than `cpu` gives a
+(read-only) there and recorded as `execution.submit_command`.  `parallel` larger than `cpu` gives a
 hint, no error.  Every child (solver, submission) starts through `_native_command`, i.e. the same run-identity
 check and `TFGEN_ALLOW_ROOT` rule as EMX.
 
@@ -1218,5 +1218,5 @@ server run `submit_argv`, `submit_command`), `solver_argv` (external: the words 
 ### 13.4 Your own defaults
 
 Site values (command templates, technology file, key, account / queue / cpu / mem) are never shipped.  Order of
-use: setting on the page, then environment (`flux_config.sh`, see `examples/flux_config.sh`), then the
-`USER_DEFAULTS` block of `em_solver.py`, which is empty in this repository.
+use: setting on the page, then environment (`flux_config.sh`, see `examples/flux_config.sh`), then an
+optional `flux_site.json` beside `em_solver.py` (git-ignored; names as in the environment). None is shipped.

@@ -28,9 +28,9 @@
 * Nets become ``<instance>_<net>``; pin names stay as given and must be unique
   over the cell (the same name inside one instance is one terminal, as in
   ``leg_pins``).  The default ``GND_PGS`` pin is renamed ``PGS_GND`` (``pgs_pins:
-  merged``, default, contract 10.6: one terminal tied to the ring / VSS in the TOP)
+  merged``, default: one terminal tied to the ring / VSS in the TOP)
   or ``<instance>__PGS_GND`` (``per_instance``).
-* ``constraints`` (contract 13.2): ``leg_layers`` (signal legs only on these),
+* ``constraints``: ``leg_layers`` (signal legs only on these),
   ``leg_shadow_layers`` (Passive draws nothing on these inside a leg footprint:
   Active's), ``keepouts`` (Active structures ``[{layer, bbox, name}]``, no
   Passive shape may overlap), ``passive_areas`` (declared Passive areas, e.g. a
@@ -63,6 +63,10 @@ import math
 import os
 import re
 import shlex
+try:
+    from _vendor.vco_shared import vcoif
+except ImportError:          # edition without that package: the same rules
+    import interface_hash as vcoif
 
 import geometry as geo
 import jobfiles
@@ -80,7 +84,7 @@ DIRECTIONS = {'bottom': (0, -1), 'top': (0, 1), 'left': (-1, 0), 'right': (1, 0)
 OPTIONS = {'pgs_ground': ('ring', 'port'), 'pgs_pins': ('per_instance', 'merged'), 'reference': ('fixed', 'local'),
            'ring_pins': ('separate', 'merged')}
 RING_ROLES = {'gnd': ('GND_RING', 'gnd_ring'), 'vdd_ac_ground': ('VDD_RING', 'vdd_ring')}
-# Contract v0.2 section 10.6: one PGS pin PGS_GND, tied to the ring / VSS in the TOP.
+# one PGS pin PGS_GND, tied to the ring / VSS in the TOP.
 DEFAULT_OPTIONS = {'pgs_ground': 'ring', 'pgs_pins': 'merged', 'reference': 'fixed', 'check_spacing': True,
                    'ring_pins': 'separate', 'shared_ground_nets': [], 'contract': False, 'point_tolerance_um': 0.005,
                    'report_conflicts': False}
@@ -92,20 +96,12 @@ CONFLICT_CODES = ('assembly_ring_enclosure', 'assembly_ring_leg_cross', 'assembl
 # Contract mode (hierarchy contract): declared ports only, ring return, contract constraints.
 CONTRACT_OPTIONS = {'reference': 'local', 'pgs_ground': 'ring', 'pgs_pins': 'merged'}
 CONSTRAINT_KEYS = ('leg_layers', 'leg_shadow_layers', 'min_leg_width', 'keepouts', 'passive_areas')
-# Contract section 13.2 (split hierarchy): the metals legs may use and the metals under the legs that belong to Active.
-# They come only from the technology (``contract_constraints`` {leg_layers, leg_shadow_layers}, e.g. the synthetic
-# examples/generic_technology.json); there is no built-in default.  An interface with a top-level layer_rules block
-# passes its own constraints instead.
-CONTRACT_CONSTRAINTS_CODE = 'assembly_contract_constraints'
-
-
-def contract_constraints(technology=None):
-    """The constraints of contract mode declared by ``technology`` (dict or snapshot); None when it declares none."""
-    tech = technology.get('_tech', technology) if isinstance(technology, dict) else None
-    declared = (tech or {}).get('contract_constraints') if isinstance(tech, dict) else None
-    if isinstance(declared, dict) and declared.get('leg_layers'):
-        return {key: list(declared.get(key) or []) for key in ('leg_layers', 'leg_shadow_layers')}
-    return None
+# signal legs on the PDK's leg layer, the layers below the legs belong
+# to Active.  No PDK default is built in: the values come from the interface's layer_rules block (uses.leg_layers /
+# leg_keepout_below; interface_v1.constraints, layer_roles.contract_constraints) or, without one, from the
+# technology's contract_roles (layer_roles.technology_constraints); with neither the assembly gets no leg-layer
+# constraint and an assembly_no_leg_layer_rules warning.
+# A technology file may also declare them itself (``contract_constraints``), used when neither of those names any.
 GROUND_DEFAULTS = ('GND_PGS', 'GND_RING')
 
 
@@ -160,38 +156,27 @@ def emx_frequencies(extra_hz=(), base_hz=None, f_max_hz=None, harmonics=7, *, ex
 
 
 EMX_FREQUENCIES_HZ = tuple(emx_frequencies())
-HASH_GRID = 0.005
+# Interface hash rule: revision / hash dropped at a section's top level, every float on this grid, canonical JSON.
+HASH_GRID = vcoif.GRID
 
 
 def _grid(value):
-    """Interface hash rule: every float on the
-    0.005 um grid (3 decimals, no negative zero); ints, bools, strings and None unchanged."""
-    if isinstance(value, bool) or value is None:
-        return value
-    if isinstance(value, float):
-        return round(round(value / HASH_GRID) * HASH_GRID, 3) + 0.0
-    if isinstance(value, dict):
-        return {k: _grid(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_grid(v) for v in value]
-    return value
+    """The hash rule's float snapping, applied recursively (vcoif.snap_tree)."""
+    return vcoif.snap_tree(value)
 
 
 def canonical(value):
-    """Canonical form for hashing, identical to the interface definition (hier.canonical): ``revision`` /
-    ``hash`` dropped at the top level, every float on the 0.005 um grid."""
-    if isinstance(value, dict):
-        value = {k: v for k, v in value.items() if k not in ('revision', 'hash')}
-    return _grid(value)
+    """Canonical form for hashing: ``revision`` / ``hash`` dropped at the top level, floats on the grid."""
+    return vcoif.canonical_tree(value)
 
 
 def canonical_json(value):
-    return json.dumps(canonical(value), sort_keys=True, separators=(',', ':'), default=str)
+    return vcoif.canonical(value)
 
 
 def digest(value):
-    """sha256 of the canonical JSON (the interface section hash)."""
-    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+    """sha256 of the canonical JSON (the interface section hash, vcoif.section_hash)."""
+    return vcoif.section_hash(value)
 
 
 def raw_digest(value):
@@ -577,8 +562,8 @@ def winding_bounds(geometry, transform):
     box = [[cx - extent, cy - extent], [cx + extent, cy + extent]]
     turns = _bounds([p for p in geometry.get('polygons', []) if p.get('feature') == 'winding_turn'])
     if turns:
-        # a generator whose body_extent also covers side return / terminal lines (coplanar
-        # legacy_spiral: +-101.01 for turns at +-91) -> the winding turns themselves, never more than body_extent.
+        # a generator whose body_extent also covers side return / terminal lines
+        # -> the winding turns themselves, never more than body_extent.
         box = [[max(box[0][0], turns[0][0]), max(box[0][1], turns[0][1])], [min(box[1][0], turns[1][0]), min(box[1][1], turns[1][1])]]
     return transform.box(box)
 
@@ -762,17 +747,12 @@ def leg_regions(records, parts=('legs',)):
     return out
 
 
-def _normalize_constraints(constraints, errors, technology=None):
+def _normalize_constraints(constraints, errors):
     out = {key: None for key in CONSTRAINT_KEYS}
     if constraints is None:
         return out
     if constraints == 'contract':
-        constraints = contract_constraints(technology)
-        if constraints is None:
-            errors.append(_error(CONTRACT_CONSTRAINTS_CODE, 'Contract mode needs contract_constraints (leg_layers, '
-                                 'leg_shadow_layers) in the technology file; declare them there or pass explicit '
-                                 'constraints.'))
-            return out
+        constraints = {}        # leg layers resolve against the technology in assemble (_contract_leg_layers)
     if not isinstance(constraints, dict):
         errors.append(_error('assembly_constraints', 'constraints must be an object or "contract".'))
         return out
@@ -796,8 +776,39 @@ def _normalize_constraints(constraints, errors, technology=None):
     return out
 
 
+def contract_constraints(technology=None):
+    """The leg constraints ``technology`` (dict or snapshot) declares itself as ``contract_constraints``
+    {leg_layers, leg_shadow_layers}; None when it declares none."""
+    tech = technology.get('_tech', technology) if isinstance(technology, dict) else None
+    declared = tech.get('contract_constraints') if isinstance(tech, dict) else None
+    if isinstance(declared, dict) and declared.get('leg_layers'):
+        return {key: list(declared.get(key) or []) for key in ('leg_layers', 'leg_shadow_layers')}
+    return None
+
+
+def _contract_leg_layers(constraints, tech, contract, warnings):
+    """Contract mode without leg layer rules in the constraints: take the technology's contract_roles, else its
+    contract_constraints, else leave the
+    leg layers unconstrained and warn (there is no default)."""
+    if not contract or constraints.get('leg_layers') or constraints.get('leg_shadow_layers'):
+        return
+    try:
+        import layer_roles
+    except ImportError:       # without the roles-file reader only declared constraints apply
+        found = None
+    else:
+        found = layer_roles.technology_constraints(tech)
+    found = found or contract_constraints(tech)
+    if found:
+        constraints.update(found)
+    else:
+        warnings.append(_error('assembly_no_leg_layer_rules', 'Neither the interface (layer_rules) nor the technology '
+                               '(contract_roles / contract_constraints) names the leg layer and the layers under the legs; the leg-layer and '
+                               'leg-shadow rules are not applied.'))
+
+
 def is_contact_structure(keep):
-    """Contract §19: an Active contact structure -- a keep-out of kind ``contact_strip``, or ``contact`` with
+    """An Active contact structure -- a keep-out of kind ``contact_strip``, or ``contact`` with
     ``points`` / ``connection_point`` (the landing pads and strips the layout generator marks) -- is checked by the contact-strip
     rules and is no EM dependency.  A ``contact`` without them is an ordinary keep-out."""
     if not isinstance(keep, dict):
@@ -860,7 +871,7 @@ def _strip_gap(rect, boxes, layer, instance, leg, polygons, vias, records):
 
 
 def _check_contact_strips(strips, polygons, vias, landings, rules, records=None, candidates=()):
-    """Contract §19: an Active contact strip (from a capacitor / gm up to a leg landing) belongs to Active.  With
+    """An Active contact strip (from a capacitor / gm up to a leg landing) belongs to Active.  With
     the metal of its own leg it may overlap or touch, but the overlap must cover and stay inside that leg's connection-point
     box(es) (the pin is that overlap); to every other Passive metal (the other leg, the coil, other magnets, rings,
     PGS leads, via metal) the layer spacing applies, same net included (cells do not merge)."""
@@ -972,7 +983,7 @@ def _layer_span(layers):
 
 
 def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
-    """Contract section 13.2: leg metal, nothing of Passive on the leg shadow layers (the declared shadow layers; the PDK's
+    """Leg rules: leg metal, nothing of Passive on the leg shadow layers (the declared shadow layers; the PDK's
     leg_keepout_below from interface layer_rules) under the legs, Active keep-outs, leg width."""
     errors, warnings = [], []
     layers = constraints.get('leg_layers')
@@ -982,7 +993,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                 if leg['layer'] in layers:
                     continue
                 if leg.get('part') == 'legs':
-                    errors.append(_error('assembly_leg_layer', 'Leg %s.%s is on %s; legs may use only %s.'
+                    warnings.append(_error('assembly_leg_layer', 'Leg %s.%s is on %s; legs may use only %s.'
                                          % (record['name'], leg['leg'], leg['layer'], ', '.join(layers)), record['name']))
                 else:
                     warnings.append(_error('assembly_tap_lead_layer', 'TAP lead %s.%s is on %s (legs: %s); it is not a '
@@ -1008,7 +1019,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                                                                     _layer_span(shadow)),
                                              instance, layer=layer))
     all_keepouts = constraints.get('keepouts') or []
-    # Contract §19: an Active top-metal contact strip (kind contact_strip) may reach between the legs; it is checked by its own
+    # An Active top-metal contact strip (kind contact_strip) may reach between the legs; it is checked by its own
     # rules (_check_contact_strips) and skipped by the generic keep-out rules below.
     keepouts = [k for k in all_keepouts if not is_contact_structure(k)]
     allowed = constraints.get('_landings') or []
@@ -1017,7 +1028,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
     errors.extend(_check_unmarked_contacts([k for k in all_keepouts if not is_contact_structure(k)], polygons, vias, allowed,
                                            records))
     def outside_landings(points, keep, layer):
-        # Contract section 14.4: Passive may overlap an Active structure only at a declared connection point.
+        # Passive may overlap an Active structure only at a declared connection point.
         total = shared_area(points, _rect_points(keep['bbox']))
         if total <= AREA_EPS:
             return False
@@ -1086,7 +1097,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                 total = polygon_area(points)
                 inside = any(a['layer'] == layer and shared_area(points, _rect_points(a['bbox'])) >= total - AREA_EPS for a in areas)
                 if not inside:
-                    errors.append(_error('assembly_undeclared_area', '%s %s on %s lies in the footprint of leg %s.%s without a '
+                    warnings.append(_error('assembly_undeclared_area', '%s %s on %s lies in the footprint of leg %s.%s without a '
                                          'declared Passive area.' % (instance, part, layer, region['instance'], region['leg']),
                                          instance, layer=layer))
                 break
@@ -1103,7 +1114,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
 
 
 def _check_absolute_pins(instance, transform, out, errors, tolerance):
-    """Connection points are fixed (contract 13.2 / section 2): every at_top pin is drawn centred on its point
+    """Connection points are fixed: every at_top pin is drawn centred on its point
     (both coordinates, within ``tolerance``) and on its declared layer."""
     asked = {}
     for pins in (instance.get('leg_pins') or {}).values():
@@ -1172,7 +1183,7 @@ def _same_line(a, b, tol=1e-6):
 
 
 def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
-    """Redraw overridden legs and place the assembly's own leg pins (hierarchy contract section 14).
+    """Redraw overridden legs and place the assembly's own leg pins.
 
     ``overrides`` ``{leg: {path: [[x, y], ...] (instance frame, root first), width: um}}``: the leg is
     redrawn as an octilinear path of that width on the leg metal (90/45 degree corners), independent of the
@@ -1213,7 +1224,7 @@ def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
         else:
             # The replaced leg is removed; only its root part up to the new leg (coil side) is kept and redrawn
             # as the stub, so no piece of the former leg is left in the layout.
-            # a leg drawn as a terminal route of another part (stacked: part crossing) goes too.
+            # a leg drawn as a terminal route of another part goes too.
             geometry['polygons'] = [poly for poly in geometry['polygons'] if not (
                 (poly.get('part') == 'legs' or poly.get('terminal_route') == leg_id) and
                 poly.get('layer') == leg['layer'] and poly.get('centerline') and
@@ -1232,7 +1243,7 @@ def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
             if bridge:
                 # Axis-parallel leg: the stub is kept only inside the coil outline, and the junction
                 # from the root to the leg start is one rectangle as wide as the LEG (never wider): no stub overhang
-                # beside a narrower leg (e.g. 2 um towards an Active bar, top-metal spacing rule), no slot beside a wider
+                # beside a narrower leg (e.g. towards an Active bar, top-metal spacing rule), no slot beside a wider
                 # one.
                 keep = min(leg['length'], max(bridge['keep'], grid * 2))
             stub_line = _truncate(leg['centerline'], keep, grid)
@@ -1547,7 +1558,7 @@ def junction_notch(polygons, window, spacing, grid, step=None):
 
 
 def add_pgs_riser(out, spec, technology, transform, errors, name):
-    """Contract 15(b): the PGS_GND lead.  From the PGS centre a via stack PGS metal -> riser metal (a small
+    """The PGS_GND lead.  From the PGS centre a via stack PGS metal -> riser metal (a small
     landing, so the PGS arms are not joined into loops), then a riser on that metal (``layer`` of the
     spec, else the design's ground_route metal) along the coil axis to ``to`` (TOP frame: the lower edge of the GND
     ring's landing strip); the PGS pin moves to the riser end.  The stack from there to the ground ring is drawn by
@@ -1558,17 +1569,13 @@ def add_pgs_riser(out, spec, technology, transform, errors, name):
         errors.append(_error('assembly_pgs_riser', '%s has no PGS (pgs_enabled) for a PGS_GND lead.' % name, name))
         return None
     layers = out['design']['layers']
-    layer = spec.get('layer') or layers.get('ground_route')
-    if not layer:
-        errors.append(_error('assembly_pgs_riser', '%s: the PGS_GND lead needs a layer (pgs_riser.layer or the design '
-                             'ground_route metal).' % name, name))
-        return None
+    layer = spec.get('layer', 'M2')
     width = float(spec.get('width', 2.0))
     end = transform.inverse_point(spec['to'])
     start = [0.0, 0.0]
     if abs(end[0]) > 1e-9 and abs(end[1]) > 1e-9:
         # A declared pin off the coil axis (e.g. x = 15 beside the CT lead): along the axis out of the coil first
-        # (contract 15(b)), then across to the pin column outside the coil, then to the pin.
+        #, then across to the pin column outside the coil, then to the pin.
         extent = float((geometry.get('metrics') or {}).get('body_extent') or 0.0)
         grid = drawing_grid(technology)
         out_y = math.copysign(math.ceil((extent + width) / grid) * grid, end[1])
@@ -1893,7 +1900,7 @@ def em_shared(em):
 def em_fingerprint(passive_hash, rings_hash, points, contract):
     """The EM input fingerprint: Passive_TOP geometry as written, context rings,
     connection points, port order, grounds, protocol and port types.  Canonical sha256 (``digest``).
-    The same function is used when extracting (from the job), when writing the interface and in the interface EM status check."""
+    The same function is used when extracting (from the job), when writing the interface and in em_status."""
     return digest(dict(passive=passive_hash, rings=rings_hash, points=points, ports=contract))
 
 
@@ -1932,8 +1939,9 @@ def assemble(assembly, technology, flux_api=None):
     result['cell'] = cell
     options = _normalize_options(assembly.get('options'), errors)
     result['options'] = options
-    constraints = _normalize_constraints(assembly.get('constraints', 'contract' if options['contract'] else None), errors,
-                                         tech)
+    constraints = _normalize_constraints(assembly.get('constraints', 'contract' if options['contract'] else None), errors)
+    _contract_leg_layers(constraints, tech, options['contract'] or assembly.get('constraints') == 'contract', warnings)
+    warnings.extend(copy.deepcopy(assembly.get('interface_warnings') or []))
     result['constraints'] = constraints
     instances = assembly.get('instances')
     if not isinstance(instances, list) or not instances:
@@ -1996,7 +2004,7 @@ def assemble(assembly, technology, flux_api=None):
             if not need or any(e.get('code') != 'leg_pin_beyond_leg' for e in found_errors):
                 break
             # Lengthen only the signal legs that need it, at their free end beyond the farthest pin; TAP / CT
-            # leads keep their length (contract section 14.2).
+            # leads keep their length.
             plain = flux_api.generate(dict(design, leg_pins=None), technology, **replay)
             found = {leg['id']: leg for leg in leg_pins.legs(plain.get('geometry') or {}, plain.get('grid') or grid)}
             for leg_id, extra in need.items():
@@ -2216,10 +2224,10 @@ def assemble(assembly, technology, flux_api=None):
     result['assembly_inputs_hash'] = assembly_inputs_hash(assembly)
     result['interface_sections'] = copy.deepcopy(assembly.get('interface_sections'))
     if assembly.get('em_dependency_source'):
-        # Scheme b: the EM dependency hash of the interface this assembly comes from (flux_interface.EM_DEP_FIELDS),
-        # recorded by nport_metadata and compared by the interface EM status check.
-        import flux_interface
-        result['em_dep_hash'] = flux_interface.em_dependency_hash(assembly['em_dependency_source'], result)
+        # Scheme b: the EM dependency hash of the interface this assembly comes from (interface_v1.EM_DEP_FIELDS),
+        # recorded by nport_metadata and compared by em_status.
+        import interface_v1
+        result['em_dep_hash'] = interface_v1.em_dependency_hash(assembly['em_dependency_source'], result)
     result['em'] = em_view(result)
     # the only source of ground nets allowed to be one conductor in the EM check: an explicit assembly
     # declaration, validated against the EM geometry (ground nets only, no winding).
@@ -2331,8 +2339,7 @@ def emx_overrides(result, base=None):
     if high_precision and not centered:
         raise ValueError('{} requires contact_center_1um pin geometry.'.format(numerics))
     # Double-precision Touchstone: the open-circuit Z of an assembly's floating conductors is ill-conditioned at low
-    # frequency, so every printed digit counts.  It does not remove the
-    # 1-9 GHz scatter of a tank with the CT open (the EMX solution itself, deterministic).
+    # frequency, so every printed digit counts.
     key = 'options_text' if 'options_text' in config or 'extra_options' not in config else 'extra_options'
     text = config.get(key) or ''
     present = {word.split('=', 1)[0] for word in shlex.split(text)}
@@ -3021,10 +3028,11 @@ def solver_record(job):
     """The effective EMX solve of a job: process / layer map / executable hashes, tool version,
     the full command line (run paths neutralised), frequencies, port definitions and the solved GDS."""
     run = str(job['run_dir'])
-    argv = [str(a).replace(run, '<run>') for a in job['emx_argv']]
+    argv = [str(a).replace(run, '<run>') for a in (job.get('emx_argv') or job.get('solver_argv') or [])]
     inputs = job['inputs']
-    record = dict(process_sha256=inputs['process_file']['sha256'], layer_map_sha256=inputs['layer_map']['sha256'],
-                emx_sha256=inputs['emx_executable']['sha256'], strmout_sha256=inputs['strmout_executable']['sha256'],
+    sha = lambda *names: next((inputs[n]['sha256'] for n in names if inputs.get(n)), None)     # other solvers have no process file / EMX binary
+    record = dict(process_sha256=sha('process_file'), layer_map_sha256=inputs['layer_map']['sha256'],
+                emx_sha256=sha('emx_executable', str(job.get('solver')) + '_executable'), strmout_sha256=inputs['strmout_executable']['sha256'],
                 tool_version=(job.get('tool_version') or '')[:400], argv=argv, frequencies_hz=list(job['frequencies_hz']),
                 definitions=job['ports']['definitions'],
                 gds_sha256=gds_canonical_sha256(job['outputs']['gds']) if Path(job['outputs']['gds']).is_file() else None)
@@ -3118,7 +3126,7 @@ def layer_bounds(result):
 
 CONTACT_STRIP_MIN_PASSIVE_GAP_UM = 5.0
 CONTACT_STRIP_WINDOW_FACTOR = 2          # exemption window: the pin box +- FACTOR x GAP (10 um) along the own leg
-# Contract §19 (user / TOP decision, 2026-12-01): the EM coupling of an Active top-metal contact structure to the Passive
+# The EM coupling of an Active top-metal contact structure to the Passive
 # metal is negligible when its edge-to-edge distance is at least this much.  Distance (contact_clearance): from the
 # structure minus its own connection-point box(es) to all Passive metal of the layer (own leg, other leg, leads, coil,
 # other magnets, rings) except one exemption window on the own leg per connection point: the box extended along the

@@ -1,16 +1,19 @@
 """Rules of the structures that structure packs register: hooks per model and additions to core tables.
 
-The core holds the rules of the built-in differential inductor only.  Everything a pack structure needs beyond
-its geometry builder -- option combination checks, inferred parameters, TAP metal use, symmetry, catalog facts,
-form text, port layouts, exit sides of TAP leads, default metals -- is registered here by the pack
-(``PackAPI.register_rules(model, rules)``) and removed again with the model (structure_packs.reset()).
+The core holds no structure of its own: the structures Flux ships are structure packs (the built-in ones, loaded in
+a fixed order on first use) and an external pack (FLUX_PACKS) adds more the same way.  Everything a structure needs beyond its
+geometry builder -- option combination checks, inferred parameters, TAP metal use, symmetry, catalog facts, form
+text, port layouts, exit sides of TAP leads, default metals -- is registered here by its pack
+(``PackAPI.register_rules(model, rules)``) and removed again with the model (structure_packs.reset(), external
+packs only).
 
 ``rules`` is a dict with two optional keys:
 
 * ``hooks``: {name: value} looked up per model by the core (``hook(model, name)``); the names the core asks for
   are listed in docs/STRUCTURE_PACKS.md.  A model without a hook gets the core's neutral answer.
 * ``tables``: {'module.ATTRIBUTE': addition} merged into a core table while the model is registered.  A dict is
-  updated with the addition; a list or tuple gets the addition's items first, then the core items it does not
+  updated with the addition (``{'before': key, 'items': {...}}``: the items go in front of the core key ``key``,
+  so a catalog keeps its key order); a list or tuple gets the addition's items first, then the core items it does not
   already hold (an addition ``{'rank': n, 'items': [...]}`` orders the additions of several packs by rank, else
   rank 0 in registration order).  Every touched table is rebuilt from its core content whenever the registered
   set changes.
@@ -28,11 +31,29 @@ def _resolve(key):
     return sys.modules.get(module) or importlib.import_module(module), attribute
 
 
+def _placed(item):
+    """(items, anchor) of a dict addition: ``{'before': key, 'items': {...}}`` puts its items in front of the core
+    key ``key`` (the catalog keeps its key order); any other dict is appended (``anchor`` None)."""
+    if isinstance(item, dict) and set(item) == {'before', 'items'} and isinstance(item['items'], dict):
+        return item['items'], item['before']
+    return item, None
+
+
 def _merged(base, additions):
     if isinstance(base, dict):
         out = copy.deepcopy(base)
-        for item in additions:
-            out.update(copy.deepcopy(item))
+        for addition in additions:
+            items, anchor = _placed(addition)
+            if anchor in out:
+                rebuilt = {}
+                for key, value in out.items():
+                    if key == anchor:
+                        rebuilt.update(copy.deepcopy(items))
+                    if key not in items:
+                        rebuilt[key] = value
+                out = rebuilt
+            else:
+                out.update(copy.deepcopy(items))
         return out
     items = []
     ranked = [(addition.get('rank', 0), index, addition['items']) if isinstance(addition, dict) else (0, index, addition)
@@ -130,6 +151,14 @@ class LazyDict(dict):
 class LazyList(list):
     """The list counterpart of LazyDict (the model definitions)."""
 
+    def __add__(self, other):
+        packs_ready()
+        return list(list.__iter__(self)) + list(other)
+
+    def __radd__(self, other):
+        packs_ready()
+        return list(other) + list(list.__iter__(self))
+
     def __getitem__(self, index):
         packs_ready()
         return list.__getitem__(self, index)
@@ -166,11 +195,12 @@ def _ensure_packs():
 
 
 def _registered_model(model):
+    """Registered now (no pack loading): a structure (structures._MODELS) or an API 1 model (backend.EXTRA_MODELS)."""
     import structures
-    if model in structures._MODELS:
+    if dict.__contains__(structures._MODELS, model):
         return True
     backend = sys.modules.get('backend')
-    return backend is not None and backend._model_source(model) is not None
+    return backend is not None and any(item.get('id') == model for item in backend.EXTRA_MODELS)
 
 
 def known(model):
@@ -186,8 +216,8 @@ def hook(model, name, default=None):
     """The rule ``name`` a pack registered for ``model`` (``default`` when there is none).
 
     A model that is not registered yet makes the packs be discovered first (if that has not happened), so a rule
-    asked for before the model list gets the same answer as later; a registered model without rules (the
-    built-in differential inductor) never loads anything."""
+    asked for before the model list gets the same answer as later; a registered model without rules never loads
+    anything."""
     if not isinstance(model, str):
         return default
     if model not in _RULES and not _registered_model(model):

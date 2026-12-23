@@ -1,6 +1,3 @@
-import fieldwork_tk as fw
-from fieldwork_ui import bind_status
-from plot_theme import value_color
 """Independent Tk EMX campaign workspace; all native work belongs to Campaign."""
 import copy
 import csv
@@ -9,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -18,16 +16,38 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import em_solver
+import fieldwork_tk as fw
+import plot_theme
+import ui_kit
 from emx_search import PIN_METRIC_COUNTS, check_pins, metric_key, metric_specs, parse_metric_key
 
-BG = fw.PANEL
-INK = fw.TEXT
-MUTED = fw.DIM
-CYAN = fw.accent('flux')
+INK, MUTED, LINE, PLOT_BG = fw.TEXT, fw.DIM, fw.LINE, fw.PLOT_BG
+GRID = '#1B201D'                               # quiet grid lines on the plot background
 METRICS = ('L', 'Q', 'Lp', 'Ls', 'k', 'Qp', 'Qs')
-SERIES_COLORS = tuple(fw.SERIES)
-PIN_ERROR = '#ff8a80'
-CUSTOM_PIN_NOTICE = 'Layout uses custom leg pins: assign pins to every metric.'
+SERIES_COLORS = ('#F2C230', '#33D1DE', '#F28C4B', '#93D65E', '#EC5AA5', '#7FB5FF', '#B9A3F5', '#B7C2BB')
+# result rows and their legend: background, text
+ROW_COLORS = dict(fail=('#3B2220', '#F7C9C2'), infeasible=('#3A2D18', '#F3D9A6'), feasible=('#1B2B20', '#B5D3AF'), optimal=('#1F5130', '#DDF9D6'), pending=(fw.RAISED, fw.TEXT))
+PIN_ERROR = fw.ERR
+CUSTOM_PIN_NOTICE = 'This layout has custom leg pins: assign pins to every metric.'
+# what the page says for stored values
+MODE_TEXT = dict(single='Simulates the layout as drawn, once, with the EM settings above.',
+                 sweep='Simulates every combination of the values below, to see how the results depend on them.',
+                 optimize='Searches the ranges below for the layouts that reach your goals best.')
+SECTION_TEXT = dict(
+    single=dict(goals=('Limits to check (optional)', 'Marks whether the result meets your limits.  Not needed to run.')),
+    sweep=dict(ranges=('Parameters to sweep', 'Everything without a range stays as drawn.'),
+               goals=('Limits to check (optional)', 'Marks the results that meet your limits.  They do not change what is simulated.')),
+    optimize=dict(ranges=('2  Search ranges', 'The optimizer may only use these values.  Everything else stays as drawn.'),
+                  goals=('1  Goals and limits', 'Goals are improved, limits must be met.  At least one goal is needed.'),
+                  optimizer=('3  Optimizer', 'How the search works and how long it runs.')))
+SAMPLING_TEXT = dict(linear='Evenly spaced', log='Evenly spaced (log)', step='Fixed step', choices='List of values')
+FREQUENCY_TEXT = dict(linear='Evenly spaced', count='Evenly spaced', log='Evenly spaced (log)', step='Fixed step', list='List', single='One frequency', adaptive='Adaptive sweep')
+GOAL_TEXT = {'Objective': 'Goal', 'Constraint': 'Limit', 'maximize': 'as high as possible', 'minimize': 'as low as possible', 'target': 'close to a value',
+             '<=': 'at most', '>=': 'at least', 'between': 'between'}
+ALGORITHM_TEXT = dict(nsga2=('NSGA-II', 'Best for two or more goals: finds the whole trade-off curve.'),
+                      de=('Differential evolution', 'Good for one goal and many parameters.'),
+                      bayesian=('Bayesian', 'Fewest simulations: learns a model of the results.  Best with few parameters.'))
+GOAL_HELP = 'The goal frequency must match a simulated frequency (EM settings).  Inductance is in nH.'
 PIN_LABELS = {2: ('+', '\u2212'), 4: ('Pair 1 +', 'Pair 1 \u2212', 'Pair 2 +', 'Pair 2 \u2212')}
 FMP_FEW_POINTS = 5
 FMP_EARLY_EXIT_MS = 2500
@@ -48,13 +68,13 @@ def discovery_summary(result):
     if result.get('process_requires_choice'):
         parts.append(result['process_requires_choice'])
     else:
-        parts.append('Paths ready. Edit or browse to override.')
+        parts.append('Files found.')
     return ' '.join(parts)
 
 
 def fmp_app_path(environ=None):
-    """Parametric-model fitter launcher: FMP_APP (flux_config.sh), else ``fmp-app`` on PATH;
-    '' when none exists."""
+    """Parametric-model fitter launcher: FMP_APP (flux_config.sh), else ``scripts/fmp-app`` of the model fitter
+    folder beside Flux, else ``fmp-app`` on PATH; '' when none exists."""
     import shutil
     environ = os.environ if environ is None else environ
     value = environ.get('FMP_APP', '').strip()
@@ -66,8 +86,12 @@ def fmp_app_path(environ=None):
             return os.path.abspath(found) if found else value
         return value
     here = Path(__file__).resolve().parent
-    import flux_quick
-    for name in flux_quick.SIBLINGS:          # the same sibling folders quick_model searches
+    try:
+        import flux_quick
+        names = flux_quick.SIBLINGS           # the same sibling folders quick_model searches
+    except ImportError:
+        names = ()
+    for name in names:
         sibling = here.parent / name / 'scripts' / 'fmp-app'
         if sibling.is_file():
             return str(sibling)
@@ -78,7 +102,7 @@ def fmp_app_path(environ=None):
 def fmp_app_problem(path):
     """None when the launcher can run, otherwise a short reason."""
     if not path:
-        return 'FMP_APP is not set and fmp-app was not found on PATH; set FMP_APP in flux_config.sh or put fmp-app on PATH.'
+        return 'FMP_APP is not set and fmp-app was not found beside Flux or on PATH; set FMP_APP in flux_config.sh or put the model fitter beside Flux.'
     if not os.path.exists(path):
         return 'FMP_APP not found: %s' % path
     if not os.path.isfile(path) or not os.access(path, os.X_OK):
@@ -121,6 +145,75 @@ def launch_fmp(app, campaign_dir, technology=None, popen=None):
 def _metric_unit(key):
     """Display unit suffix for a metric or pin-assigned metric key."""
     return ' (nH)' if parse_metric_key(key)[0] in ('L', 'Lp', 'Ls') else ''
+
+
+def _ghz_text(hertz):
+    """'2.4 GHz' for a stored frequency in Hz; other text unchanged."""
+    try:
+        return '%.6g GHz' % (float(hertz) / 1e9)
+    except (TypeError, ValueError):
+        return str(hertz)
+
+
+def _axis_label(label):
+    """Chart axis text: '... @ 2400000000.0 Hz' reads '... @ 2.4 GHz'."""
+    head, mark, tail = str(label).replace(' (dimensionless)', '').rpartition(' @ ')
+    return '%s @ %s' % (head, _ghz_text(tail[:-3])) if mark and tail.endswith(' Hz') else str(label).replace(' (dimensionless)', '')
+
+
+def _axis_text(axis):
+    """One table cell for a parameter range: '6 – 10 · 3 points'."""
+    if axis.get('sampling') == 'choices':
+        text = ', '.join('auto' if v is None else str(v) for v in axis.get('values') or [])
+    else:
+        text = '%g – %g · %s' % (axis['minimum'], axis['maximum'], 'step %g' % axis['step'] if axis.get('sampling') == 'step' else '%s points' % axis.get('count'))
+    return text + (' · with ' + axis['group'] if axis.get('group') else '')
+
+
+def _suggested_range(field):
+    """First proposal for a range: 20 % around the current value (whole steps for integers), inside the limits."""
+    current = field.get('current')
+    if isinstance(current, bool) or not isinstance(current, (int, float)):
+        return '', ''
+    low, high = (current - 1, current + 1) if field.get('type') == 'int' else (float('%.4g' % (current * .8)), float('%.4g' % (current * 1.2)))
+    minimum, maximum = field.get('min'), field.get('max')
+    low = max(low, minimum) if isinstance(minimum, (int, float)) else low
+    high = min(high, maximum) if isinstance(maximum, (int, float)) else high
+    return '%g' % low, '%g' % high
+
+
+def _nice_ticks(low, high, count):
+    """About ``count`` round values (1, 2, 2.5 or 5 times a power of ten apart) inside [low, high]."""
+    span = high - low
+    if not (math.isfinite(span) and span > 0):
+        return []
+    raw = span / max(1, count)
+    power = 10. ** math.floor(math.log10(raw))
+    step = power * next((f for f in (1, 2, 2.5, 5, 10) if f * power >= raw * .999), 10)
+    first = math.ceil(low / step - 1e-9)
+    return [0. if index == 0 else index * step for index in range(first, int(math.floor(high / step + 1e-9)) + 1)]
+
+
+class MenuAction:
+    """A menu entry with the small part of a button's interface the page uses (configure, cget, invoke)."""
+
+    def __init__(self, menu, label, command, state='normal'):
+        menu.add_command(label=label, command=command, state=state)
+        self.menu, self.index, self.command = menu, menu.index('end'), command
+
+    def configure(self, **options):
+        if 'text' in options:
+            options['label'] = options.pop('text')
+        changed = {key: value for key, value in options.items() if str(self.menu.entrycget(self.index, key)) != str(value)}
+        if changed:                                  # an open menu is not redrawn for nothing
+            self.menu.entryconfigure(self.index, **changed)
+
+    def cget(self, key):
+        return self.menu.entrycget(self.index, 'label' if key == 'text' else key)
+    __getitem__ = cget
+
+    def invoke(self):
+        return self.menu.invoke(self.index)
 
 
 def _split_goal_line(line):
@@ -227,32 +320,25 @@ def frequency_list(start, stop, mode, amount):
 
 
 SHARED_KEYS=('edge','thickness','via','parallel','timeout','freq_mode','freq_start','freq_stop','freq_amount','extra')
-EXTERNAL_PAGE_DEFAULTS=dict(edge='1',thickness='1',via='1',parallel='20',timeout='7200',freq_mode=em_solver.EXTERNAL_DEFAULTS['sweep_mode'],freq_start='1',freq_stop='100',freq_amount='1',
-                            extra='',equal_current=False)
-# Page fields of the external solver's command template and item formats (variable, label, config key).
-EXTERNAL_DISCOVERY_TEXT='External solver: executable from this field, FLUX_EXTERNAL_SOLVER or PATH (or named in the command template); technology file and command are settings.'
-EXTERNAL_TEMPLATE_FIELDS=(('ext_label','Label','label'),('ext_command','Command template','command'),('ext_result','Result file pattern','result_pattern'),
-                          ('ext_port','Port item','port_format'),('ext_include','Include item','include_format'),('ext_freq','Frequency item','freq_format'),
-                          ('ext_corner','Corner item','corner_format'),('ext_temperature','Temperature item','temperature_format'),
-                          ('ext_equal','Equal-current flag','equal_current_flag'))
+PROFILE_KEYS=('techfile','key','temperature','corner')      # fields several solver profiles show, each with its own values
 
 
 def solver_frequencies(get,solver='emx'):
-    """Solver frequencies in Hz from the page fields: EMX modes (Hz), or the external solver's start:step:stop grid (GHz)."""
-    if solver=='external':
-        return em_solver.external_grid_hz(_number(get('freq_start'),'Start (GHz)'),_number(get('freq_amount'),'Step (GHz)'),_number(get('freq_stop'),'Stop (GHz)'))
+    """Solver frequencies in Hz from the page fields: EMX modes (Hz), or a profile's start:step:stop grid (GHz)."""
+    if solver!='emx':
+        return em_solver.profile(solver).grid_hz(_number(get('freq_start'),'Start (GHz)'),_number(get('freq_amount'),'Step (GHz)'),_number(get('freq_stop'),'Stop (GHz)'))
     return frequency_list(get('freq_values') if get('freq_mode')=='list' else get('freq_start'),get('freq_stop'),get('freq_mode'),get('freq_amount'))
 
 
 class ScrollSettings(ttk.Frame):
     """Scrollable settings area, including at the application's minimum size."""
     def __init__(self, parent, padding=0):
-        super().__init__(parent, style='Panel.TFrame')
-        self.canvas=tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
+        super().__init__(parent)
+        self.canvas=tk.Canvas(self, bg=fw.PANEL, highlightthickness=0, bd=0)
         scroll=ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scroll.set)
         self.canvas.pack(side='left',fill='both',expand=True);scroll.pack(side='right',fill='y')
-        self.content=ttk.Frame(self.canvas,style='Panel.TFrame',padding=padding)
+        self.content=ttk.Frame(self.canvas,padding=padding)
         self.window=self.canvas.create_window(0,0,anchor='nw',window=self.content)
         self.last_size=None
         self._wheel_tag='SidebarWheel%s' % id(self)
@@ -300,7 +386,8 @@ class ScrollSettings(ttk.Frame):
 class Plot(tk.Canvas):
     """Draw only measured points; pan and zoom do not alter data."""
     def __init__(self, parent, select):
-        super().__init__(parent, background=fw.PLOT_BG, highlightthickness=1, highlightbackground='#2e4355')
+        super().__init__(parent, background=PLOT_BG, highlightthickness=1, highlightbackground=LINE)
+        self.family = ui_kit.fonts(self)['body'][0] if isinstance(ui_kit.fonts(self)['body'], tuple) else 'liberation sans'
         self.select = select
         self.points = []
         self.view = None
@@ -318,7 +405,7 @@ class Plot(tk.Canvas):
         self.moved = False
         self.highlight = None
         self.x_grid=[]; self.y_grid=[]; self.surface_points=[]; self.triangles=[]; self.zlabel=''; self.surface_axes=None; self.azimuth=-.7; self.elevation=.5; self.surface_zoom=1.; self.surface_screen=[]
-        self.xlabel = ''; self.ylabel = ''; self.chart_type='line'; self.x_ticks=[]; self.y_ticks=[]; self.breaks=set(); self.color_label=''; self.color_values={}; self.color_range=None; self.top_margin=20
+        self.xlabel = ''; self.ylabel = ''; self.chart_type='line'; self.x_ticks=[]; self.y_ticks=[]; self.breaks=set(); self.color_label=''; self.color_values={}; self.color_range=None; self.top_margin=28
 
     def set_points(self, points, xlabel, ylabel):
         axes_changed = self.xlabel != xlabel or self.ylabel != ylabel
@@ -373,29 +460,30 @@ class Plot(tk.Canvas):
         if not self.view:
             self.create_text(w/2,h/2,text='No measured data', fill=MUTED)
             return
-        self.create_rectangle(65,self.top_margin,max(66,w-20),max(self.top_margin+1,h-40),outline=fw.LINE)
+        self.create_rectangle(65,self.top_margin,max(66,w-20),max(self.top_margin+1,h-40),outline=LINE)
         a,b,c,d = self.view
-        for i in range(5):
-            f=i/4
-            x=65+f*(w-85); y=self.top_margin+f*(h-self.top_margin-40)
-            if not self.x_ticks:self.create_text(x,h-25,text='%.4g' % (a+(b-a)*f),fill=MUTED,font=('sans',8),anchor='w' if i==0 else 'e' if i==4 else 'center')
-            if not self.y_ticks:self.create_text(58,y,text='%.4g' % (d-(d-c)*f),fill=MUTED,anchor='e',font=('sans',8))
+        for value in () if self.x_ticks else _nice_ticks(a,b,max(2,(w-85)//90)):
+            x,_=self.xy(value,c)
+            self.create_line(x,self.top_margin,x,h-40,fill=GRID,tags=('grid',));self.create_text(x,h-28,text='%.6g' % value,fill=MUTED,font=(self.family,8))
+        for value in () if self.y_ticks else _nice_ticks(c,d,max(2,(h-self.top_margin-40)//36)):
+            _,y=self.xy(a,value)
+            self.create_line(65,y,w-20,y,fill=GRID,tags=('grid',));self.create_text(58,y,text='%.6g' % value,fill=MUTED,anchor='e',font=(self.family,8))
         for value,label in self.x_ticks:
             x,_=self.xy(value,c)
-            if 65 <= x <= w-20:self.create_text(x,h-25,text=str(label),fill=INK,font=('sans',8))
+            if 65 <= x <= w-20:self.create_text(x,h-25,text=str(label),fill=INK,font=(self.family,8))
         for value,label in self.y_ticks:
             _,y=self.xy(a,value)
-            if self.top_margin <= y <= h-40:self.create_text(58,y,text=str(label),fill=INK,anchor='e',font=('sans',8))
+            if self.top_margin <= y <= h-40:self.create_text(58,y,text=str(label),fill=INK,anchor='e',font=(self.family,8))
         if self.color_label and self.color_range:
             lo,hi=self.color_range;left=max(70,w-190);right=max(left+20,w-25)
             for i in range(40):
-                t=i/39; shade=value_color(t if hi != lo else .5)
+                t=i/39; shade=plot_theme.value_color(t if hi != lo else .5)
                 x=left+(right-left)*i/40;self.create_rectangle(x,5,left+(right-left)*(i+1)/40+1,13,fill=shade,outline=shade)
-            self.create_text(left,15,text='%.5g' % lo,fill=INK,anchor='nw',font=('sans',8))
-            self.create_text(right,15,text='%.5g' % hi,fill=INK,anchor='ne',font=('sans',8))
-            self.create_text((left+right)/2,27,text=self.color_label,fill=INK,anchor='n',font=('sans',8))
-        self.create_text(w/2,h-8,text=self.xlabel,fill=INK,font=('sans',9))
-        self.create_text(4,3,text=self.ylabel,fill=INK,anchor='nw',font=('sans',9))
+            self.create_text(left,15,text='%.5g' % lo,fill=INK,anchor='nw',font=(self.family,8))
+            self.create_text(right,15,text='%.5g' % hi,fill=INK,anchor='ne',font=(self.family,8))
+            self.create_text((left+right)/2,27,text=_axis_label(self.color_label),fill=INK,anchor='n',font=(self.family,8))
+        self.create_text(w/2,h-8,text=_axis_label(self.xlabel),fill=INK,font=(self.family,9))
+        self.create_text(4,3,text=_axis_label(self.ylabel),fill=INK,anchor='nw',font=(self.family,9))
         last = {}
         selected_series={p[3] for p in self.points if p[2]==self.highlight}
         for x,y,ident,series,color in self.points:
@@ -416,7 +504,7 @@ class Plot(tk.Canvas):
                 cell=self._cell_bounds(x,y)
                 if cell:
                     x0,y0,x1,y1=cell;x0=max(65,x0);y0=max(self.top_margin,y0);x1=min(w-20,x1);y1=min(h-40,y1)
-                    if x1>x0 and y1>y0:self.create_rectangle(x0,y0,x1,y1,fill=color,outline=INK if ident == self.highlight else fw.PLOT_BG,width=2 if ident == self.highlight else 1)
+                    if x1>x0 and y1>y0:self.create_rectangle(x0,y0,x1,y1,fill=color,outline=INK if ident == self.highlight else PLOT_BG,width=2 if ident == self.highlight else 1)
             else:self.create_oval(px-radius,py-radius,px+radius,py+radius,fill=color,outline=INK if ident == self.highlight else '')
         if self.chart_type == 'heatmap':
             # Match the last painted tile: normally the first candidate at a
@@ -438,7 +526,7 @@ class Plot(tk.Canvas):
                 luminance=.2126*linear(rgb[0])+.7152*linear(rgb[1])+.0722*linear(rgb[2])
                 self.create_text((x0+x1)/2,(y0+y1)/2,text=label,
                     fill='#101820' if luminance > .179 else '#ffffff',
-                    font=('sans',-font_size,'bold'),tags=('heatmap_value','heatmap_value:'+str(ident)))
+                    font=(self.family,-font_size,'bold'),tags=('heatmap_value','heatmap_value:'+str(ident)))
 
     def draw_surface(self):
         w,h=self.winfo_width(),self.winfo_height()
@@ -471,11 +559,11 @@ class Plot(tk.Canvas):
         lo,hi=ranges[2]
         def shade(z):
             t=(z-lo)/(hi-lo) if hi!=lo else .5
-            return value_color(t)
+            return plot_theme.value_color(t)
         valid=[t for t in self.triangles if len(t)==3 and all(isinstance(i,int) and 0<=i<len(pts) for i in t)]
         for tri in sorted(valid,key=lambda t:sum(self.surface_screen[i][2] for i in t)):
             coords=[v for i in tri for v in self.surface_screen[i][:2]]
-            self.create_polygon(*coords,fill=shade(sum(pts[i]['z'] for i in tri)/3),outline=fw.LINE,tags=('mesh',))
+            self.create_polygon(*coords,fill=shade(sum(pts[i]['z'] for i in tri)/3),outline='#4A524D',tags=('mesh',))
         def short_label(label):
             label=label.replace(' (dimensionless)','')
             head,sep,tail=label.rpartition(' @ ')
@@ -498,19 +586,19 @@ class Plot(tk.Canvas):
                 self.create_line(tick[0]-3,tick[1]+3,tick[0]+3,tick[1]-3,fill=INK)
                 value=ranges[axis][0]+t*(ranges[axis][1]-ranges[axis][0])
                 ox,oy=((0,12),(-12,7),(-14,-2))[axis]
-                bounded_text(tick[0]+ox,tick[1]+oy,text='%.4g' % value,fill=MUTED,font=('sans',8))
-            bounded_text(end[0],end[1]-12,text=short_label(label),width=max(50,min(160,w//4)),fill=INK,anchor='s',font=('sans',9))
+                bounded_text(tick[0]+ox,tick[1]+oy,text='%.4g' % value,fill=MUTED,font=(self.family,8))
+            bounded_text(end[0],end[1]-12,text=short_label(label),width=max(50,min(160,w//4)),fill=INK,anchor='s',font=(self.family,9))
         for i in sorted(range(len(pts)),key=lambda i:(str(pts[i]['id'])==self.highlight,self.surface_screen[i][2])):
             x,y,_=self.surface_screen[i];sel=str(pts[i]['id'])==self.highlight;r=6 if sel else 4
-            self.create_oval(x-r,y-r,x+r,y+r,fill=shade(pts[i]['z']),outline=INK if sel else fw.PLOT_BG,width=2 if sel else 1,tags=('surface_point',))
+            self.create_oval(x-r,y-r,x+r,y+r,fill=shade(pts[i]['z']),outline=INK if sel else PLOT_BG,width=2 if sel else 1,tags=('surface_point',))
         left=max(5,w-72);top=55;bottom=max(top+20,h-70)
         for i in range(40):
             t=i/39;c=shade(lo+(hi-lo)*t);y=bottom-(bottom-top)*i/40
             self.create_rectangle(left,y-(bottom-top)/40,left+10,y+1,fill=c,outline=c)
-        self.create_text(left+14,top,text='%.5g' % hi,fill=INK,anchor='w',font=('sans',8))
-        self.create_text(left+14,bottom,text='%.5g' % lo,fill=INK,anchor='w',font=('sans',8))
-        bounded_text(left,10,text=short_label(self.zlabel),width=68,fill=INK,anchor='nw',font=('sans',8))
-        if not valid:self.create_text(w/2,h-18,text='Measured point cloud (no surface)' ,fill=MUTED,font=('sans',8))
+        self.create_text(left+14,top,text='%.5g' % hi,fill=INK,anchor='w',font=(self.family,8))
+        self.create_text(left+14,bottom,text='%.5g' % lo,fill=INK,anchor='w',font=(self.family,8))
+        bounded_text(left,10,text=short_label(self.zlabel),width=68,fill=INK,anchor='nw',font=(self.family,8))
+        if not valid:self.create_text(w/2,h-18,text='Measured point cloud (no surface)' ,fill=MUTED,font=(self.family,8))
 
     def nearest(self, event):
         if self.chart_type == 'surface':
@@ -589,21 +677,9 @@ class Plot(tk.Canvas):
 
 class EMXPage(ttk.Frame):
     _active_solver='emx'
-    def __init__(self, parent, get_source, settings_parent=None, **kwargs):
-        super().__init__(parent, style='Panel.TFrame', **kwargs)
+    def __init__(self, parent, get_source, **kwargs):
+        super().__init__(parent, **kwargs)
         self.get_source=get_source
-        self._external_settings=settings_parent is not None
-        if settings_parent is None:
-            self.columnconfigure(0,weight=1);self.rowconfigure(0,weight=1)
-            self.pages=ttk.Notebook(self);self.pages.grid(row=0,column=0,sticky='nsew')
-            settings_parent=ttk.Frame(self.pages,style='Panel.TFrame')
-            self.results_parent=ttk.Frame(self.pages,style='Panel.TFrame')
-            self.pages.add(settings_parent,text='EMX Settings')
-            self.pages.add(self.results_parent,text='Sweep & Optimization')
-            self.pages.select(self.results_parent)
-        else:
-            self.results_parent=self
-        self.settings_parent=settings_parent
         self.source=None; self.source_model=None; self.auto_output=None; self.campaign=None; self.rows={}; self.pareto_ids=[]
         self.axes={}; self.active_field=None; self._after=None; self._plot_after=None; self._close_callback=None
         self._load_queue=queue.Queue();self._loading=False;self._load_generation=0
@@ -625,267 +701,641 @@ class EMXPage(ttk.Frame):
         self.last_completed=0;self.last_total=None
         self.sort_column=None;self.sort_reverse=False;self._legend_signature=None;self.charts=[];self._chart_counter=0
         self._build()
-        if not self._external_settings:
-            self.pages.bind('<<NotebookTabChanged>>',self._page_selected)
         self._poll()
-
-    def _page_selected(self, _event=None):
-        if not self.is_running:
-            self.refresh_source()
 
     @property
     def is_running(self):
         return bool(self.campaign and self.campaign.is_running)
 
-    def _entry(self, parent, label, var, row, width=12):
-        ttk.Label(parent,text=label).grid(row=row,column=0,sticky='w',pady=0)
-        ttk.Entry(parent,textvariable=var,width=width).grid(row=row,column=1,sticky='ew',pady=0)
-
     def _build(self):
-        host=self.results_parent
-        host.columnconfigure(1,weight=1); host.rowconfigure(1,weight=1)
-        bar=ttk.Frame(host,style='Panel.TFrame'); bar.grid(row=0,column=0,columnspan=2,sticky='ew',padx=8,pady=4)
-        bar.columnconfigure(1,weight=1)
-        ttk.Button(bar,text='Sync Applied Layout',command=self.refresh_source).grid(row=0,column=0,padx=(0,8))
-        self.source_text=tk.StringVar(value='Apply and validate a layout, then sync.')
-        ttk.Label(bar,textvariable=self.source_text,style='Muted.TLabel',wraplength=260).grid(row=0,column=1,sticky='w')
-        ttk.Button(bar,text='Load settings',command=self.load_settings).grid(row=0,column=2)
-        export_bar = ttk.Frame(bar, style='Panel.TFrame')
-        export_bar.grid(row=1, column=1, columnspan=5, sticky='e')
-        self.video_fps = tk.StringVar(value='8')
-        ttk.Label(export_bar, text='FPS').pack(side='left', padx=(0, 4))
-        ttk.Entry(export_bar, textvariable=self.video_fps, width=4).pack(side='left')
-        self.video_btn = ttk.Button(export_bar, text='Export Video', command=self.export_video, state='disabled')
-        self.video_btn.pack(side='left', padx=4)
-        self.video_play_btn = ttk.Button(export_bar, text='Play Video', command=self.play_video, state='disabled')
-        self.video_play_btn.pack(side='left', padx=(0, 4))
-        self.load_results_btn = ttk.Button(export_bar, text='Load Results', command=self.load_results)
-        self.load_results_btn.pack(side='left')
-        self.fmp_btn = ttk.Button(export_bar, text='Fit parametric model', command=self.fit_parametric_model, state='disabled')
-        self.fmp_btn.pack(side='left', padx=(5, 0))
-        self.fmp_note = tk.StringVar(value='')
-        ttk.Label(export_bar, textvariable=self.fmp_note, style='Muted.TLabel', wraplength=260).pack(side='left', padx=(5, 0))
-        self._fmp_processes = []
-        ttk.Button(bar,text='Save settings',command=self.save_settings).grid(row=0,column=3,padx=4)
-        self.mode=tk.StringVar(value='sweep')
-        modebar=ttk.Frame(bar,style='Panel.TFrame');modebar.grid(row=1,column=0,columnspan=6,sticky='w')
-        for label,value in (('Sweep','sweep'),('Optimize','optimize')):
-            ttk.Radiobutton(modebar,text=label,value=value,variable=self.mode,command=self._refresh_chart_choices).pack(side='left')
-        self.start_btn=ttk.Button(bar,text='Start',command=self.start,style='Primary.TButton'); self.start_btn.grid(row=0,column=4,padx=4)
-        self.stop_btn=ttk.Button(bar,text='Stop',command=self.stop,state='disabled'); self.stop_btn.grid(row=0,column=5)
-        self.single_btn=ttk.Button(bar,text='Run single EMX',command=self.run_single); self.single_btn.grid(row=0,column=6,padx=(4,0))
-        left=ttk.Frame(host,style='Panel.TFrame',width=355); left.grid(row=1,column=0,sticky='nsew',padx=(8,5)); left.grid_propagate(False)
+        self.rowconfigure(1,weight=1);self.columnconfigure(1,weight=1)
+        self._make_variables()
+        self._build_toolbar()
+        left=ttk.Frame(self,width=388);left.grid(row=1,column=0,sticky='nsew',padx=(16,16));left.grid_propagate(False);self.left_panel=left
         left.rowconfigure(0,weight=1);left.columnconfigure(0,weight=1)
         self.sidebar=ScrollSettings(left);self.sidebar_scroll=self.sidebar;self.section_widgets={};self.sidebar.grid(row=0,column=0,sticky='nsew')
         settings=self.sidebar.content
-        self.parameter_tab=self._settings_card(settings,'Parameters')
-        self.parameter_tab.rowconfigure(1,weight=1);self.parameter_tab.columnconfigure(0,weight=1)
-        ttk.Label(self.parameter_tab,text='Select fields to vary. Paired axes require matching sampling, range and count.',style='Muted.TLabel',wraplength=320).grid(row=0,column=0,sticky='w',padx=4,pady=4)
-        holder=ttk.Frame(self.parameter_tab);holder.grid(row=1,column=0,sticky='nsew');holder.rowconfigure(0,weight=1);holder.columnconfigure(0,weight=1)
-        self.field_tree=ttk.Treeview(holder,columns=('current','vary'),show='tree headings',selectmode='extended',height=4)
-        self.field_tree.heading('#0',text='Parameter');self.field_tree.heading('current',text='Current');self.field_tree.heading('vary',text='Vary')
-        self.field_tree.column('#0',width=135);self.field_tree.column('current',width=88);self.field_tree.column('vary',width=48,stretch=False)
-        self.field_tree.grid(row=0,column=0,sticky='nsew'); sb=ttk.Scrollbar(holder,command=self.field_tree.yview);sb.grid(row=0,column=1,sticky='ns');self.field_tree.configure(yscrollcommand=sb.set)
-        self.field_tree.bind('<<TreeviewSelect>>',self._selected_field)
-        editor=ttk.LabelFrame(self.parameter_tab,text='Selected range',padding=4);editor.grid(row=2,column=0,sticky='ew',padx=4,pady=4)
-        editor.columnconfigure(1,weight=1);editor.columnconfigure(3,weight=1)
-        self.edit={k:tk.StringVar(value=v) for k,v in dict(sampling='linear',minimum='',maximum='',count='3',step='',values='',group='').items()}
-        fields=[('Sampling','sampling'),('Minimum','minimum'),('Maximum','maximum'),('Count','count'),('Step','step'),('Paired group','group'),('Choices','values')]
-        for i,(label,key) in enumerate(fields):
-            row,col=divmod(i,2);col*=2
-            ttk.Label(editor,text=label).grid(row=row,column=col,sticky='w')
-            if key=='sampling':
-                self.sampling=ttk.Combobox(editor,textvariable=self.edit[key],values=('linear','log','step','choices'),state='readonly',width=8);widget=self.sampling
-            else:widget=ttk.Entry(editor,textvariable=self.edit[key],width=8)
-            widget.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-        buttons=ttk.Frame(editor);buttons.grid(row=4,column=0,columnspan=4,sticky='ew')
-        ttk.Button(buttons,text='Set selected',command=self.set_axis).pack(side='left');ttk.Button(buttons,text='Remove selected',style='Danger.TButton',command=self.remove_axis).pack(side='left',padx=4)
-        self.estimate=tk.StringVar(value='Sweep: 1 combination');ttk.Label(self.parameter_tab,textvariable=self.estimate,style='Muted.TLabel').grid(row=3,column=0,sticky='w',padx=4)
-        self.settings_parent.columnconfigure(1,weight=1);self.settings_parent.rowconfigure(0,weight=1)
-        config_left=ttk.Frame(self.settings_parent,style='Panel.TFrame',width=470)
-        self._settings_widgets=[config_left]
-        config_left.grid(row=0,column=0,sticky='ns',padx=(8,4),pady=8);config_left.grid_propagate(False)
-        config_left.rowconfigure(0,weight=1);config_left.columnconfigure(0,weight=1)
-        self.settings_scroll=ScrollSettings(config_left);self.settings_scroll.grid(row=0,column=0,sticky='nsew')
-        self.config_tab=self._settings_card(self.settings_scroll.content,'EM solver');self.config_tab.columnconfigure(0,weight=1)
-        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='1800',concurrency='2',output='',emx_executable='',process_file='',
-                      external_executable=em_solver.user_default('external_executable'),techfile=em_solver.user_default('external_tech_file'),key=em_solver.user_default('external_key'),temperature='25.0',corner='typical',
-                      ext_label=em_solver.external_label(),ext_command=em_solver.user_default('external_command'),ext_result=em_solver.user_default('external_result') or em_solver.EXTERNAL_DEFAULTS['result_pattern'],
-                      ext_port=em_solver.EXTERNAL_DEFAULTS['port_format'],ext_include=em_solver.EXTERNAL_DEFAULTS['include_format'],ext_freq=em_solver.EXTERNAL_DEFAULTS['freq_format'],
-                      ext_corner=em_solver.EXTERNAL_DEFAULTS['corner_format'],ext_temperature=em_solver.EXTERNAL_DEFAULTS['temperature_format'],ext_equal=em_solver.EXTERNAL_DEFAULTS['equal_current_flag'],
-                      submit_command=em_solver.user_default('submit_command'),submit_account=em_solver.user_default('submit_account'),submit_queue=em_solver.user_default('submit_queue'),
-                      submit_cpu=em_solver.user_default('submit_cpu'),submit_mem=em_solver.user_default('submit_mem'))
-        self.v={k:tk.StringVar(value=v) for k,v in defaults.items()};self.three_d=tk.BooleanVar(value=False);self.cleanup=tk.BooleanVar(value=False)
-        self.equal_current=tk.BooleanVar(value=False);self.include_grounds=tk.BooleanVar(value=True)
-        self.solver_var=tk.StringVar(value='emx');self.run_mode=tk.StringVar(value='local');self._active_solver='emx'
-        self._store={'emx':None,'external':dict(EXTERNAL_PAGE_DEFAULTS)}
-        bar=ttk.Frame(self.config_tab);bar.grid(row=0,column=0,sticky='ew',pady=(0,4))
-        ttk.Label(bar,text='Solver').pack(side='left',padx=(0,6))
-        self.solver_buttons={}
-        for label,value in (('EMX','emx'),(None,'external')):
-            text=dict(text=label) if label else dict(textvariable=self.v['ext_label'])
-            self.solver_buttons[value]=ttk.Radiobutton(bar,value=value,variable=self.solver_var,style='Toolbutton',command=lambda:self._set_solver(self.solver_var.get()),**text)
-            self.solver_buttons[value].pack(side='left',padx=1)
-        self.solver_note=tk.StringVar(value='')
-        ttk.Label(bar,textvariable=self.solver_note,style='Muted.TLabel').pack(side='left',padx=8)
-        self.path_labels=[];self.path_entries=[];self.path_buttons=[]
-        for row in (0,1):
-            path_row=ttk.Frame(self.config_tab);path_row.grid(row=1+row,column=0,sticky='ew');path_row.columnconfigure(0,weight=1)
-            label=ttk.Label(path_row,text='');label.grid(row=0,column=0,columnspan=2,sticky='w')
-            entry=ttk.Entry(path_row,textvariable=self.v['emx_executable'],width=16);entry.grid(row=1,column=0,sticky='ew',padx=(0,4))
-            button=ttk.Button(path_row,text='Browse',command=lambda r=row:self._browse_path(self._path_keys()[r]));button.grid(row=1,column=1,sticky='e')
-            self.path_labels.append(label);self.path_entries.append(entry);self.path_buttons.append(button)
-        self.detect_btn=ttk.Button(self.config_tab,text='Detect / reset auto paths',command=self._reset_auto_paths);self.detect_btn.grid(row=3,column=0,sticky='w')
-        self.discovery_text=tk.StringVar(value='Sync an applied layout to detect paths.')
-        ttk.Label(self.config_tab,textvariable=self.discovery_text,style='Muted.TLabel',wraplength=300).grid(row=4,column=0,sticky='w')
-        accuracy=ttk.LabelFrame(self.config_tab,text='Accuracy',padding=3);accuracy.grid(row=5,column=0,sticky='ew',pady=2);accuracy.columnconfigure(1,weight=1)
-        self.accuracy_labels={}
-        for i,(label,key) in enumerate((('Edge (µm)','edge'),('Thickness (µm)','thickness'),('Via merge (µm)','via'))):
-            ttk.Label(accuracy,text=label).grid(row=i,column=0,sticky='w')
-            ttk.Entry(accuracy,textvariable=self.v[key],width=8).grid(row=i,column=1,sticky='ew',padx=(2,4))
-            self.accuracy_labels[key]=ttk.Label(accuracy,text='',style='Muted.TLabel');self.accuracy_labels[key].grid(row=i,column=2,sticky='w')
-        settings_group=ttk.Frame(self.config_tab);settings_group.grid(row=6,column=0,sticky='ew');settings_group.columnconfigure(1,weight=1);settings_group.columnconfigure(3,weight=1)
-        config_fields=[('Threads','parallel'),('Memory (MB)','memory'),('Timeout (s)','timeout'),('Jobs','concurrency')]
-        for i,(label,key) in enumerate(config_fields):
-            row,col=divmod(i,2);col*=2
-            lab=ttk.Label(settings_group,text=label);lab.grid(row=row,column=col,sticky='w')
-            entry=ttk.Entry(settings_group,textvariable=self.v[key],width=8);entry.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-            if key=='parallel':self.threads_label=lab
-            if key=='memory':self.memory_entry=entry;self.memory_label=lab
-        self.equal_check=ttk.Checkbutton(self.config_tab,text='Equal current',variable=self.equal_current);self.equal_check.grid(row=7,column=0,sticky='w')
-        self.equal_note=tk.StringVar(value='')
-        ttk.Label(self.config_tab,textvariable=self.equal_note,style='Muted.TLabel',wraplength=300).grid(row=8,column=0,sticky='w')
-        self.ground_check=ttk.Checkbutton(self.config_tab,text='Ground pins in the output ({include})',variable=self.include_grounds)
-        self.ground_check.grid(row=9,column=0,sticky='w')
-        self.conditions=ttk.LabelFrame(self.config_tab,text='Conditions',padding=3);self.conditions.grid(row=10,column=0,sticky='ew',pady=2);self.conditions.columnconfigure(1,weight=1)
-        for i,(label,key) in enumerate((('Temperature (°C)','temperature'),('Corner','corner'))):
-            ttk.Label(self.conditions,text=label).grid(row=i,column=0,sticky='w')
-            ttk.Entry(self.conditions,textvariable=self.v[key],width=14).grid(row=i,column=1,sticky='ew',padx=(0,4))
-        ttk.Label(self.conditions,text='Several values: separate by space or comma (one result each; n = 0 is shown first).',style='Muted.TLabel',wraplength=300).grid(row=2,column=0,columnspan=2,sticky='w')
-        options_row=ttk.Frame(self.config_tab);options_row.grid(row=11,column=0,sticky='ew');options_row.columnconfigure(1,weight=1)
-        self.options_label=ttk.Label(options_row,text='Solver options');self.options_label.grid(row=0,column=0,sticky='w');ttk.Entry(options_row,textvariable=self.v['extra'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        key_row=ttk.Frame(self.config_tab);key_row.grid(row=12,column=0,sticky='ew');key_row.columnconfigure(1,weight=1);self.key_row=key_row
-        ttk.Label(key_row,text='Key ({key})').grid(row=0,column=0,sticky='w');ttk.Entry(key_row,textvariable=self.v['key'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        self.freq_title=ttk.Label(self.config_tab,text='Solver frequencies (Hz)',style='Muted.TLabel');self.freq_title.grid(row=13,column=0,sticky='w',pady=(4,0))
-        frequency_group=ttk.Frame(self.config_tab);frequency_group.grid(row=14,column=0,sticky='ew');frequency_group.columnconfigure(1,weight=1);frequency_group.columnconfigure(3,weight=1)
-        frequency_fields=[('Mode','freq_mode'),('Count / step','freq_amount'),('Start / single','freq_start'),('Stop','freq_stop')]
-        self.freq_labels={}
-        for i,(label,key) in enumerate(frequency_fields):
-            row,col=divmod(i,2);col*=2
-            self.freq_labels[key]=ttk.Label(frequency_group,text=label);self.freq_labels[key].grid(row=row,column=col,sticky='w')
-            if key=='freq_mode':widget=ttk.Combobox(frequency_group,textvariable=self.v[key],values=('single','list','linear','log','step'),state='readonly',width=8);self.freq_mode_box=widget
-            else:widget=ttk.Entry(frequency_group,textvariable=self.v[key],width=8)
-            widget.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-        list_row=ttk.Frame(self.config_tab);list_row.grid(row=15,column=0,sticky='ew');list_row.columnconfigure(1,weight=1);self.list_row=list_row
-        ttk.Label(list_row,text='List (Hz)').grid(row=0,column=0,sticky='w');ttk.Entry(list_row,textvariable=self.v['freq_values'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        self.external_box=ttk.LabelFrame(self.config_tab,text='External solver command',padding=3);self.external_box.grid(row=16,column=0,sticky='ew',pady=2);self.external_box.columnconfigure(1,weight=1)
-        for i,(key,label,_) in enumerate(EXTERNAL_TEMPLATE_FIELDS):
-            ttk.Label(self.external_box,text=label).grid(row=i,column=0,sticky='w')
-            ttk.Entry(self.external_box,textvariable=self.v[key],width=14).grid(row=i,column=1,sticky='ew',padx=(4,0))
-        ttk.Label(self.external_box,text='Placeholders: '+' '.join('{'+k+'}' for k in em_solver.COMMAND_PLACEHOLDERS)+'. Result file: '+' '.join('{'+k+'}' for k in em_solver.RESULT_PLACEHOLDERS)+', * for any text.',
-                  style='Muted.TLabel',wraplength=300).grid(row=len(EXTERNAL_TEMPLATE_FIELDS),column=0,columnspan=2,sticky='w')
-        run_box=ttk.LabelFrame(self.config_tab,text='Run',padding=3);run_box.grid(row=17,column=0,sticky='ew',pady=2);run_box.columnconfigure(1,weight=1);run_box.columnconfigure(3,weight=1)
-        ttk.Radiobutton(run_box,text='Local run',value='local',variable=self.run_mode).grid(row=0,column=0,columnspan=2,sticky='w')
-        ttk.Radiobutton(run_box,text='Submit to server',value='server',variable=self.run_mode).grid(row=0,column=2,columnspan=2,sticky='w')
-        lab=ttk.Label(run_box,text='Submit command');lab.grid(row=1,column=0,sticky='w')
-        entry=ttk.Entry(run_box,textvariable=self.v['submit_command'],width=14);entry.grid(row=1,column=1,columnspan=3,sticky='ew',padx=(0,4))
-        self.submit_widgets=[lab,entry]
-        for i,(label,key) in enumerate((('Account','submit_account'),('Queue','submit_queue'),('CPU','submit_cpu'),('Mem (MB)','submit_mem'))):
-            row,col=divmod(i,2);row+=2;col*=2
-            lab=ttk.Label(run_box,text=label);lab.grid(row=row,column=col,sticky='w')
-            entry=ttk.Entry(run_box,textvariable=self.v[key],width=10);entry.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-            self.submit_widgets+=[lab,entry]
-        self.run_preview=tk.StringVar(value='')
-        self.run_preview_entry=ttk.Entry(run_box,textvariable=self.run_preview,state='readonly');self.run_preview_entry.grid(row=4,column=0,columnspan=4,sticky='ew',pady=(3,0))
-        self.run_hint=tk.StringVar(value='')
-        ttk.Label(run_box,textvariable=self.run_hint,style='Muted.TLabel',wraplength=300).grid(row=5,column=0,columnspan=4,sticky='w')
-        output_row=ttk.Frame(self.config_tab);output_row.grid(row=18,column=0,sticky='ew');output_row.columnconfigure(1,weight=1)
-        ttk.Label(output_row,text='Output folder').grid(row=0,column=0,sticky='w');ttk.Entry(output_row,textvariable=self.v['output'],width=12).grid(row=0,column=1,sticky='ew',padx=(4,0))
-        ttk.Button(self.config_tab,text='Choose folder',command=self.choose_output).grid(row=19,column=0,sticky='w')
-        ttk.Checkbutton(self.config_tab,text='Clean successful intermediates',variable=self.cleanup).grid(row=20,column=0,sticky='w')
-        for key in ('submit_command','submit_account','submit_queue','submit_cpu','submit_mem','external_executable','parallel','techfile','key','temperature','corner','freq_start','freq_stop','freq_amount','freq_mode','extra','edge','thickness','via')+tuple(k for k,_,_ in EXTERNAL_TEMPLATE_FIELDS):
-            self.v[key].trace_add('write',lambda *args:self._update_run_preview())
-        self.run_mode.trace_add('write',lambda *args:self._update_run_preview())
-        self.equal_current.trace_add('write',lambda *args:self._update_run_preview())
-        self.include_grounds.trace_add('write',lambda *args:self._update_run_preview())
-        summary=ttk.LabelFrame(self.settings_parent,text='Applied source and pins',padding=8)
-        self._settings_widgets.append(summary)
-        summary.grid(row=0,column=1,sticky='new',padx=(4,8),pady=8)
-        summary.columnconfigure(0,weight=1)
-        ttk.Button(summary,text='Sync Applied Layout',command=self.refresh_source).grid(row=0,column=0,sticky='w')
-        ttk.Label(summary,textvariable=self.source_text,style='Muted.TLabel',wraplength=300,justify='left').grid(row=1,column=0,sticky='w',pady=(8,0))
-        self.pin_text=tk.StringVar(value='Pins: apply and sync a layout.')
-        ttk.Label(summary,textvariable=self.pin_text,style='Muted.TLabel',wraplength=300,justify='left').grid(row=2,column=0,sticky='w',pady=(8,0))
-        goal=self._settings_card(settings,'Objectives & Constraints');self.goal_tab=goal;goal.columnconfigure(0,weight=1)
-        self.goal_pin_notice=ttk.Label(goal,text=CUSTOM_PIN_NOTICE,foreground='#f4cb93',wraplength=300)
-        self.goal_pin_notice.grid(row=0,column=0,sticky='w');self.goal_pin_notice.grid_remove()
-        self.goal_help=tk.StringVar(value='Goal frequency must match an EMX Settings sample. Inductance is in nH.')
-        ttk.Label(goal,textvariable=self.goal_help,style='Muted.TLabel',wraplength=300).grid(row=1,column=0,sticky='w')
-        self.goal_tree=ttk.Treeview(goal,columns=('kind','metric','freq','rule','value'),show='headings',height=4,selectmode='browse')
-        # Metric holds pin keys such as Lp[pin_1,pin_2]; it takes the spare width.
-        for col,title,width in (('kind','Type',66),('metric','Metric',122),('freq','GHz',40),('rule','Rule',58),('value','Value',46)):
-            self.goal_tree.heading(col,text=title);self.goal_tree.column(col,width=width,stretch=True)
-        self.goal_tree.tag_configure('pin_error',foreground=PIN_ERROR)
-        self.goal_tree.grid(row=2,column=0,sticky='ew');self.goal_tree.bind('<<TreeviewSelect>>',self._goal_selected)
-        editor=ttk.Frame(goal);editor.grid(row=3,column=0,sticky='ew');editor.columnconfigure(1,weight=1);editor.columnconfigure(3,weight=1)
-        self.goal_vars={k:tk.StringVar(value=v) for k,v in dict(kind='Objective',metric='',frequency='',rule='maximize',low='',high='').items()}
-        self.goal_widgets={}
-        for i,(label,key) in enumerate((('Type','kind'),('Metric','metric'),('Freq. (GHz)','frequency'),('Rule','rule'),('Value / min','low'),('Upper','high'))):
-            row,col=divmod(i,2);col*=2;ttk.Label(editor,text=label).grid(row=row,column=col,sticky='w')
-            if key in ('kind','metric','frequency','rule'):
-                values={'kind':('Objective','Constraint'),'metric':('L','Q','Lp','Ls','k','Qp','Qs'),'frequency':(),'rule':('maximize','minimize','target')}[key]
-                widget=ttk.Combobox(editor,textvariable=self.goal_vars[key],values=values,state='normal' if key=='frequency' else 'readonly',width=8)
-            else:widget=ttk.Entry(editor,textvariable=self.goal_vars[key],width=8)
-            widget.grid(row=row,column=col+1,sticky='ew',padx=(0,4));self.goal_widgets[key]=widget
-        self.goal_widgets['kind'].bind('<<ComboboxSelected>>',self._goal_kind_changed)
-        # Pin assignment: + / − for L/Q-type metrics, two pairs for k.
-        pins=ttk.Frame(editor);pins.grid(row=3,column=0,columnspan=4,sticky='ew',pady=(2,0));self.goal_pin_frame=pins
-        pins.columnconfigure(1,weight=1);pins.columnconfigure(3,weight=1)
-        self.goal_pin_hint=tk.StringVar(value='')
-        ttk.Label(pins,textvariable=self.goal_pin_hint,style='Muted.TLabel',wraplength=300).grid(row=0,column=0,columnspan=4,sticky='w')
-        self.goal_pin_vars=[tk.StringVar(value='') for _ in range(4)];self.goal_pin_labels=[];self.goal_pin_widgets=[]
-        for i in range(4):
-            row,col=1+i//2,(i%2)*2
-            label=ttk.Label(pins,text='');label.grid(row=row,column=col,sticky='w')
-            box=ttk.Combobox(pins,textvariable=self.goal_pin_vars[i],values=(),state='readonly',width=8);box.grid(row=row,column=col+1,sticky='ew',padx=(2,4))
-            self.goal_pin_labels.append(label);self.goal_pin_widgets.append(box)
-        self.goal_vars['metric'].trace_add('write',lambda *args:self._goal_update_pin_widgets())
-        self._goal_update_pin_widgets()
-        controls=ttk.Frame(goal);controls.grid(row=4,column=0,sticky='ew')
-        self.goal_add_btn=ttk.Button(controls,text='Add',command=lambda:self._goal_apply(False));self.goal_add_btn.pack(side='left')
-        self.goal_update_btn=ttk.Button(controls,text='Update selected',command=lambda:self._goal_apply(True));self.goal_update_btn.pack(side='left',padx=4)
-        self.goal_remove_btn=ttk.Button(controls,text='Remove',style='Danger.TButton',command=self._goal_remove);self.goal_remove_btn.pack(side='left')
-        self.goal_status=tk.StringVar(value='Add objectives or constraints, then select a row to edit.')
-        ttk.Label(goal,textvariable=self.goal_status,style='Muted.TLabel',wraplength=300).grid(row=5,column=0,sticky='w')
-        self.goal_text_open=tk.BooleanVar(value=False)
-        ttk.Checkbutton(goal,text='Advanced text (Hz)',variable=self.goal_text_open,command=self._toggle_goal_text).grid(row=6,column=0,sticky='w')
-        self.goal_text_frame=ttk.Frame(goal);self.goal_text_frame.grid(row=7,column=0,sticky='ew');self.goal_text_frame.columnconfigure(0,weight=1)
-        ttk.Label(self.goal_text_frame,text='Objectives (one per line; pins as Lp[pin_1,pin_2])').grid(row=0,column=0,sticky='w')
-        self.objectives=tk.Text(self.goal_text_frame,height=3,bg=fw.PLOT_BG,fg=INK,insertbackground=INK,wrap='none');self.objectives.grid(row=1,column=0,sticky='ew')
-        ttk.Label(self.goal_text_frame,text='Constraints (between uses low:high)').grid(row=2,column=0,sticky='w')
-        self.constraints=tk.Text(self.goal_text_frame,height=3,bg=fw.PLOT_BG,fg=INK,insertbackground=INK,wrap='none');self.constraints.grid(row=3,column=0,sticky='ew')
-        self.goal_text_frame.grid_remove()
-        self.advanced_open=tk.BooleanVar(value=False);ttk.Checkbutton(goal,text='Advanced optimizer',variable=self.advanced_open,command=self._toggle_advanced).grid(row=8,column=0,sticky='w')
-        self.advanced=ttk.Frame(goal);self.advanced.grid(row=9,column=0,sticky='ew');self.advanced.columnconfigure(1,weight=1)
-        self.opt={k:tk.StringVar(value=v) for k,v in dict(algorithm='nsga2',population='12',generations='3',seed='1').items()}
-        ttk.Label(self.advanced,text='Algorithm').grid(row=0,column=0,sticky='w');ttk.Combobox(self.advanced,textvariable=self.opt['algorithm'],values=('nsga2','de','bayesian'),state='readonly').grid(row=0,column=1,sticky='ew')
-        for row,key in enumerate(('population','generations','seed'),1):self._entry(self.advanced,key.title(),self.opt[key],row)
-        self.advanced.grid_remove()
-        self._build_results(settings)
+        self._build_source(settings)
+        self._build_ranges(self._settings_card(settings,'ranges','Ranges'))
+        self._build_goals(self._settings_card(settings,'goals','Goals and limits'))
+        self._build_optimizer(self._settings_card(settings,'optimizer','Optimizer'))
+        self._build_results()
+        self._build_footer()
+        self._build_settings_window()
         self.sidebar.install_wheel_bindings()
-        self.settings_scroll.install_wheel_bindings()
         self.objectives.bind('<FocusOut>',self._goal_text_changed)
         self.constraints.bind('<FocusOut>',self._goal_text_changed)
         self._install('emx')
         self._goal_refresh_frequencies()
         for key in ('freq_start','freq_stop','freq_mode','freq_amount','freq_values'):
             self.v[key].trace_add('write',lambda *args:(self._goal_refresh_frequencies(),self._refresh_chart_choices()))
+        for key in ('population','generations'):self.opt[key].trace_add('write',lambda *args:self._update_start_label())
+        self.mode.trace_add('write',lambda *args:self._mode_changed())
+        self._mode_changed()
+        self._result_buttons_update()
+
+    def _make_variables(self):
+        defaults=dict(edge='0.5',thickness='0.5',via='0.5',freq_start='1e9',freq_stop='3e9',freq_mode='linear',freq_amount='3',freq_values='1e9 2e9 3e9',extra='--3d=-*',parallel='2',memory='1024',timeout='1800',concurrency='2',output='',emx_executable='',process_file='',layer_map='')
+        profile_values={name:item.page_values() for name,item in em_solver.profiles().items()}
+        for values in profile_values.values():
+            for key,value in values.items():defaults.setdefault(key,value)
+        for submission in em_solver.submissions().values():
+            for field in submission.fields:
+                key=submission.prefix+'_'+field[0];defaults[key]=em_solver.user_default(key)
+        defaults.setdefault('discrete','')
+        self.v={k:tk.StringVar(value=v) for k,v in defaults.items()};self.three_d=tk.BooleanVar(value=False);self.cleanup=tk.BooleanVar(value=False)
+        self.equal_current=tk.BooleanVar(value=False);self.include_grounds=tk.BooleanVar(value=True)
+        self.solver_var=tk.StringVar(value='emx');self.run_mode=tk.StringVar(value='local');self._active_solver='emx'
+        self._store={'emx':None}
+        for name,item in em_solver.profiles().items():
+            self._store[name]=dict(item.page_defaults,**{key:profile_values[name][key] for key in PROFILE_KEYS if key in profile_values[name]})
+        self.mode=tk.StringVar(value='sweep')
+        self.opt={k:tk.StringVar(value=v) for k,v in dict(algorithm='nsga2',population='12',generations='3',seed='1').items()}
+        self.video_fps=tk.StringVar(value='8')
+        self.source_text=tk.StringVar(value='No layout yet.')
+        self.pin_text=tk.StringVar(value='Pins: draw a layout first.')
+        self.estimate=tk.StringVar(value='')
+        self._combinations=None;self._files_problem='';self._auto_chart=False;self._response_tab=None
+        self._layer_queue=queue.Queue();self._layer_generation=0
+        self._fmp_processes=[]
+
+    def _build_toolbar(self):
+        bar=ttk.Frame(self,padding=(16,12,16,12));bar.grid(row=0,column=0,columnspan=2,sticky='ew')
+        bar.columnconfigure(3,weight=1)
+        self.mode_switch=ui_kit.Segmented(bar,self.mode,[('single','Single run','Simulate the layout as drawn, once.'),
+            ('sweep','Sweep','Simulate every combination of the parameter values you choose.'),
+            ('optimize','Optimize','Let an optimizer search the parameter ranges for the best results.')])
+        self.mode_switch.grid(row=0,column=0,sticky='w')
+        self.settings_btn=ttk.Button(bar,text='EM settings…',command=self.open_settings);self.settings_btn.grid(row=0,column=1,padx=(16,10))
+        ui_kit.Tooltip(self.settings_btn,'Solver, frequencies, mesh accuracy, files and where the jobs run.')
+        self.settings_summary=tk.StringVar(value='')
+        self.summary_label=ttk.Label(bar,textvariable=self.settings_summary,style='Muted.TLabel',cursor='hand2');self.summary_label.grid(row=0,column=2,sticky='w')
+        self.summary_label.bind('<Button-1>',lambda e:self.open_settings())
+        more=ttk.Menubutton(bar,text='More',style='Bar.TMenubutton');more.grid(row=0,column=4,padx=(0,8))
+        menu=tk.Menu(more,tearoff=False);more.configure(menu=menu);self.more_menu=menu
+        self.load_results_btn=MenuAction(menu,'Open earlier results…',self.load_results)
+        MenuAction(menu,'Load run settings…',self.load_settings);MenuAction(menu,'Save run settings…',self.save_settings)
+        menu.add_separator()
+        self.fmp_btn=MenuAction(menu,'Fit parametric model',self.fit_parametric_model,'disabled')
+        self.fmp_note=tk.StringVar(value='')
+        self.video_btn=MenuAction(menu,'Export optimization video',self.export_video,'disabled')
+        self.video_play_btn=MenuAction(menu,'Play optimization video',self.play_video,'disabled')
+        speed=tk.Menu(menu,tearoff=False)
+        for value in ('4','8','15','30'):speed.add_radiobutton(label=value+' frames per second',value=value,variable=self.video_fps)
+        menu.add_cascade(label='Video speed',menu=speed)
+        menu.add_separator()
+        MenuAction(menu,'Run log',self.show_log)
+        self.stop_btn=ttk.Button(bar,text='Stop',command=self.stop,state='disabled',style='Danger.TButton');self.stop_btn.grid(row=0,column=5,padx=(0,8));self.stop_btn.grid_remove()
+        self.start_btn=ttk.Button(bar,text='Start',command=self.start,style='Primary.TButton');self.start_btn.grid(row=0,column=6)
+
+    def _build_source(self,parent):
+        """The layout every run starts from; it follows the Layout page."""
+        box=ttk.Frame(parent);box.pack(fill='x',pady=(0,12));box.columnconfigure(0,weight=1)
+        self.mode_help=tk.StringVar(value='')
+        ttk.Label(box,textvariable=self.mode_help,style='Note.TLabel',wraplength=350,justify='left').grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,8))
+        self.source_label=ttk.Label(box,textvariable=self.source_text,wraplength=290,justify='left');self.source_label.grid(row=1,column=0,sticky='w')
+        ui_kit.Tooltip(self.source_label,self.pin_text.get)
+        refresh=ttk.Button(box,text='Refresh',style='Link.TButton',command=self.refresh_source);refresh.grid(row=1,column=1,sticky='ne')
+        ui_kit.Tooltip(refresh,'Take the current layout from the Layout page again.  This also happens when you open this page and at every start.')
+
+    def _build_ranges(self,body):
+        self.parameter_tab=body;body.columnconfigure(0,weight=1)
+        holder=ttk.Frame(body);holder.grid(row=1,column=0,sticky='nsew');holder.columnconfigure(0,weight=1)
+        self.field_tree=ttk.Treeview(holder,columns=('current','vary'),show='tree headings',selectmode='extended',height=7)
+        self.field_tree.heading('#0',text='Parameter',anchor='w');self.field_tree.heading('current',text='Now',anchor='w');self.field_tree.heading('vary',text='Values to try',anchor='w')
+        self.field_tree.column('#0',width=166);self.field_tree.column('current',width=74,stretch=False);self.field_tree.column('vary',width=116)
+        ttk.Style(self).configure('Fields.Treeview',indent=0);self.field_tree.configure(style='Fields.Treeview')
+        self.field_tree.tag_configure('varied',foreground=ui_kit.ACCENT)
+        self.field_tree.grid(row=0,column=0,sticky='nsew');sb=ttk.Scrollbar(holder,command=self.field_tree.yview);sb.grid(row=0,column=1,sticky='ns');self.field_tree.configure(yscrollcommand=sb.set)
+        self.field_tree.bind('<<TreeviewSelect>>',self._selected_field)
+        self.edit={k:tk.StringVar(value=v) for k,v in dict(sampling='linear',minimum='',maximum='',count='3',step='',values='',group='').items()}
+        self.edit_title=tk.StringVar(value='Select a parameter above to give it a range.')
+        ttk.Label(body,textvariable=self.edit_title,style='Muted.TLabel',wraplength=350,justify='left').grid(row=2,column=0,sticky='w',pady=(8,2))
+        editor=ttk.Frame(body);editor.grid(row=3,column=0,sticky='ew');editor.columnconfigure(0,weight=1);editor.columnconfigure(1,minsize=180)
+        self.range_editor=editor;self.range_rows={}
+        def line(row,key,label,widget,help):
+            name=ttk.Label(editor,text=label);name.grid(row=row,column=0,sticky='w',pady=2);widget.grid(row=row,column=1,sticky='ew',pady=2)
+            ui_kit.Tooltip(name,help);ui_kit.Tooltip(widget,help);self.range_rows[key]=(name,widget)
+        self.sampling=ui_kit.ChoiceBox(editor,self.edit['sampling'],values=('linear','log','step','choices'),show=lambda v:SAMPLING_TEXT.get(v,v),width=8)
+        line(0,'sampling','How to choose values',self.sampling,'Evenly spaced: a number of points between two ends.  Fixed step: from one end in steps.  List: exactly the values you type.')
+        for row,(key,label,help) in enumerate((('minimum','From','Smallest value.'),('maximum','To','Largest value.'),('count','Number of points','How many values, both ends included.'),
+                                               ('step','Step','Distance between neighbouring values.'),('values','Values','Separate the values with commas.'),
+                                               ('group','Change together with','Optional name.  Parameters with the same name move together (first with first, second with second) instead of forming every combination.')),1):
+            entry=ttk.Entry(editor,textvariable=self.edit[key],width=8);entry.bind('<Return>',lambda e:self.set_axis());line(row,key,label,entry,help)
+        self.edit['sampling'].trace_add('write',lambda *args:self._show_range_rows())
+        buttons=ttk.Frame(body);buttons.grid(row=4,column=0,sticky='ew',pady=(8,0))
+        self.vary_btn=ttk.Button(buttons,text='Use this range',command=self.set_axis);self.vary_btn.pack(side='left')
+        self.fix_btn=ttk.Button(buttons,text='Keep fixed',command=self.remove_axis);self.fix_btn.pack(side='left',padx=8)
+        ttk.Label(body,textvariable=self.estimate,style='Muted.TLabel',wraplength=350,justify='left').grid(row=5,column=0,sticky='w',pady=(8,0))
+        self._show_range_rows()
+
+    def _show_range_rows(self):
+        """Only the inputs of the chosen sampling are shown."""
+        chosen=bool(self.field_tree.selection())
+        used={'linear':('minimum','maximum','count'),'log':('minimum','maximum','count'),'step':('minimum','maximum','step'),'choices':('values',)}.get(self.edit['sampling'].get(),())
+        for key,widgets in self.range_rows.items():
+            show=chosen and (key in ('sampling','group') or key in used)
+            for widget in widgets:widget.grid() if show else widget.grid_remove()
+        if hasattr(self,'vary_btn'):
+            for button in (self.vary_btn,self.fix_btn):button.configure(state='normal' if chosen else 'disabled')
+
+    def _build_goals(self,goal):
+        self.goal_tab=goal;goal.columnconfigure(0,weight=1)
+        self.goal_pin_notice=ttk.Label(goal,text=CUSTOM_PIN_NOTICE,style='Warn.TLabel',wraplength=350)
+        self.goal_pin_notice.grid(row=0,column=0,sticky='w');self.goal_pin_notice.grid_remove()
+        self.goal_help=tk.StringVar(value=GOAL_HELP)
+        self.goal_tree=ttk.Treeview(goal,columns=('kind','metric','freq','rule','value'),show='headings',height=4,selectmode='browse')
+        # Metric holds pin keys such as Lp[pin_1,pin_2]; it takes the spare width.
+        for col,title,width in (('kind','Type',74),('metric','Metric',100),('freq','GHz',44),('rule','Rule',68),('value','Value',58)):
+            self.goal_tree.heading(col,text=title,anchor='w');self.goal_tree.column(col,width=width,stretch=True)
+        self.goal_tree.tag_configure('pin_error',foreground=PIN_ERROR)
+        self.goal_tree.grid(row=2,column=0,sticky='ew');self.goal_tree.bind('<<TreeviewSelect>>',self._goal_selected)
+        editor=ttk.Frame(goal);editor.grid(row=3,column=0,sticky='ew',pady=(8,0));editor.columnconfigure(0,weight=1);editor.columnconfigure(1,minsize=180)
+        self.goal_vars={k:tk.StringVar(value=v) for k,v in dict(kind='Objective',metric='',frequency='',rule='maximize',low='',high='').items()}
+        self.goal_widgets={};self.goal_rows={}
+        texts=dict(kind=('Type','Goal: the optimizer improves it.  Limit: a result must meet it to count as good.'),
+                   metric=('Metric','L inductance (nH), Q quality factor, Lp / Ls and Qp / Qs of the primary and secondary, k coupling.'),
+                   frequency=('At frequency','One of the simulated frequencies (EM settings, Frequency).'),rule=('Rule','What counts as better, or which side of the limit is allowed.'),
+                   low=('Value','Inductances in nH.'),high=('Upper value','Upper end of the allowed range.'))
+        for row,key in enumerate(('kind','metric','frequency','rule','low','high')):
+            label,help=texts[key];name=ttk.Label(editor,text=label);name.grid(row=row,column=0,sticky='w',pady=2)
+            if key in ('kind','metric','rule'):
+                values={'kind':('Objective','Constraint'),'metric':('L','Q','Lp','Ls','k','Qp','Qs'),'rule':('maximize','minimize','target')}[key]
+                widget=ui_kit.ChoiceBox(editor,self.goal_vars[key],values=values,show=lambda v:GOAL_TEXT.get(v,v),width=8)
+            elif key=='frequency':widget=ttk.Combobox(editor,textvariable=self.goal_vars[key],values=(),state='normal',width=8)
+            else:widget=ttk.Entry(editor,textvariable=self.goal_vars[key],width=8)
+            widget.grid(row=row,column=1,sticky='ew',pady=2);self.goal_widgets[key]=widget;self.goal_rows[key]=(name,widget)
+            if key=='frequency':ttk.Label(editor,text='GHz',style='Unit.TLabel').grid(row=row,column=2,sticky='w',padx=(6,0))
+            ui_kit.Tooltip(name,help);ui_kit.Tooltip(widget,help)
+        self.goal_widgets['kind'].bind('<<ComboboxSelected>>',self._goal_kind_changed)
+        self.goal_vars['rule'].trace_add('write',lambda *args:self._show_goal_rows())
+        # Pin assignment: + / − for L/Q-type metrics, two pairs for k.
+        pins=ttk.Frame(editor);pins.grid(row=6,column=0,columnspan=3,sticky='ew',pady=(4,0));self.goal_pin_frame=pins
+        pins.columnconfigure(1,weight=1);pins.columnconfigure(3,weight=1)
+        self.goal_pin_hint=tk.StringVar(value='')
+        ttk.Label(pins,textvariable=self.goal_pin_hint,style='Muted.TLabel',wraplength=350,justify='left').grid(row=0,column=0,columnspan=4,sticky='w')
+        self.goal_pin_vars=[tk.StringVar(value='') for _ in range(4)];self.goal_pin_labels=[];self.goal_pin_widgets=[]
+        for i in range(4):
+            row,col=1+i//2,(i%2)*2
+            label=ttk.Label(pins,text='');label.grid(row=row,column=col,sticky='w',padx=(0 if col==0 else 8,4),pady=2)
+            box=ttk.Combobox(pins,textvariable=self.goal_pin_vars[i],values=(),state='readonly',width=8);box.grid(row=row,column=col+1,sticky='ew',pady=2)
+            self.goal_pin_labels.append(label);self.goal_pin_widgets.append(box)
+        self.goal_vars['metric'].trace_add('write',lambda *args:self._goal_update_pin_widgets())
+        self._goal_update_pin_widgets()
+        controls=ttk.Frame(goal);controls.grid(row=4,column=0,sticky='ew',pady=(8,0))
+        self.goal_add_btn=ttk.Button(controls,text='Add',command=lambda:self._goal_apply(False));self.goal_add_btn.pack(side='left')
+        self.goal_update_btn=ttk.Button(controls,text='Update selected',command=lambda:self._goal_apply(True));self.goal_update_btn.pack(side='left',padx=8)
+        self.goal_remove_btn=ttk.Button(controls,text='Remove',command=self._goal_remove);self.goal_remove_btn.pack(side='left')
+        self.goal_status=tk.StringVar(value='')
+        ttk.Label(goal,textvariable=self.goal_status,style='Muted.TLabel',wraplength=350,justify='left').grid(row=5,column=0,sticky='w',pady=(6,0))
+        self.goal_text_open=tk.BooleanVar(value=False)
+        text_toggle=ttk.Checkbutton(goal,text='Edit as text',variable=self.goal_text_open,command=self._toggle_goal_text);text_toggle.grid(row=6,column=0,sticky='w')
+        ui_kit.Tooltip(text_toggle,'One goal or limit per line: metric, frequency in Hz, rule, value, scale.  Handy for copying between runs.')
+        self.goal_text_frame=ttk.Frame(goal);self.goal_text_frame.grid(row=7,column=0,sticky='ew');self.goal_text_frame.columnconfigure(0,weight=1)
+        ttk.Label(self.goal_text_frame,text='Goals (one per line; pins as Lp[pin_1,pin_2])',style='Muted.TLabel').grid(row=0,column=0,sticky='w')
+        self.objectives=ui_kit.text_box(self.goal_text_frame,height=3,width=20,wrap='none');self.objectives.grid(row=1,column=0,sticky='ew')
+        ttk.Label(self.goal_text_frame,text='Limits (between uses low:high)',style='Muted.TLabel').grid(row=2,column=0,sticky='w',pady=(6,0))
+        self.constraints=ui_kit.text_box(self.goal_text_frame,height=3,width=20,wrap='none');self.constraints.grid(row=3,column=0,sticky='ew')
+        self.goal_text_frame.grid_remove()
+        self._show_goal_rows()
+
+    def _show_goal_rows(self):
+        rule=self.goal_vars['rule'].get()
+        for key,show in (('low',rule not in ('maximize','minimize')),('high',rule=='between')):
+            for widget in self.goal_rows.get(key,()):widget.grid() if show else widget.grid_remove()
+        if 'low' in self.goal_rows:self.goal_rows['low'][0].configure(text={'target':'Target value','between':'Lower value'}.get(rule,'Limit value'))
+
+    def _build_optimizer(self,body):
+        self.advanced=body;body.columnconfigure(0,weight=1);body.columnconfigure(1,minsize=180)
+        name=ttk.Label(body,text='Algorithm');name.grid(row=1,column=0,sticky='w',pady=2)
+        ui_kit.ChoiceBox(body,self.opt['algorithm'],textvariable=self.opt['algorithm'],values=('nsga2','de','bayesian'),show=lambda v:ALGORITHM_TEXT.get(v,(v,''))[0],width=8).grid(row=1,column=1,sticky='ew',pady=2)
+        self.algorithm_help=tk.StringVar(value='')
+        ttk.Label(body,textvariable=self.algorithm_help,style='Muted.TLabel',wraplength=350,justify='left').grid(row=2,column=0,columnspan=2,sticky='w',pady=(0,6))
+        def describe(*args):self.algorithm_help.set(ALGORITHM_TEXT.get(self.opt['algorithm'].get(),('',''))[1])
+        self.opt['algorithm'].trace_add('write',describe);describe()
+        for row,(key,label,help) in enumerate((('population','Candidates per round','Layouts simulated in each round.  More: wider search, more solver time.'),
+                                               ('generations','Rounds','How often the optimizer learns from the results and proposes new layouts.'),
+                                               ('seed','Random seed','The same seed repeats the same search.')),3):
+            name=ttk.Label(body,text=label);name.grid(row=row,column=0,sticky='w',pady=2)
+            entry=ttk.Entry(body,textvariable=self.opt[key],width=8);entry.grid(row=row,column=1,sticky='ew',pady=2)
+            ui_kit.Tooltip(name,help);ui_kit.Tooltip(entry,help)
+
+    def _mode_changed(self):
+        """Every run type shows only its own settings, with what they are for."""
+        mode=self.mode.get()
+        self.mode_help.set(MODE_TEXT.get(mode,''))
+        for section in self.section_widgets.values():section['card'].pack_forget()
+        layout=dict(single=('goals',),sweep=('ranges','goals'),optimize=('goals','ranges','optimizer')).get(mode,())
+        for key in layout:
+            section=self.section_widgets[key];title,note=SECTION_TEXT[mode][key]
+            section['card'].title.configure(text=title);section['note'].set(note);section['card'].pack(fill='x',pady=(0,12))
+        if 'goals' in layout:self.section_widgets['goals']['card'].set(mode=='optimize' or self._custom_pins() or bool(self._goal_lines(self.objectives) or self._goal_lines(self.constraints)))
+        self.sidebar.canvas.yview_moveto(0)
+        self._refresh_chart_choices();self._update_start_label();self._update_empty_text()
+
+    def _planned_runs(self):
+        """Runs a start would make (None: unknown, for example an invalid range)."""
+        if self.mode.get()=='single':return 1
+        size=self._combinations
+        if size is None:return None
+        if self.mode.get()=='sweep':return size
+        try:return min(size,int(self.opt['population'].get())*int(self.opt['generations'].get())) if self.axes else 0
+        except ValueError:return None
+
+    def _update_start_label(self):
+        if not hasattr(self,'start_btn'):return
+        mode=self.mode.get();runs=self._planned_runs()
+        count='' if runs is None else '  ·  %s run%s' % (runs,'' if runs==1 else 's')
+        self.start_btn.configure(text={'single':'Run EM','sweep':'Start sweep'+count,'optimize':'Start optimization'}.get(mode,'Start'))
+        if self._combinations is None:return
+        if not self.axes:self.estimate.set('Nothing varies yet: a sweep would simulate the layout once.' if mode=='sweep' else 'Give at least one parameter a range.')
+        elif mode=='sweep':self.estimate.set('%s combination%s in total.' % (self._combinations,'' if self._combinations==1 else 's'))
+        else:self.estimate.set('%s possible layouts; the optimizer simulates %s of them.' % (self._combinations,'up to %s' % runs if runs is not None else 'some'))
+
+    # --- EM settings window --------------------------------------------------------------------------------------------
+    def _build_settings_window(self):
+        top,body=ui_kit.window(self,'EM settings','Used by every single run, sweep and optimization')
+        top.protocol('WM_DELETE_WINDOW',self.close_settings);self.settings_window=top
+        head=ttk.Frame(body);head.pack(fill='x',pady=(0,12))
+        ttk.Label(head,text='Solver').pack(side='left',padx=(0,12))
+        choices=[('emx','EMX')]+[(name,item.title) for name,item in em_solver.profiles().items()]
+        switch=ui_kit.Segmented(head,self.solver_var,choices,command=lambda:self._set_solver(self.solver_var.get()))
+        switch.pack(side='left');self.solver_buttons=switch.buttons
+        for name,item in em_solver.profiles().items():
+            if item.label_var:self.solver_buttons[name].configure(textvariable=self.v[item.label_var])
+        ttk.Label(head,text='Each solver keeps its own values.',style='Muted.TLabel').pack(side='left',padx=12)
+        book=ttk.Notebook(body);book.pack(fill='both',expand=True);self.settings_tabs=book;self.tab_frames={}
+        for key,title in (('frequency','Frequency'),('accuracy','Accuracy'),('files','Files'),('run','Jobs'),('advanced','Advanced')):
+            page=ttk.Frame(book,padding=(16,14));page.columnconfigure(0,minsize=190);page.columnconfigure(1,weight=1,minsize=300);page.columnconfigure(2,minsize=36);book.add(page,text=title);self.tab_frames[key]=page
+        self._settings_frequency(self.tab_frames['frequency']);self._settings_accuracy(self.tab_frames['accuracy']);self._settings_files(self.tab_frames['files'])
+        self._settings_run(self.tab_frames['run']);self._settings_advanced(self.tab_frames['advanced'])
+        foot=ttk.Frame(body);foot.pack(fill='x',pady=(12,0))
+        ttk.Label(foot,text='Changes apply to the next run.',style='Muted.TLabel').pack(side='left')
+        ttk.Button(foot,text='Done',style='Primary.TButton',command=self.close_settings).pack(side='right')
+        watched=['parallel','freq_start','freq_stop','freq_amount','freq_mode','freq_values','extra','edge','thickness','via']+list(PROFILE_KEYS)
+        for name,item in em_solver.profiles().items():
+            watched+=[name+'_executable']+[key for key in item.page_values() if key not in PROFILE_KEYS]
+        for submission in em_solver.submissions().values():
+            watched+=[submission.prefix+'_'+field[0] for field in submission.fields]
+        watched=[key for key in dict.fromkeys(watched) if key in self.v]
+        for key in watched:self.v[key].trace_add('write',lambda *args:self._update_run_preview())
+        for variable in (self.run_mode,self.equal_current,self.include_grounds):variable.trace_add('write',lambda *args:self._update_run_preview())
+        self.v['freq_mode'].trace_add('write',lambda *args:self._show_frequency_rows())
+
+    def _settings_line(self,parent,row,label,widget,unit='',help='',span=1):
+        name=ttk.Label(parent,text=label);name.grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
+        widget.grid(row=row,column=1,columnspan=span,sticky='ew',pady=4)
+        cells=[name,widget]
+        if unit:
+            mark=ttk.Label(parent,text=unit,style='Unit.TLabel');mark.grid(row=row,column=2,sticky='w',padx=(6,0));cells.append(mark)
+        if help:
+            for cell in (name,widget):ui_kit.Tooltip(cell,help)
+        return cells
+
+    def _settings_note(self,parent,row,**options):
+        label=ttk.Label(parent,style='Muted.TLabel',wraplength=520,justify='left',**options);label.grid(row=row,column=0,columnspan=4,sticky='w',pady=(2,6));return label
+
+    def _short_note(self,parent,row,variable):
+        """The first sentence of a long message; all of it on hover."""
+        shown=tk.StringVar(value='');label=self._settings_note(parent,row,textvariable=shown)
+        def refresh(*args):
+            text=variable.get();first=re.split(r'(?<=[a-z\d)])\. |; ',text,maxsplit=1)[0]
+            shown.set(text if len(text)<=130 else (first if len(first)<=130 else first[:128])+' …')
+        variable.trace_add('write',refresh);refresh();ui_kit.Tooltip(label,lambda:variable.get() if variable.get()!=shown.get() else '')
+
+    def _settings_frequency(self,page):
+        self.ghz={key:ui_kit.ScaledVar(self,self.v[key]) for key in ('freq_start','freq_stop','freq_values','freq_amount')}
+        self.freq_labels={};self.freq_cells={}
+        self.freq_mode_box=ui_kit.ChoiceBox(page,self.v['freq_mode'],values=('linear','log','step','list','single'),show=lambda v:FREQUENCY_TEXT.get(v,v))
+        self.freq_cells['freq_mode']=self._settings_line(page,0,'Frequencies',self.freq_mode_box,help='How the simulated frequencies are chosen.  Goals and charts use these frequencies.')
+        for row,(key,label,help) in enumerate((('freq_start','From','First frequency.'),('freq_stop','To','Last frequency.'),('freq_amount','Number of points','')),1):
+            entry=ttk.Entry(page,textvariable=self.v[key]);cells=self._settings_line(page,row,label,entry,'GHz',help)
+            self.freq_cells[key]=cells;self.freq_labels[key]=cells[0]
+        self.list_row=ttk.Frame(page);self.list_row.grid(row=4,column=0,columnspan=3,sticky='ew');self.list_row.columnconfigure(0,minsize=190);self.list_row.columnconfigure(2,minsize=36);self.list_row.columnconfigure(1,weight=1)
+        self.list_label=ttk.Label(self.list_row,text='Frequency list');self.list_label.grid(row=0,column=0,sticky='w',pady=4)
+        ttk.Entry(self.list_row,textvariable=self.ghz['freq_values'].variable).grid(row=0,column=1,sticky='ew',pady=4)
+        ttk.Label(self.list_row,text='GHz',style='Unit.TLabel').grid(row=0,column=2,padx=(6,0))
+        self.discrete_row=ttk.Frame(page);self.discrete_row.grid(row=5,column=0,columnspan=3,sticky='ew');self.discrete_row.columnconfigure(0,minsize=190);self.discrete_row.columnconfigure(2,minsize=36);self.discrete_row.columnconfigure(1,weight=1)
+        name=ttk.Label(self.discrete_row,text='Always solve at');name.grid(row=0,column=0,sticky='w',pady=4)
+        entry=ttk.Entry(self.discrete_row,textvariable=self.v['discrete']);entry.grid(row=0,column=1,sticky='ew',pady=4)
+        for widget in (name,entry):ui_kit.Tooltip(widget,lambda:self._profile().discrete_help if self._profile() else '')
+        self.freq_summary=tk.StringVar(value='');self._settings_note(page,6,textvariable=self.freq_summary)
+
+    def _show_frequency_rows(self):
+        """Only the inputs of the chosen frequency mode, in GHz for every solver."""
+        if not hasattr(self,'freq_cells'):return
+        ew=self._active_solver!='emx';mode=self.v['freq_mode'].get()
+        used=('freq_start','freq_stop','freq_amount') if ew or mode in ('linear','log','count','step') else ('freq_start',) if mode=='single' else ()
+        for key in ('freq_start','freq_stop','freq_amount'):
+            for cell in self.freq_cells[key]:cell.grid() if key in used else cell.grid_remove()
+            stepped=ew or mode=='step'
+            scaled=not ew and (key!='freq_amount' or mode=='step')
+            self.freq_cells[key][1].configure(textvariable=self.ghz[key].variable if scaled else self.v[key])
+            if key=='freq_amount':
+                self.freq_labels[key].configure(text='Step' if stepped else 'Number of points');self.freq_cells[key][2].configure(text='GHz' if stepped else '')
+        self.freq_labels['freq_start'].configure(text='Frequency' if not ew and mode=='single' else 'From')
+        self.list_row.grid() if not ew and mode=='list' else self.list_row.grid_remove()
+
+    def _settings_accuracy(self,page):
+        self.accuracy_labels={}
+        for row,(key,label,help) in enumerate((('edge','Edge mesh width','Mesh cell size along the metal edges.  Smaller: more accurate and slower.'),
+                                               ('thickness','Thickness mesh','Mesh cell size through the metal thickness.  Smaller: better loss (Q) at high frequency, slower.'),
+                                               ('via','Merge vias closer than','Vias closer together than this are simulated as one block.'))):
+            option=self.accuracy_labels[key]=tk.StringVar(value='')
+            self._settings_line(page,row,label,ttk.Entry(page,textvariable=self.v[key]),'µm',lambda text=help,option=option:'%s\n\nSolver option: %s' % (text,option.get()))
+        self.equal_check=ttk.Checkbutton(page,text='Force equal current in split conductors',variable=self.equal_current);self.equal_check.grid(row=3,column=0,columnspan=3,sticky='w',pady=(8,0))
+        self.equal_note=tk.StringVar(value='');ui_kit.Tooltip(self.equal_check,self.equal_note.get)
+        self.conditions=ttk.Frame(page);self.conditions.grid(row=4,column=0,columnspan=3,sticky='ew',pady=(12,0));self.conditions.columnconfigure(0,minsize=190);self.conditions.columnconfigure(2,minsize=36);self.conditions.columnconfigure(1,weight=1)
+        for row,(label,key,unit) in enumerate((('Temperature','temperature','°C'),('Corner','corner',''))):
+            ttk.Label(self.conditions,text=label).grid(row=row,column=0,sticky='w',pady=4)
+            ttk.Entry(self.conditions,textvariable=self.v[key]).grid(row=row,column=1,sticky='ew',pady=4);ttk.Label(self.conditions,text=unit,style='Unit.TLabel').grid(row=row,column=2,padx=(6,0))
+        ttk.Label(self.conditions,text='Several values, separated by commas, give one result each; the first one is shown.',style='Muted.TLabel',wraplength=520).grid(row=2,column=0,columnspan=3,sticky='w')
+
+    def _file_line(self,page,row,label,variable,browse,help):
+        name=ttk.Label(page,text=label);name.grid(row=row,column=0,sticky='w',pady=4,padx=(0,12))
+        entry=ttk.Entry(page,textvariable=variable);entry.grid(row=row,column=1,sticky='ew',pady=4)
+        button=ttk.Button(page,text='Browse…',command=browse);button.grid(row=row,column=2,padx=(8,0),pady=4)
+        for widget in (name,entry):ui_kit.Tooltip(widget,help)
+        return name,entry,button
+
+    def _settings_files(self,page):
+        self.path_labels=[];self.path_entries=[];self.path_buttons=[]
+        ttk.Label(page,text='Found automatically from the library’s technology and this machine.  Type or browse only to use something else.',style='Note.TLabel',wraplength=560,justify='left').grid(row=0,column=0,columnspan=3,sticky='w',pady=(0,8))
+        for row,help in ((0,'The solver program.'),(1,'Describes the metal and dielectric stack of the technology for the solver.')):
+            name,entry,button=self._file_line(page,row+1,'',self.v['emx_executable'],lambda r=row:self._browse_path(self._path_keys()[r]),help)
+            self.path_labels.append(name);self.path_entries.append(entry);self.path_buttons.append(button)
+        _,self.layer_map_entry,self.layer_map_button=self._file_line(page,3,'Layer map (GDS)',self.v['layer_map'],self._browse_layer_map,'Maps the layout layers to GDS numbers for the export to the solver.  Blank: found automatically.')
+        self.layer_map_entry.bind('<Return>',lambda e:self._refresh_layer_status());self.layer_map_entry.bind('<FocusOut>',lambda e:self._refresh_layer_status())
+        _,self.output_entry,_=self._file_line(page,4,'Results folder',self.v['output'],self.choose_output,'Every run gets its own folder below this one.')
+        self.discovery_text=tk.StringVar(value='Draw a layout to look for the files.');self._short_note(page,5,self.discovery_text)
+        self.discovery_text.trace_add('write',lambda *args:self._update_settings_summary())
+        self.layer_map_text=tk.StringVar(value='');self._short_note(page,6,self.layer_map_text)
+        self.detect_btn=ttk.Button(page,text='Find again',command=self._reset_auto_paths);self.detect_btn.grid(row=7,column=0,sticky='w')
+        ui_kit.Tooltip(self.detect_btn,'Clear the solver and process file and look for them again.')
+
+    def _settings_run(self,page):
+        where=ttk.Frame(page)
+        ttk.Radiobutton(where,text='On this machine',value='local',variable=self.run_mode).pack(side='left')
+        submissions=em_solver.submissions();self.run_mode_buttons={}
+        for mode,submission in submissions.items():
+            text='Own command' if mode=='server' and len(submissions)>1 else submission.radio_text
+            button=ttk.Radiobutton(where,text=text,value=mode,variable=self.run_mode);button.pack(side='left',padx=(16,0));self.run_mode_buttons[mode]=button
+        self._settings_line(page,0,'Run the solver',where)
+        self.run_mode.trace_add('write',lambda *_args:self._offer_choices() if self.settings_window.winfo_exists() else None)
+        self.submission_widgets={};used=1
+        for mode,submission in submissions.items():          # one is shown at a time, so they share the rows
+            widgets=self.submission_widgets[mode]=[];row=1
+            for field,label,unit,help in submission.fields:
+                key=submission.prefix+'_'+field
+                widgets+=self._settings_line(page,row,label,ttk.Entry(page,textvariable=self.v[key]),unit,help);row+=1
+                if field=='command':
+                    widgets.append(self._settings_note(page,row,text='Must wait for the job.  {script} is required; the resulting command is shown in the last tab.'));row+=1
+            used=max(used,row)
+        cells=self._settings_line(page,used,'Threads per simulation',ttk.Entry(page,textvariable=self.v['parallel']),'','CPU threads of one solver process (--parallel).');self.threads_label=cells[0]
+        self._settings_line(page,used+1,'Simulations at once',ttk.Entry(page,textvariable=self.v['concurrency']),'','How many layouts are simulated at the same time.')
+        self.memory_entry=ttk.Entry(page,textvariable=self.v['memory']);self.memory_cells=self._settings_line(page,used+2,'Memory limit',self.memory_entry,'MB','Memory one EMX process may use.');self.memory_label=self.memory_cells[0]
+        self._settings_line(page,used+3,'Stop a simulation after',ttk.Entry(page,textvariable=self.v['timeout']),'s','A simulation that takes longer counts as failed.')
+        check=ttk.Checkbutton(page,text='Delete temporary files of successful simulations',variable=self.cleanup);check.grid(row=used+4,column=0,columnspan=3,sticky='w',pady=(6,0))
+        self.run_hint=tk.StringVar(value='')
+        ttk.Label(page,textvariable=self.run_hint,style='Warn.TLabel',wraplength=520,justify='left').grid(row=used+5,column=0,columnspan=4,sticky='w',pady=(6,0))
+
+    def _offer_choices(self):
+        """Show the solvers and ways to run that this site has; the generic ones only when they are configured or in use."""
+        solvers=em_solver.offered_solvers(self._active_solver)
+        for name,button in self.solver_buttons.items():
+            if name in solvers:button.grid()
+            else:button.grid_remove()
+        modes=em_solver.offered_run_modes(self.run_mode.get())
+        for mode,button in self.run_mode_buttons.items():
+            if mode not in modes:button.pack_forget()
+            elif not button.winfo_manager():button.pack(side='left',padx=(16,0))
+
+    def _command_box(self,page,item):
+        """The editable command of one profile: one line and its help per field, the item formats folded away."""
+        box=ttk.Frame(page);box.columnconfigure(0,minsize=190);box.columnconfigure(1,weight=1);box.columnconfigure(2,minsize=36)
+        for index,(key,label,_,help) in enumerate(item.command_fields):
+            self._settings_line(box,index,label,ttk.Entry(box,textvariable=self.v[key]),help=help)
+        if item.command_fields:
+            self._settings_note(box,len(item.command_fields),text='Hover a field for its placeholders; the result is previewed below.')
+        if item.item_fields:
+            folded=ui_kit.Collapsible(box,'Item formats',opened=False,on_toggle=lambda opened:self._item_formats_toggled(opened))
+            folded.grid(row=len(item.command_fields)+1,column=0,columnspan=3,sticky='ew')
+            inner=ttk.Frame(folded.body);inner.grid(row=0,column=0,sticky='ew')
+            for index,(key,label,_,help) in enumerate(item.item_fields):          # two a row: the window stays low
+                row,column=divmod(index,2);inner.columnconfigure(2*column+1,weight=1)
+                name=ttk.Label(inner,text=label);name.grid(row=row,column=2*column,sticky='w',pady=4,padx=(12*column,8))
+                entry=ttk.Entry(inner,textvariable=self.v[key],width=18);entry.grid(row=row,column=2*column+1,sticky='ew',pady=4)
+                for widget in (name,entry):ui_kit.Tooltip(widget,help)
+        return box
+
+    def _item_formats_toggled(self,opened):
+        """Keep the window inside the screen: the preview gives its room to the open item formats."""
+        self._formats_open=opened
+        if hasattr(self,'preview_box'):self._update_run_preview()
+
+    def _fit_settings(self):
+        """Grow the open settings window when a solver or run mode needs more room, keeping it on the screen."""
+        top=self.settings_window
+        if top.state()=='withdrawn':return
+        top.update_idletasks()
+        width=min(max(top.winfo_width(),top.winfo_reqwidth()),top.winfo_screenwidth()-40)
+        height=min(max(top.winfo_height(),top.winfo_reqheight()),top.winfo_screenheight()-40)
+        if (width,height)==(top.winfo_width(),top.winfo_height()):return
+        x=max(0,min(top.winfo_x(),top.winfo_screenwidth()-width))
+        y=max(0,min(top.winfo_y(),top.winfo_screenheight()-height-40))
+        top.geometry('%dx%d+%d+%d'%(width,height,x,y))
+
+    def _settings_advanced(self,page):
+        self.options_label=self._settings_line(page,1,'Extra solver options',ttk.Entry(page,textvariable=self.v['extra']),help='Added to the solver command as typed.')[0]
+        self.key_row=ttk.Frame(page);self.key_row.grid(row=2,column=0,columnspan=2,sticky='ew');self.key_row.columnconfigure(0,minsize=190);self.key_row.columnconfigure(1,weight=1)
+        self.key_label=ttk.Label(self.key_row,text='Key');self.key_label.grid(row=0,column=0,sticky='w',pady=4);ttk.Entry(self.key_row,textvariable=self.v['key']).grid(row=0,column=1,sticky='ew',pady=4)
+        self.ground_check=ttk.Checkbutton(page,text='Ground pins are ports too',variable=self.include_grounds);self.ground_check.grid(row=3,column=0,columnspan=2,sticky='w',pady=4)
+        ttk.Label(page,textvariable=self.pin_text,style='Muted.TLabel',wraplength=520,justify='left').grid(row=4,column=0,columnspan=3,sticky='w',pady=(4,8))
+        self.command_boxes={};self._formats_open=False
+        for name,item in em_solver.profiles().items():
+            if item.command_fields:
+                box=self.command_boxes[name]=self._command_box(page,item);box.grid(row=0,column=0,columnspan=3,sticky='ew')
+        self.external_box=self.command_boxes.get('external')
+        self.run_preview=tk.StringVar(value='')
+        self.preview_label=ttk.Label(page,text='Command');self.preview_label.grid(row=5,column=0,sticky='nw',pady=4)
+        self.preview_box=ui_kit.text_box(page,height=7,width=52,wrap='char');self.preview_box.grid(row=5,column=1,sticky='ew',pady=4)
+        def show(*args):
+            self.preview_box.configure(state='normal');self.preview_box.delete('1.0','end');self.preview_box.insert('1.0',self.run_preview.get());self.preview_box.configure(state='disabled')
+            item=self._profile()
+            self.preview_box.configure(height=4 if item and item.command_fields else 7)
+            shown=self.run_preview.get() and not (self._formats_open and item and item.item_fields)
+            for widget in (self.preview_label,self.preview_box):widget.grid() if shown else widget.grid_remove()
+        self._show_preview=show
+        self.run_preview.trace_add('write',show);show()
+
+    def open_settings(self,tab=None):
+        """Show the EM settings window (it stays open beside the page)."""
+        if tab:self.settings_tabs.select(self.tab_frames[tab])
+        if self.settings_window.state()=='withdrawn':
+            owner=self.winfo_toplevel()
+            if owner.winfo_viewable():self.settings_window.transient(owner)
+            if getattr(self,'_settings_shown',False):self.settings_window.deiconify()
+            else:ui_kit.show(self.settings_window,self);self._settings_shown=True
+        self.after_idle(self._show_path_ends);self.after_idle(self._fit_settings)
+        self.settings_window.lift();self.settings_window.focus_set()
+
+    def _show_path_ends(self):
+        """The end of a long path matters most."""
+        for entry in self.path_entries+[self.layer_map_entry,self.output_entry]:entry.xview_moveto(1)
+
+    def close_settings(self):
+        self.settings_window.withdraw()
+
+    def _update_settings_summary(self):
+        """The one line that says what the next run uses, or what still needs a decision."""
+        if not hasattr(self,'settings_summary') or not hasattr(self,'freq_summary'):return
+        get=lambda k:self.v[k].get().strip();problem=self._files_problem
+        try:
+            values=[f/1e9 for f in solver_frequencies(get,self._active_solver)]
+            span='%.4g GHz' % values[0] if len(values)==1 else '%.4g–%.4g GHz, %s points' % (min(values),max(values),len(values))
+            shown=', '.join('%.4g' % v for v in values[:8])+(' … %.4g' % values[-1] if len(values)>8 else '')
+            self.freq_summary.set('%s frequenc%s: %s GHz' % (len(values),'y' if len(values)==1 else 'ies',shown))
+        except (ValueError,TypeError) as exc:
+            span='';self.freq_summary.set(str(exc));problem=problem or 'Frequencies: '+str(exc)
+        item=self._profile()
+        if item:problem=problem or item.page_problem(get)
+        solver=item.label({'label':get(item.label_var)} if item.label_var else None) if item else 'EMX'
+        if problem:self.settings_summary.set(problem if len(problem)<=90 else problem[:88]+'…')
+        else:self.settings_summary.set('  ·  '.join((solver,span,'mesh %s µm' % get('edge'),'server' if self.run_mode.get()!='local' else 'this machine')))
+        self.summary_label.configure(style='Warn.TLabel' if problem else 'Muted.TLabel')
+        self.settings_problem=problem
+
+    # --- results ---------------------------------------------------------------------------------------------------------
+    def _build_chart_editor(self,parent):
+        """What the chart shows; opened by New chart / Edit, only the inputs the run type uses."""
+        self.chart_editor=ttk.Frame(parent,style='Raised.TFrame',padding=(12,8));self.chart_editor.grid(row=1,column=0,sticky='ew',pady=(0,6));self.chart_editor.grid_remove()
+        self.chart_vars={key:tk.StringVar(value='') for key in ('x','y','x_frequency_hz','y_frequency_hz','grid_y','slice','slice_value','z','z_frequency_hz')}
+        self.chart_combos={};self.chart_cells={}
+        fields=(('Horizontal','x'),('at','x_frequency_hz'),('Vertical','y'),('at','y_frequency_hz'),('Second parameter','grid_y'),('Keep','slice'),('fixed at','slice_value'),('Colour','z'),('at','z_frequency_hz'))
+        buttons=ttk.Frame(self.chart_editor,style='Raised.TFrame');buttons.pack(side='right',anchor='n')   # packed first: keeps its room
+        line=ttk.Frame(self.chart_editor,style='Raised.TFrame');line.pack(side='left',fill='x',expand=True)
+        places=dict(x=(0,0),x_frequency_hz=(0,2),y=(1,0),y_frequency_hz=(1,2),grid_y=(0,4),slice=(1,4),slice_value=(1,6),z=(1,4),z_frequency_hz=(1,6))
+        for label,key in fields:
+            name=ttk.Label(line,text=label,style='Raised.TLabel')
+            box=ui_kit.ChoiceBox(line,self.chart_vars[key],show=_ghz_text if key.endswith('_hz') else self._field_text,width=9 if key.endswith('_hz') or key=='slice_value' else 21)
+            name.grid(sticky='w',padx=(0,8),pady=2);box.grid(sticky='w',padx=(0,14),pady=2)
+            self.chart_combos[key]=box;self.chart_cells[key]=(name,box)
+            box.bind('<<ComboboxSelected>>',lambda e:self._refresh_chart_choices())
+        def arrange(narrow):
+            # beside the axes, or below them in a narrow window
+            if narrow==self._chart_narrow:return
+            self._chart_narrow=narrow
+            buttons.pack_configure(side='bottom' if narrow else 'right',anchor='w' if narrow else 'n',pady=(6,0) if narrow else 0)
+            for key,cells in self.chart_cells.items():
+                row,column=places[key]
+                if narrow and column>=4:row,column=row+2,column-4
+                for offset,cell in enumerate(cells):
+                    hidden=not cell.winfo_manager();cell.grid(row=row,column=column+offset)
+                    if hidden:cell.grid_remove()
+        self._chart_narrow=None;arrange(False)
+        self.chart_editor.bind('<Configure>',lambda event:arrange(event.width<960))
+        self.chart_apply=ttk.Button(buttons,text='Add chart',style='Primary.TButton',command=self._apply_chart_editor);self.chart_apply.pack(side='left',padx=(0,6))
+        ttk.Button(buttons,text='Close',style='Small.TButton',command=lambda:self._open_chart_editor(None)).pack(side='left')
+
+    def _field_text(self,name):
+        """Label of a parameter (charts and tables store the parameter names)."""
+        fields=(getattr(self,'source',None) or {}).get('fields') or []
+        return next((str(field.get('label') or name) for field in fields if field.get('name')==name),str(name).replace('_',' '))
+
+    def _open_chart_editor(self,action):
+        self._chart_action=action
+        self.manager_open.set(action is not None);self._toggle_manager()
+        if action:self.chart_apply.configure(text='Add chart' if action=='add' else 'Update chart')
+
+    def _apply_chart_editor(self):
+        before=len(self.charts)
+        if getattr(self,'_chart_action','add')=='update' and self._current_chart():self.update_chart()
+        else:
+            self.add_chart()
+            if len(self.charts)>before:self._open_chart_editor(None)
+
+    def new_chart(self):
+        self._refresh_chart_choices();self._open_chart_editor('add')
+
+    def edit_chart(self):
+        if not self._current_chart():self.new_chart();return
+        self._chart_selected();self._open_chart_editor('update')
+
+    def _update_empty_text(self):
+        if self.chart_notebook.tabs():self.empty_label.grid_remove();return
+        self.empty_text.set('Results are ready: choose New chart to plot them.' if self.rows else {'single':'Run EM simulates the layout as drawn.','sweep':'Give parameters a range on the left, then start the sweep.','optimize':'Set ranges and at least one goal on the left, then start the optimization.'}.get(self.mode.get(),''))
+        self.empty_label.grid();self.empty_label.lift()
+
+    def show_response(self,ident=None):
+        """The selected result over frequency, one metric at a time."""
+        if ident is None:
+            chosen=self.results.selection()
+            if not chosen:return
+            ident=chosen[0]
+        samples=(self.rows.get(str(ident)) or {}).get('metrics') or []
+        metrics=[m for m in METRICS+(self._pin_keys or ()) if any(isinstance(s.get(m),(int,float)) for s in samples)]
+        if not metrics:return
+        if self._response_tab is None:
+            frame=ttk.Frame(self.chart_notebook);frame.rowconfigure(1,weight=1);frame.columnconfigure(0,weight=1)
+            bar=ttk.Frame(frame,padding=(8,6));bar.grid(row=0,column=0,sticky='ew')
+            plot=Plot(frame,lambda ident:None);plot.grid(row=1,column=0,sticky='nsew')
+            metric=tk.StringVar();box=ttk.Combobox(bar,textvariable=metric,state='readonly',width=16);box.pack(side='left')
+            ttk.Label(bar,textvariable=plot.readout,style='Muted.TLabel').pack(side='left',padx=10)
+            box.bind('<<ComboboxSelected>>',lambda e:self._draw_response())
+            self._response_tab=dict(frame=frame,plot=plot,metric=metric,box=box)
+            self.chart_notebook.add(frame,text='Over frequency')
+        tab=self._response_tab;tab['ident']=str(ident);tab['box'].configure(values=metrics)
+        if tab['metric'].get() not in metrics:tab['metric'].set(metrics[0])
+        self._draw_response();self.chart_notebook.select(tab['frame']);self._update_empty_text()
+
+    def _draw_response(self):
+        tab=self._response_tab;metric=tab['metric'].get();row=self.rows.get(tab['ident']) or {}
+        points=[(s['frequency_hz']/1e9,s[metric],tab['ident'],0,SERIES_COLORS[0]) for s in row.get('metrics') or [] if isinstance(s.get(metric),(int,float)) and isinstance(s.get('frequency_hz'),(int,float))]
+        tab['plot'].set_points(points,'Frequency (GHz)',metric+_metric_unit(metric));tab['plot'].reset()
+
+    def _clear_response(self):
+        if self._response_tab is not None:
+            self.chart_notebook.forget(self._response_tab['frame']);self._response_tab['frame'].destroy();self._response_tab=None
+
+    def _first_chart(self):
+        """After a start without charts: show something as soon as the first results are read."""
+        if not self._auto_chart or self.charts:self._auto_chart=False;return
+        ready=[ident for ident,row in self.rows.items() if row.get('metrics')]
+        if not ready:return
+        self._auto_chart=False;config=getattr(self.campaign,'config',{}) or {}
+        if not config.get('axes'):self.select_row(ready[0]);self.show_response(ready[0]);return
+        try:
+            self._refresh_chart_choices();spec=self._editor_spec()
+            from emx_charts import build_chart
+            source,config=self._chart_context();build_chart(spec,source,config,list(self.rows.values()),self.pareto_ids)
+            self._new_chart(spec);self._schedule_plot()
+        except (ValueError,KeyError,TypeError):pass
+
+    def _build_footer(self):
+        self.status=tk.StringVar(value='Ready')
+        foot=ttk.Frame(self,padding=(16,10,16,12));foot.grid(row=2,column=0,columnspan=2,sticky='ew');foot.columnconfigure(0,weight=1)
+        self.status_chip=fw.StatusChip(foot,bg=fw.PANEL);self.status_chip.grid(row=0,column=0,sticky='w')
+        ui_kit.Tooltip(self.status_chip,self.status.get)
+        self.progress=ttk.Progressbar(foot,mode='determinate',length=200);self.progress.grid(row=0,column=1,padx=(12,12))
+        busy=lambda:bool(self.is_running or self._result_worker or self._loading)
+        chip=ui_kit.bind_status(self.status,self.status_chip,busy)
+        def refresh():
+            chip();self.progress.grid() if busy() else self.progress.grid_remove()
+        self.refresh_status=refresh;self.status.trace_add('write',lambda *args:refresh());refresh()
+        ttk.Button(foot,text='Run log',style='Bar.TButton',command=self.show_log).grid(row=0,column=2)
+        self.log_lines=[]
 
     def _solver(self):
         return self._active_solver
 
+    def _profile(self):
+        """The profile of the chosen solver; None for EMX."""
+        solver=getattr(self,'_active_solver','emx')
+        return None if solver=='emx' else em_solver.profile(solver)
+
     def _capture(self):
-        values={k:self.v[k].get() for k in SHARED_KEYS}
+        keys=SHARED_KEYS+(PROFILE_KEYS if self._active_solver!='emx' else ())
+        values={k:self.v[k].get() for k in keys if k in self.v}
         values['equal_current']=self.equal_current.get()
         return values
 
@@ -899,74 +1349,78 @@ class EMXPage(ttk.Frame):
     def _install(self,solver):
         """Load the stored settings of ``solver`` into the shared fields and show / relabel what differs."""
         stored=self._store.get(solver)
-        if stored:
-            for key in SHARED_KEYS:
-                if key in stored:self.v[key].set(stored[key])
-            self.equal_current.set(bool(stored.get('equal_current',False)))
         self._active_solver=solver
+        if stored:
+            for key in SHARED_KEYS+PROFILE_KEYS:
+                if key in stored and key in self.v:self.v[key].set(stored[key])
+            self.equal_current.set(bool(stored.get('equal_current',False)))
         if self.solver_var.get()!=solver:self.solver_var.set(solver)
-        ew=solver=='external'
-        self.path_labels[0].configure(text='Solver executable ({exe}; FLUX_EXTERNAL_SOLVER / PATH)' if ew else 'EMX executable')
-        self.path_labels[1].configure(text='Tech / config file ({tech})' if ew else 'Process file')
+        item=self._profile();other=item is not None
+        self.path_labels[0].configure(text=item.program_label if other else 'EMX program')
+        self.path_labels[1].configure(text=item.tech_label if other else 'Process file')
         for entry,key in zip(self.path_entries,self._path_keys()):entry.configure(textvariable=self.v[key])
-        self.detect_btn.configure(state='disabled' if ew else 'normal')
-        self.discovery_text.set(EXTERNAL_DISCOVERY_TEXT if ew else 'Sync an applied layout to detect paths.')
-        for key,(emx_text,ext_text) in dict(edge=('EMX -e','{edge}'),thickness=('EMX -t','{thickness}'),via=('EMX -v','{via}')).items():
-            self.accuracy_labels[key].configure(text=ext_text if ew else emx_text)
-        self.threads_label.configure(text='Parallel ({parallel})' if ew else 'Threads (--parallel)')
-        self.memory_entry.configure(state='disabled' if ew else 'normal')
-        self.equal_note.set('External solver: {equal_current} gives the equal-current flag; EMX --uniform-sources (automatic when unchecked: on with internal ports).')
-        for widget,show in ((self.ground_check,ew),(self.conditions,ew),(self.key_row,ew),(self.external_box,ew),(self.list_row,not ew)):
+        self.detect_btn.grid_remove() if other else self.detect_btn.grid()
+        self.discovery_text.set(item.discovery_text if other else 'Draw a layout to look for the files.')
+        for key,option in zip(('edge','thickness','via'),item.accuracy_options if other else ('-e','-t','-v')):self.accuracy_labels[key].set(option)
+        self.memory_entry.configure(state='disabled' if other else 'normal')
+        for cell in self.memory_cells:cell.grid_remove() if other else cell.grid()
+        self.equal_note.set(item.equal_note if other else 'EMX --uniform-sources.  Off: used automatically where a layout has internal ports.')
+        self.options_label.configure(text=item.extra_label if other else 'Extra solver options')
+        if other:self.key_label.configure(text=item.key_label)
+        for widget,show in ((self.ground_check,other),(self.conditions,other),(self.key_row,other),(self.discrete_row,other and item.discrete_help)):
             widget.grid() if show else widget.grid_remove()
-        self.options_label.configure(text='Options ({options})' if ew else 'Solver options')
-        self.freq_title.configure(text='Solver frequencies: sweep mode, start:step:stop (GHz)' if ew else 'Solver frequencies (Hz)')
-        self.freq_labels['freq_amount'].configure(text='Step (GHz)' if ew else 'Count / step')
-        self.freq_labels['freq_start'].configure(text='Start (GHz)' if ew else 'Start / single')
-        self.freq_labels['freq_stop'].configure(text='Stop (GHz)' if ew else 'Stop')
-        self.freq_mode_box.configure(values=(em_solver.EXTERNAL_DEFAULTS['sweep_mode'],) if ew else ('single','list','linear','log','step'),state='normal' if ew else 'readonly')
+        for name,box in self.command_boxes.items():box.grid() if name==solver else box.grid_remove()
+        self.settings_tabs.tab(self.tab_frames['advanced'],text='Command' if other and item.command_fields else 'Advanced')
+        self._offer_choices()
+        self.freq_mode_box.configure(values=item.sweep_modes if other else ('linear','log','step','list','single'))
+        self._show_frequency_rows()
+        self._files_problem=''
         self._update_run_preview()
-
-    def _external_fields(self,get,numbers=False):
-        """The external-solver part of the campaign config from the page fields."""
-        own=dict(tech_file=get('techfile'),key=get('key'),sweep_mode=get('freq_mode'),options=get('extra'),corners=get('corner'),include_grounds=self.include_grounds.get())
-        if numbers:own.update(start_ghz=_number(get('freq_start'),'Start (GHz)'),step_ghz=_number(get('freq_amount'),'Step (GHz)'),stop_ghz=_number(get('freq_stop'),'Stop (GHz)'))
-        else:own.update(start_ghz=get('freq_start'),step_ghz=get('freq_amount'),stop_ghz=get('freq_stop'))
-        for key,_,field in EXTERNAL_TEMPLATE_FIELDS:own[field]=self.v[key].get().strip()
-        return own
+        if getattr(self,'source',None):self._refresh_layer_status()
 
     def _run_fields(self,get):
-        return dict(mode=self.run_mode.get(),command=get('submit_command'),account=get('submit_account'),queue=get('submit_queue'),cpu=get('submit_cpu'),mem=get('submit_mem'))
+        """config['run'] of a server run, from the fields of the chosen submission."""
+        mode=self.run_mode.get();submission=em_solver.submissions().get(mode)
+        return dict({field[0]:get(submission.prefix+'_'+field[0]) for field in submission.fields} if submission else {},mode=mode)
+
+    def _profile_settings(self,item,get):
+        return dict(solver=item.name,edge_um=get('edge'),thickness_um=get('thickness'),via_merge_um=get('via'),parallel=get('parallel'),equal_current=self.equal_current.get(),
+                    temperature_c=get('temperature'),**{item.name:item.page_settings(get,self.include_grounds.get())})
 
     def _update_run_preview(self):
-        """Equivalent command lines for copying; a server parallel / cpu hint."""
+        """Equivalent command lines for copying; warnings about the job request; the summary beside the button."""
         if not hasattr(self,'run_preview'):return
         get=lambda k:self.v[k].get().strip()
-        server=self.run_mode.get()=='server'
-        for widget in self.submit_widgets:widget.grid() if server else widget.grid_remove()
-        hint=[];text=''
+        mode=self.run_mode.get()
+        hint=[];lines=[];run=None
+        for name,widgets in self.submission_widgets.items():
+            for widget in widgets:widget.grid() if name==mode else widget.grid_remove()
         try:
             run=em_solver.resolve_run(dict(run=self._run_fields(get)))
-            if server:
-                text=em_solver.submit_line(run)
-                hint.append('run.sh in the job directory holds the solver command; Flux runs the submit command as a managed process (it must wait for the job; no &), log in run.log.')
-            if self._active_solver=='external':
-                try:
-                    settings=em_solver.resolve_external(dict(solver='external',edge_um=get('edge'),thickness_um=get('thickness'),via_merge_um=get('via'),parallel=get('parallel'),equal_current=self.equal_current.get(),temperature_c=get('temperature'),
-                                                             external=self._external_fields(get)))
-                    pins=self._source_pins() or ['<pin>']
-                    ports=[('P%03d'%i,name) for i,name in enumerate(pins)]
-                    line=em_solver.build_external_command(settings,get('external_executable') or '<solver>','layout.gds','<cell>','<cell>',ports,[n for n,_ in ports],'<job>')
-                    text=text or line
-                    hint.append(settings['label']+': '+line if server else settings['label']+' command (ports follow the layout pins).')
-                    if isinstance(settings['parallel'],int) and server and run.get('cpu') and settings['parallel']>run['cpu']:hint.append('parallel %d is larger than the server cpu request %d.'%(settings['parallel'],run['cpu']))
-                except ValueError as exc:hint.append(str(exc))
-            elif server and run.get('cpu'):
-                try:
-                    if int(get('parallel'))>run['cpu']:hint.append('Threads %s is larger than the server cpu request %d.'%(get('parallel'),run['cpu']))
-                except ValueError:pass
+            if mode!='local':
+                lines.append(em_solver.submit_line(run,log='logs/solver.log'))
         except ValueError as exc:
             hint.append(str(exc))
-        self.run_preview.set(text);self.run_hint.set(' '.join(hint))
+        item=self._profile()
+        cpu=run.get('cpu') if run and mode!='local' else None
+        try:
+            parallel=None
+            if item:
+                settings=item.resolve(self._profile_settings(item,get));parallel=settings['parallel']
+                pins=self._source_pins() or ['<pin>']
+                ports=[('P%03d'%i,name) for i,name in enumerate(pins)]
+                lines.append(item.command(settings,item.preview_program(get),'layout.gds','<cell>','<cell>',ports,[n for n,_ in ports],'<job>')[0])
+            elif cpu:
+                try:parallel=int(get('parallel'))
+                except ValueError:pass
+            if cpu and isinstance(parallel,int) and parallel>cpu:
+                hint.append('%d threads per simulation is larger than the %s cpu request %d.'%(parallel,em_solver.submissions()[mode].cpu_name,cpu))
+        except ValueError as exc:
+            hint.append(str(exc))
+        self.run_preview.set('\n\n'.join(lines));self.run_hint.set(' '.join(hint))
+        self._show_preview()
+        self._update_settings_summary()
+        if hasattr(self,'settings_window'):self.after_idle(self._fit_settings)
 
     def _toggle_goal_text(self):
         if self.goal_text_open.get():self.goal_text_frame.grid()
@@ -1050,7 +1504,7 @@ class EMXPage(ttk.Frame):
                 try:
                     g=self._parse_goals(line,constraint,strict=False)[0];rule=g.get('operator',g.get('direction'));val=g.get('limit',g.get('target',''))
                     if isinstance(val,list):val='%s : %s' % tuple(val)
-                    values=('Constraint' if constraint else 'Objective',metric_key(g),format(g['frequency_hz']/1e9,'.12g'),rule,str(val))
+                    values=('Limit' if constraint else 'Goal',metric_key(g),format(g['frequency_hz']/1e9,'.12g'),{'maximize':'highest','minimize':'lowest','target':'close to'}.get(rule,GOAL_TEXT.get(rule,rule)),str(val))
                     problem=self._goal_pin_problem(g)
                     if problem:tags=('pin_error',);problems.append('%s: %s' % (metric_key(g),problem))
                 except (ValueError,IndexError):values=('Invalid',line,'','','')
@@ -1063,7 +1517,7 @@ class EMXPage(ttk.Frame):
         if not selected:return
         prefix,index=selected[0].split(':');constraint=prefix=='c';widget=self.constraints if constraint else self.objectives
         try:g=self._parse_goals(self._goal_lines(widget)[int(index)],constraint,strict=False)[0]
-        except (ValueError,IndexError):self.goal_status.set('Invalid text row: open Advanced text to correct it.');return
+        except (ValueError,IndexError):self.goal_status.set('Invalid text row: open Edit as text to correct it.');return
         self.goal_vars['kind'].set('Constraint' if constraint else 'Objective');self._goal_kind_changed()
         self.goal_vars['metric'].set(g['metric']);self.goal_vars['frequency'].set(format(g['frequency_hz']/1e9,'.17g'))
         pins=g.get('pins') or []
@@ -1082,7 +1536,7 @@ class EMXPage(ttk.Frame):
             get=lambda k:self.v[k].get()
             freqs=solver_frequencies(get,self._active_solver)
             matches=[f for f in freqs if abs(f-freq)<=max(abs(f)*1e-12,1e-12)]
-            if len(matches)!=1:raise ValueError('Choose a unique frequency from the EMX Settings samples.')
+            if len(matches)!=1:raise ValueError('Choose one of the simulated frequencies (EM settings, Frequency).')
             freq=matches[0];rule=self.goal_vars['rule'].get();low=self.goal_vars['low'].get().strip();high=self.goal_vars['high'].get().strip()
             value=(low+':'+high) if constraint and rule=='between' else low
             line='%s, %.17g, %s' % (key,freq,rule)
@@ -1097,13 +1551,13 @@ class EMXPage(ttk.Frame):
                 try:existing=self._parse_goals(other,constraint,strict=False)[0]
                 except (ValueError,IndexError):continue
                 if _same_goal(goal,existing):
-                    raise ValueError('%s already has %s at %.6g GHz; use different pins or frequency%s.' % (
-                        'Constraints' if constraint else 'Objectives',key,freq/1e9,' (or one between constraint)' if constraint else ''))
+                    raise ValueError('%s %s at %.6g GHz; use different pins or frequency%s.' % (
+                        'Limits already has' if constraint else 'Goals already has',key,freq/1e9,' (or one between limit)' if constraint else ''))
             if update:lines[index]=line
             else:lines.append(line)
             widget.delete('1.0','end');widget.insert('1.0','\n'.join(lines));self._goal_sync_tree();self._refresh_chart_choices();self._refresh_results()
             problems=getattr(self,'_goal_problems',[])
-            self.goal_status.set('Saved. Frequency matches an EMX sample.'+(' %d row(s) still need pins (red).' % len(problems) if problems else ''))
+            self.goal_status.set('Saved.'+(' %d row(s) still need pins (red).' % len(problems) if problems else ''))
         except (ValueError,IndexError) as exc:self.goal_status.set(str(exc))
 
     def _goal_remove(self):
@@ -1113,92 +1567,105 @@ class EMXPage(ttk.Frame):
         widget.delete('1.0','end');widget.insert('1.0','\n'.join(lines));self._goal_sync_tree();self._refresh_chart_choices();self._refresh_results()
         if not getattr(self,'_goal_problems',[]):self.goal_status.set('Row removed.')
 
-    def _settings_card(self,parent,title):
-        card=ttk.Frame(parent,style='Panel.TFrame');card.pack(fill='x',padx=4,pady=0)
-        opened=tk.BooleanVar(value=True)
-        body=ttk.Frame(card,padding=4);body.pack(fill='x')
-        toggle=ttk.Checkbutton(card,text=title,variable=opened,command=lambda: body.pack(fill='x') if opened.get() else body.pack_forget())
-        toggle.pack(before=body,fill='x')
-        self.section_widgets[title]=dict(card=card,body=body,toggle=toggle,open=opened)
+    def _settings_card(self,parent,key,title):
+        card=ui_kit.Collapsible(parent,title);card.pack(fill='x',pady=(0,12))
+        note=tk.StringVar(value='')
+        ttk.Label(card.body,textvariable=note,style='Note.TLabel',wraplength=350,justify='left').grid(row=0,column=0,columnspan=3,sticky='w',pady=(0,6))
+        body=ttk.Frame(card.body);body.grid(row=1,column=0,columnspan=3,sticky='ew')
+        self.section_widgets[key]=dict(card=card,body=body,note=note)
         return body
 
-    def _build_results(self,settings):
-        right=ttk.Frame(self.results_parent,style='Panel.TFrame');right.grid(row=1,column=1,sticky='nsew',padx=(4,8));right.columnconfigure(0,weight=1);right.rowconfigure(1,weight=6,minsize=220);right.rowconfigure(2,weight=1)
-        controls=self._settings_card(settings,'Chart manager');self.chart_manager=controls
-        toolbar=ttk.Frame(controls);toolbar.pack(fill='x')
-        self.manager_open=tk.BooleanVar(value=True)
-        ttk.Checkbutton(toolbar,text='Edit chart',variable=self.manager_open,command=self._toggle_manager).grid(row=0,column=0,sticky='w')
+    def _build_results(self):
+        right=ttk.Panedwindow(self,orient='vertical');right.grid(row=1,column=1,sticky='nsew',padx=(0,16));self.results_pane=right
+        charts=ttk.Frame(right);charts.columnconfigure(0,weight=1);charts.rowconfigure(2,weight=1,minsize=200);right.add(charts,weight=3)
+        toolbar=ttk.Frame(charts);toolbar.grid(row=0,column=0,sticky='ew',pady=(0,6));self.chart_manager=toolbar
+        self.manager_open=tk.BooleanVar(value=False)
         self.chart_toolbar_buttons=[]
-        for index,(label,command) in enumerate((('Add',self.add_chart),('Update',self.update_chart),('Delete',self.delete_chart),('Add goal pairs',self.add_all_pairs),('Reset view',self.reset_chart),('Export CSV',self.export_csv))):
-            button=ttk.Button(toolbar,text=label,command=command);button.grid(row=1+index//2,column=index%2,sticky='ew',padx=0)
+        for index,(label,command,style,help) in enumerate((('New chart…',self.new_chart,'TButton','Choose what to plot.'),('Edit…',self.edit_chart,'Bar.TButton','Change what the chart in front shows.'),
+                ('Remove',self.delete_chart,'Bar.TButton','Remove the chart in front.  The results stay.'),('Goal against goal',self.add_all_pairs,'Bar.TButton','One chart for every pair of goals of an optimization.'),
+                ('Reset zoom',self.reset_chart,'Bar.TButton','Show all points again.'),('Export CSV…',self.export_csv,'Bar.TButton','Write the points of the chart in front to a CSV file.'))):
+            button=ttk.Button(toolbar,text=label,command=command,style=style);button.pack(side='left',padx=(0,4));ui_kit.Tooltip(button,help)
             self.chart_toolbar_buttons.append(button)
-            if label=='Add goal pairs':self.pairs_button=button
-        self.chart_selection=tk.StringVar(value='')
-        self.chart_selector=ttk.Combobox(toolbar,textvariable=self.chart_selection,width=18,state='readonly')
-        self.chart_selector.grid(row=4,column=0,columnspan=2,sticky='ew',padx=0)
-        self.chart_selector.bind('<<ComboboxSelected>>',self._choose_chart)
-        self.chart_editor=ttk.Frame(controls);self.chart_editor.pack(fill='x')
-        editor=self.chart_editor
-        editor.columnconfigure(1,weight=1);editor.columnconfigure(3,weight=1)
-        self.chart_vars={key:tk.StringVar(value='') for key in ('x','y','x_frequency_hz','y_frequency_hz','grid_y','slice','slice_value','z','z_frequency_hz')}
-        self.chart_combos={}
-        fields=(('X','x'),('Y','y'),('X Hz','x_frequency_hz'),('Y Hz','y_frequency_hz'),('Grid Y','grid_y'),('Slice axis','slice'),('Slice value','slice_value'),('Z','z'),('Z Hz','z_frequency_hz'))
-        for i,(label,key) in enumerate(fields):
-            row=i//2; col=(i%2)*2
-            ttk.Label(editor,text=label).grid(row=row,column=col,sticky='w')
-            box=ttk.Combobox(editor,textvariable=self.chart_vars[key],width=11,state='readonly');box.grid(row=row,column=col+1,sticky='ew',padx=(0,4))
-            self.chart_combos[key]=box
-            box.bind('<<ComboboxSelected>>',lambda e:self._refresh_chart_choices())
-        graph=ttk.Frame(right);graph.grid(row=1,column=0,sticky='nsew',pady=4);graph.rowconfigure(0,weight=1);graph.columnconfigure(0,weight=1)
+            if label=='Goal against goal':self.pairs_button=button
+        self.only_fit=tk.BooleanVar(value=False)
+        self.only_fit_check=ttk.Checkbutton(toolbar,text='Only fit comparison',variable=self.only_fit,command=self._toggle_fit_only)
+        self._build_chart_editor(charts)
+        graph=ttk.Frame(charts);graph.grid(row=2,column=0,sticky='nsew');graph.rowconfigure(0,weight=1);graph.columnconfigure(0,weight=1)
         self.chart_notebook=ttk.Notebook(graph);self.chart_notebook.grid(row=0,column=0,sticky='nsew')
         self.chart_notebook.bind('<<NotebookTabChanged>>',self._chart_selected)
-        actions=self._settings_card(settings,'Selected candidate')
-        self.result_target=tk.StringVar(value='Select a completed candidate with an SNP.')
-        ttk.Label(actions,textvariable=self.result_target,wraplength=300,style='Muted.TLabel').pack(fill='x')
-        self.result_buttons=[]
-        for label,action in (('Generate Layout','regenerate_layout'),('Generate Schematic + Symbol','fit_schematic'),('Open in SNPFit Studio','open_snpfit')):
-            button=ttk.Button(actions,text=label,command=lambda a=action:self._start_result_action(a));button.pack(fill='x');self.result_buttons.append(button)
-        self.result_cancel_button=ttk.Button(actions,text='Cancel result action',command=self._cancel_result_action,state='disabled');self.result_cancel_button.pack(fill='x')
-        self.only_fit=tk.BooleanVar(value=False)
-        ttk.Checkbutton(actions,text='Only Fit Comparison',variable=self.only_fit,command=self._toggle_fit_only).pack(anchor='w')
-        table=ttk.Frame(right);table.grid(row=2,column=0,sticky='nsew');table.rowconfigure(2,weight=1);table.columnconfigure(0,weight=1)
-        table_controls=self._settings_card(settings,'Frequency');self.frequency_controls=table_controls
-        ttk.Label(table_controls,text='Sample frequency (Hz)').pack(side='left')
-        self.sample_frequency=tk.StringVar(value='');self.frequency_combo=ttk.Combobox(table_controls,textvariable=self.sample_frequency,values=(),state='readonly',width=15);self.frequency_combo.pack(side='left',padx=4)
+        self.empty_text=tk.StringVar(value='')
+        self.empty_label=ttk.Label(graph,textvariable=self.empty_text,style='Muted.TLabel',background=fw.PLOT_BG,anchor='center',justify='center');self.empty_label.grid(row=0,column=0,sticky='nsew')
+        table=ttk.Frame(right,padding=(0,8,0,0));table.rowconfigure(1,weight=1);table.columnconfigure(0,weight=1);right.add(table,weight=2)
+        controls=ttk.Frame(table);controls.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,6));self.frequency_controls=controls
+        ttk.Label(controls,text='Results at').pack(side='left')
+        self.sample_frequency=tk.StringVar(value='');self.frequency_combo=ui_kit.ChoiceBox(controls,self.sample_frequency,values=(),show=_ghz_text,width=6);self.frequency_combo.pack(side='left',padx=(6,4))
         self.frequency_combo.bind('<<ComboboxSelected>>',lambda e:self._refresh_results())
-        status_legend=ttk.Frame(table);status_legend.grid(row=1,column=0,sticky='w')
-        for index,(label,color,foreground) in enumerate((('Fail: failed / rejected / cancelled','#57333b','#fff0ef'),('Infeasible: constraints not met','#654526','#fff2df'),('Feasible: constraints met','#294b42','#ecfff8'),('Optimal: current feasible Pareto','#5a512b','#fff9d8'))):
-            tk.Label(status_legend,text=label,bg=color,fg=foreground,font=('sans',8),padx=4).grid(row=index//2,column=index%2,sticky='w',padx=0,pady=0)
-        self.results=ttk.Treeview(table,show='tree headings',selectmode='browse',height=2)
+        self.legend_chips={}
+        for state,label,help in (('optimal','Best','No other result is better in every goal.'),('feasible','Meets limits','Every limit is met.'),('infeasible','Misses a limit','At least one limit is not met.'),('fail','Failed','No result: failed, rejected or cancelled.')):
+            chip=tk.Label(controls,text=label,bg=ROW_COLORS[state][0],fg=ROW_COLORS[state][1],font=ui_kit.fonts(self)['small'],padx=7,pady=1);self.legend_chips[state]=chip;ui_kit.Tooltip(chip,help)
+        self.result_target=tk.StringVar(value='')
+        self.result_buttons=[]
+        for label,action,help in reversed((('Create layout','regenerate_layout','Write the layout of the selected result to the library.'),('Create schematic','fit_schematic','Fit an equivalent circuit to the selected result and create its schematic and symbol.'),('Open SNPFit','open_snpfit','Look at the S-parameters of the selected result.'))):
+            button=ttk.Button(controls,text=label,style='Small.TButton',command=lambda a=action:self._start_result_action(a));button.pack(side='right',padx=(2,0));self.result_buttons.insert(0,button)
+            ui_kit.Tooltip(button,lambda text=help:text+'\n\n'+self.result_target.get())
+        self.response_btn=ttk.Button(controls,text='Frequency plot',style='Small.TButton',command=self.show_response,state='disabled');self.response_btn.pack(side='right',padx=(4,0))
+        ui_kit.Tooltip(self.response_btn,'Show the selected result over all simulated frequencies.')
+        self.result_cancel_button=ttk.Button(controls,text='Cancel',style='Small.TButton',command=self._cancel_result_action,state='disabled')
+        self.results=ttk.Treeview(table,show='tree headings',selectmode='browse',height=4)
         self._pin_keys=None;self._configure_result_columns(())
-        self.results.grid(row=2,column=0,sticky='nsew');vs=ttk.Scrollbar(table,command=self.results.yview);vs.grid(row=2,column=1,sticky='ns');hs=ttk.Scrollbar(table,orient='horizontal',command=self.results.xview);hs.grid(row=3,column=0,sticky='ew');self.results.configure(yscrollcommand=vs.set,xscrollcommand=hs.set)
-        self.results.tag_configure('warning',foreground='#f4cb93')
-        self.results.tag_configure('fail',background='#57333b',foreground='#fff0ef')
-        self.results.tag_configure('infeasible',background='#654526',foreground='#fff2df')
-        self.results.tag_configure('feasible',background='#294b42',foreground='#ecfff8')
-        self.results.tag_configure('optimal',background='#5a512b',foreground='#fff9d8')
-        self.results.tag_configure('pending',background='#293b4b',foreground=INK)
+        self.results.grid(row=1,column=0,sticky='nsew');vs=ttk.Scrollbar(table,command=self.results.yview);vs.grid(row=1,column=1,sticky='ns');hs=ttk.Scrollbar(table,orient='horizontal',command=self.results.xview);hs.grid(row=2,column=0,sticky='ew');self.results.configure(yscrollcommand=vs.set,xscrollcommand=hs.set)
+        self.results.tag_configure('warning',foreground=fw.WARN)
+        for state,(background,foreground) in ROW_COLORS.items():self.results.tag_configure(state,background=background,foreground=foreground)
         self.results.bind('<<TreeviewSelect>>',lambda e:self._selection_changed());self.results.bind('<Button-3>',self._popup)
         self._update_display_columns()
-        self.menu=tk.Menu(self,tearoff=False);self.menu.add_command(label='Open EMX log',command=self.open_candidate_log);self.menu.add_command(label='Candidate details',command=self.candidate_details);self.menu.add_command(label='Copy SNP path',command=self.copy_snp);self.menu.add_command(label='Copy layout identity',command=self.copy_layout_identity)
-        self.status=tk.StringVar(value='Ready');foot=ttk.Frame(self.results_parent,style='Panel.TFrame');foot.grid(row=2,column=0,columnspan=2,sticky='ew',padx=8,pady=4);foot.columnconfigure(0,weight=1)
-        self.status_chip=fw.StatusChip(foot);self.status_chip.grid(row=0,column=0,sticky='w')
-        bind_status(self.status,self.status_chip,lambda:self.is_running)
-        self.progress=ttk.Progressbar(foot,mode='determinate',length=180);self.progress.grid(row=0,column=1,padx=4)
-        ttk.Button(foot,text='Campaign log',command=self.show_log).grid(row=0,column=2)
-        self.log_lines=[]
-        self._result_buttons_update()
-
-    def _toggle_advanced(self):
-        if self.advanced_open.get():self.advanced.grid()
-        else:self.advanced.grid_remove()
+        self.menu=tk.Menu(self,tearoff=False);self._menu_index={}
+        for key,label,command in (('solver','View solver log',lambda:self.view_candidate_log('solver')),('flux','View Flux run log',lambda:self.view_candidate_log('flux')),
+                                  ('setup','View setup / error log',lambda:self.view_candidate_log('setup')),('stream','View strmout (stream) log',lambda:self.view_candidate_log('stream')),
+                                  ('folder','Open run folder',self.open_run_folder),(None,None,None),
+                                  ('details','Details',self.candidate_details),('snp','Copy SNP path',self.copy_snp),('layout','Copy layout name',self.copy_layout_identity)):
+            if key is None:self.menu.add_separator();continue
+            self.menu.add_command(label=label,command=command);self._menu_index[key]=self.menu.index('end')
 
     def _browse_path(self, key):
-        path=filedialog.askopenfilename(parent=self,title='Choose external solver technology file' if key=='techfile' else None)
+        item=self._profile()
+        path=filedialog.askopenfilename(parent=self,title=item.tech_title if key=='techfile' and item else None)
         if path:self.v[key].set(path)
 
+    def _browse_layer_map(self):
+        path=filedialog.askopenfilename(parent=self,title='Choose the stream layer map (layer purpose gdsLayer gdsDatatype)')
+        if path:
+            self.v['layer_map'].set(path);self._refresh_layer_status()
+
+    def _refresh_layer_status(self):
+        """Show the layer map that would be used and where it comes from (worker thread; reading cds.lib / directories)."""
+        source=self.source or {}
+        technology=(source.get('identity') or {}).get('technology')
+        if not technology:
+            self.layer_map_text.set('');return
+        runtime=copy.deepcopy(source.get('runtime') or {});explicit=self.v['layer_map'].get().strip();solver=self._active_solver
+        self._layer_generation+=1;generation=self._layer_generation
+        self.layer_map_text.set('Layer map: detecting…')
+        results=self._layer_queue
+        def worker():
+            try:
+                from emx_adapter import layer_map_status
+                results.put((generation,layer_map_status(technology,runtime,explicit or None,solver)))
+            except Exception as exc:results.put((generation,dict(path=None,source=None,candidates=[],error=str(exc))))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _drain_layer_status(self):
+        while True:
+            try:generation,result=self._layer_queue.get_nowait()
+            except queue.Empty:break
+            if generation!=self._layer_generation:continue
+            if result.get('error'):self.layer_map_text.set('Layer map: none found. '+result['error'][:600])
+            else:
+                more=len(result.get('candidates') or [])
+                self.layer_map_text.set('Layer map in use: %s (source: %s%s)'%(result['path'],result['source'],'; %d candidates, all listed in flux_run.log'%more if more>1 else ''))
+
     def _path_keys(self):
-        return ('external_executable','techfile') if self._active_solver=='external' else ('emx_executable','process_file')
+        solver=self._active_solver
+        return (solver+'_executable','techfile') if solver!='emx' else ('emx_executable','process_file')
 
     def _reset_auto_paths(self):
         for key in ('emx_executable','process_file'):self.v[key].set('')
@@ -1207,13 +1674,14 @@ class EMXPage(ttk.Frame):
         if self.source:self._discover_paths(self.source)
 
     def _discover_paths(self, source):
+        if hasattr(self,'layer_map_text'):self._refresh_layer_status()
         if getattr(self,'_active_solver','emx')!='emx':
-            self.discovery_text.set(EXTERNAL_DISCOVERY_TEXT);return
+            self.discovery_text.set(self._profile().discovery_text);return
         identity=copy.deepcopy(source.get('identity') or {})
         technology=identity.get('technology')
         if not technology:
             self._discovery_generation+=1;self._discovery_request=None
-            self.discovery_text.set('Path detection needs an attached technology.');return
+            self.discovery_text.set('The library has no attached technology: choose the files by hand.');return
         runtime=copy.deepcopy(source.get('runtime') or {})
         snapshot={key:self.v[key].get().strip() for key in ('emx_executable','process_file')}
         overrides={key:value for key,value in snapshot.items() if value and value != self._auto_paths.get(key)}
@@ -1222,7 +1690,7 @@ class EMXPage(ttk.Frame):
             return
         self._discovery_request=request
         self._discovery_generation+=1; generation=self._discovery_generation
-        self.discovery_text.set('Detecting EMX paths…')
+        self.discovery_text.set('Looking for the solver files…')
         results=self._discovery_queue
         def worker():
             try:
@@ -1239,11 +1707,13 @@ class EMXPage(ttk.Frame):
             if generation != self._discovery_generation:continue
             if error:
                 self._discovery_request=None
-                self.discovery_text.set('Path detection: '+error);continue
+                self._files_problem='EMX files: '+error
+                self.discovery_text.set('Not found: '+error);continue
             for key in ('emx_executable','process_file'):
                 current=self.v[key].get().strip()
                 if current == snapshot[key] and (not current or current == self._auto_paths.get(key)):
                     self.v[key].set(result.get(key,''));self._auto_paths[key]=result.get(key,'')
+            self._files_problem=result.get('process_requires_choice') or ''
             # the hand-off's frequency note stays visible after path detection (C-23)
             self.discovery_text.set(' '.join(x for x in (discovery_summary(result),getattr(self,'_em_hint_note','')) if x))
 
@@ -1274,7 +1744,7 @@ class EMXPage(ttk.Frame):
         if not freqs:return
         self.v['freq_mode'].set('list');self.v['freq_values'].set(' '.join('%.12g' % f for f in freqs))
         self._em_hint_note='Solver frequencies from the DS hand-off: %d points, %.3g-%.3g GHz.' % (len(freqs),freqs[0]/1e9,freqs[-1]/1e9)
-        self.discovery_text.set(self._em_hint_note+' Edit under Solver frequencies.')
+        self.discovery_text.set(self._em_hint_note+' Edit them under Frequency.')
 
     def refresh_source(self):
         if self.is_running:return
@@ -1282,7 +1752,7 @@ class EMXPage(ttk.Frame):
             source=copy.deepcopy(self.get_source())
             if not isinstance(source,dict) or not isinstance(source.get('fields'),list):raise ValueError('Invalid source metadata.')
         except Exception as exc:
-            self._discovery_generation+=1;self._discovery_request=None;self.source=None;self.source_text.set(str(exc));self.pin_text.set('Pins: apply and sync a layout.');self._render_fields()
+            self._discovery_generation+=1;self._discovery_request=None;self.source=None;self.source_text.set(str(exc));self.source_label.configure(style='Warn.TLabel');self.pin_text.set('Pins: draw a layout first.');self._render_fields()
             self.goal_pin_notice.grid_remove();self._goal_update_pin_widgets();return
         old_model=self.source_model
         new_model=source.get('design',{}).get('model')
@@ -1298,7 +1768,7 @@ class EMXPage(ttk.Frame):
             self._discovery_identity=discovery_identity
         contract=source.get('port_contract') or {}
         terminals=contract.get('terminals',[])
-        self.pin_text.set('EMX pins: '+', '.join('%s (%s)' % (t.get('name','?'),t.get('kind','?')) for t in terminals) if terminals else 'Pins: apply and sync a layout.')
+        self.pin_text.set('Pins: '+', '.join('%s (%s)' % (t.get('name','?'),t.get('kind','?')) for t in terminals) if terminals else 'Pins: draw a layout first.')
         self._discover_paths(source)
         self._apply_em_hint(source)
         workspace=source.get('identity',{}).get('workspace')
@@ -1314,28 +1784,37 @@ class EMXPage(ttk.Frame):
         metrics=source.get('definition',{}).get('emx_metrics') or []
         if source.get('custom_pins'):metrics=list(METRICS)
         if metrics:
-            self.goal_help.set('Goal frequency must match an EMX Settings sample. Inductance is in nH.')
+            self.goal_help.set(GOAL_HELP)
             self.goal_widgets['metric'].configure(values=metrics)
             if self.goal_vars['metric'].get() not in metrics:self.goal_vars['metric'].set(metrics[0])
         if source.get('custom_pins'):self.goal_pin_notice.grid()
         else:self.goal_pin_notice.grid_remove()
         self._goal_update_pin_widgets()
-        self.source_text.set('Applied: %s / %s · %s' % (design.get('library',''),design.get('cell',''),new_model or ''))
+        self.source_label.configure(style='TLabel');self.source_text.set('Layout %s / %s' % (design.get('library',''),design.get('cell','')))
         self._render_fields();self._estimate();self._update_display_columns();self._goal_sync_tree();self._refresh_chart_choices()
 
     def _render_fields(self):
+        chosen=self.field_tree.selection()
         for child in self.field_tree.get_children():self.field_tree.delete(child)
         for field in (self.source or {}).get('fields',[]):
-            name=field['name']
-            self.field_tree.insert('', 'end', iid=name, text=field.get('label',name),values=(str(field.get('current')), 'Yes' if name in self.axes else ''))
+            name=field['name'];axis=self.axes.get(name);current=field.get('current')
+            self.field_tree.insert('', 'end', iid=name, text=field.get('label',name),values=('auto' if current is None else ui_kit.pretty(current), _axis_text(axis) if axis else ''),tags=('varied',) if axis else ())
+        kept=[name for name in chosen if self.field_tree.exists(name)]
+        if kept:self.field_tree.selection_set(kept)
+        self._show_range_rows()
 
     def _selected_field(self,event=None):
+        self._show_range_rows()
         ids=self.field_tree.selection()
-        if not ids or not self.source:return
+        if not ids or not self.source:
+            self.edit_title.set('Select a parameter above to give it a range.');return
         name=ids[0];field=next((f for f in self.source['fields'] if f['name']==name),None)
         if not field:return
-        axis=self.axes.get(name)
-        defaults=dict(sampling='choices' if field.get('type') in ('bool','enum') or field.get('current') is None else 'linear',minimum=field.get('current',''),maximum=field.get('current',''),count=3,step=1,values='',group='')
+        label=field.get('label',name)
+        self.edit_title.set('%s — now %s' % (label,'automatic' if field.get('current') is None else ui_kit.pretty(field.get('current'))) if len(ids)==1 else '%s parameters: the same range for all of them' % len(ids))
+        if self.active_field==name and event is not None and getattr(self,'_edited_axis',None)==self.axes.get(name):return
+        axis=self.axes.get(name);low,high=_suggested_range(field)
+        defaults=dict(sampling='choices' if field.get('type') in ('bool','enum') or field.get('current') is None else 'linear',minimum=low,maximum=high,count=3,step=1,values='',group='')
         if field.get('type') in ('bool','boolean'):defaults['values']='false,true'
         elif field.get('type') in ('enum','choice','select','string','str') or field.get('options') or field.get('choices'):
             defaults['sampling']='choices'
@@ -1344,7 +1823,7 @@ class EMXPage(ttk.Frame):
         defaults.update(axis or {})
         if isinstance(defaults.get('values'),list):defaults['values']=','.join('none' if v is None else str(v).lower() if isinstance(v,bool) else str(v) for v in defaults['values'])
         for k,var in self.edit.items():var.set(str(defaults.get(k,'')))
-        self.active_field=name
+        self.active_field=name;self._edited_axis=copy.deepcopy(axis)
 
     def set_axis(self):
         if not self.source:return
@@ -1366,9 +1845,10 @@ class EMXPage(ttk.Frame):
     def _estimate(self):
         try:
             from emx_search import SearchSpace
-            count=SearchSpace((self.source or {}).get('fields',[]),list(self.axes.values())).size
-            self.estimate.set('Sweep: %s combinations' % count)
-        except Exception as exc:self.estimate.set('Range error: %s' % exc)
+            self._combinations=SearchSpace((self.source or {}).get('fields',[]),list(self.axes.values())).size
+        except Exception as exc:
+            self._combinations=None;self.estimate.set('Range error: %s' % exc)
+        self._update_start_label()
 
     def _parse_goals(self, text, constraint=False, strict=True):
         """Parse goal lines ``metric[pins], Hz, rule, value, scale``.
@@ -1417,12 +1897,12 @@ class EMXPage(ttk.Frame):
         """Page settings as a campaign config; single=True is one sweep candidate with no axis."""
         get=lambda k:self.v[k].get().strip()
         solver=getattr(self,'_active_solver','emx')
-        mode='sweep' if single else self.mode.get()
-        solver=getattr(self,'_active_solver','emx')
+        mode=self.mode.get();single=single or mode=='single'
+        if single:mode='sweep'
         freqs=solver_frequencies(get,solver)
         objectives=self._parse_goals(self.objectives.get('1.0','end'))
         constraints=self._parse_goals(self.constraints.get('1.0','end'),True)
-        if mode=='optimize' and not objectives:raise ValueError('Optimization requires at least one objective.')
+        if mode=='optimize' and not objectives:raise ValueError('An optimization needs at least one goal.')
         for kind,goals in (('Objective',objectives),('Constraint',constraints)):
             for index,goal in enumerate(goals):
                 if any(_same_goal(goal,other) for other in goals[:index]):
@@ -1430,15 +1910,19 @@ class EMXPage(ttk.Frame):
         for goal in objectives+constraints:
             frequency=goal['frequency_hz']
             if sum(abs(f-frequency)<=max(abs(frequency)*1e-12,1e-12) for f in freqs)!=1:
-                raise ValueError('Goal frequency %s Hz is not a unique EMX Settings sample. Change the goal or EMX Settings.' % frequency)
-        if solver=='external':
-            emx=dict(solver='external',edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),frequencies_hz=freqs,
-                     external_executable=get('external_executable'),parallel=_number(get('parallel'),'Threads',True),timeout_seconds=_number(get('timeout'),'Timeout'),
-                     equal_current=self.equal_current.get(),temperature_c=get('temperature'),external=self._external_fields(get,numbers=True))
+                raise ValueError('Goal frequency %s is not one of the simulated frequencies. Change the goal or the EM settings.' % _ghz_text(frequency))
+        if solver!='emx':
+            item=em_solver.profile(solver);own=item.page_settings(get,self.include_grounds.get())
+            for key,label in (('start_ghz','Start (GHz)'),('step_ghz','Step (GHz)'),('stop_ghz','Stop (GHz)')):own[key]=_number(own[key],label)
+            emx=dict(solver=solver,edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),frequencies_hz=freqs,
+                     parallel=_number(get('parallel'),'Threads',True),timeout_seconds=_number(get('timeout'),'Timeout'),
+                     equal_current=self.equal_current.get(),temperature_c=get('temperature'))
+            emx[solver+'_executable']=get(solver+'_executable');emx[solver]=own
         else:
             emx=dict(edge_um=_number(get('edge'),'Edge'),thickness_um=_number(get('thickness'),'Thickness'),via_merge_um=_number(get('via'),'Via merge'),three_d=self.three_d.get(),frequencies_hz=freqs,extra_options=get('extra'),options_text=get('extra'),emx_executable=get('emx_executable'),process_file=get('process_file'),parallel=_number(get('parallel'),'Threads',True),memory_mb=_number(get('memory'),'Memory',True),timeout_seconds=_number(get('timeout'),'Timeout'))
             if getattr(self,'equal_current',None) is not None and self.equal_current.get():emx['equal_current']=True
-        if getattr(self,'run_mode',None) is not None and self.run_mode.get()=='server':
+        if 'layer_map' in self.v and get('layer_map'):emx['layer_map']=get('layer_map')
+        if getattr(self,'run_mode',None) is not None and self.run_mode.get()!='local':
             emx['run']=self._run_fields(get)
         # A single candidate never uses the optimizer: keep its inputs out of validation.
         optimizer={} if single else dict(algorithm=self.opt['algorithm'].get(),population=_number(self.opt['population'].get(),'Population',True),generations=_number(self.opt['generations'].get(),'Generations',True),seed=_number(self.opt['seed'].get(),'Seed',True))
@@ -1469,14 +1953,15 @@ class EMXPage(ttk.Frame):
         if error:
             self._result_buttons_update();self.status.set('Could not load campaign results.')
             messagebox.showerror('Load Results',error,parent=self);return
-        self._result_revision+=1;self._hydrate_state={};self._clear_fit_tabs()
+        self._result_revision+=1;self._hydrate_state={};self._clear_fit_tabs();self._clear_response();self._auto_chart=True
         self.rows={};self.pareto_ids=[];self.results.delete(*self.results.get_children())
         self.sample_frequency.set('');self.frequency_combo.configure(values=())
         self.campaign=SimpleNamespace(source=snapshot['source'],config=snapshot['config'],run_id='history-'+uuid.uuid4().hex,is_running=False,events=queue.Queue(),output_dir=str(directory))
         self.log_lines=['Loaded campaign %s from %s; metrics are reconstructed from retained SNP files.' % (snapshot.get('original_run_id'),directory)]
         for row in snapshot['rows']:self._add_row(row)
         self._refresh_results();self._refresh_chart_choices();self.update_plot();self._result_buttons_update()
-        self.status.set('Loaded %s candidates from %s; reading SNP data.' % (len(snapshot['rows']),directory))
+        self._loaded_note='Loaded %s results from %s.' % (len(snapshot['rows']),directory)
+        self.status.set(self._loaded_note+'  Reading their S-parameters…')
 
     def run_single(self):
         """One EMX candidate of the applied layout (no varying axis); same campaign files as a sweep."""
@@ -1484,31 +1969,32 @@ class EMXPage(ttk.Frame):
 
     def start(self,single=False):
         if self.is_running or self._result_worker or self._loading:return
+        single=single or self.mode.get()=='single'
         try:
             self.refresh_source()
             if self.source is None:raise ValueError(self.source_text.get())
             config=self.config(single=single)
             from emx_search import SearchSpace
             space=SearchSpace(self.source['fields'],config['axes'])
-            if config['mode']=='optimize' and not space.dimensions:raise ValueError('Select at least one varying parameter.')
-            if not config['output_dir']:raise ValueError('Choose an output folder.')
+            if config['mode']=='optimize' and not space.dimensions:raise ValueError('Give at least one parameter a range first.')
+            if not config['output_dir']:raise ValueError('Choose a results folder (EM settings, Files).')
             from emx_campaign import Campaign
             campaign=Campaign(copy.deepcopy(self.source),copy.deepcopy(config))
             self._result_revision+=1;self._hydrate_state={}
-            self._clear_fit_tabs()
+            self._clear_fit_tabs();self._clear_response();self._auto_chart=True
             self.rows={};self.pareto_ids=[];self.results.delete(*self.results.get_children());self.log_lines=[];self.progress['value']=0
             self.sample_frequency.set('');self.frequency_combo.configure(values=());self._legend_signature=None;self.update_plot()
             self.last_completed=0;self.last_total=None
             self.progress.configure(mode='indeterminate');self.progress.start(80)
-            self.campaign=campaign;campaign.start();self.start_btn.configure(state='disabled');self.stop_btn.configure(state='normal');self.status.set('Starting…')
+            self.campaign=campaign;campaign.start();self.start_btn.configure(state='disabled');self.stop_btn.configure(state='normal');self.stop_btn.grid();self.status.set('Starting…');self._update_empty_text()
             self._update_video_button()
         except Exception as exc:
             self.progress.stop();self.progress.configure(mode='determinate',value=0)
-            messagebox.showerror('Cannot start EMX',str(exc),parent=self)
+            self.status.set('Not started: '+str(exc));messagebox.showerror('Cannot start',str(exc),parent=self)
 
     def stop(self):
         if self.is_running:
-            self.campaign.cancel();self.status.set('Cancellation requested; waiting for owned jobs…');self.stop_btn.configure(state='disabled')
+            self.campaign.cancel();self.status.set('Cancelling: waiting for the running simulations to stop…');self.stop_btn.configure(state='disabled')
 
     def request_close(self,callback):
         self._close_callback=callback
@@ -1518,7 +2004,7 @@ class EMXPage(ttk.Frame):
             self._close_callback=None;callback()
 
     def _poll(self):
-        self._drain_discovery()
+        self._drain_discovery();self._drain_layer_status()
         self._drain_loaded_results()
         self._drain_hydrated()
         try:
@@ -1539,7 +2025,7 @@ class EMXPage(ttk.Frame):
                 while True:
                     try:self._event(self.campaign.events.get_nowait())
                     except queue.Empty:break
-                self.start_btn.configure(state='disabled' if self._result_worker or self._loading else 'normal');self.stop_btn.configure(state='disabled')
+                self.start_btn.configure(state='disabled' if self._result_worker or self._loading else 'normal');self.stop_btn.configure(state='disabled');self.stop_btn.grid_remove()
                 if self._close_callback and not self._result_worker:
                     callback=self._close_callback;self._close_callback=None;callback();return
         self._update_video_button()
@@ -1556,10 +2042,10 @@ class EMXPage(ttk.Frame):
             if total:self.last_total=total
             if total:
                 self.progress.stop();self.progress.configure(mode='determinate',maximum=total,value=completed)
-                self.status.set('%s / %s candidates' % (completed,total))
+                self.status.set('%s of %s simulated' % (completed,total))
             else:
                 if str(self.progress['mode']) != 'indeterminate':self.progress.configure(mode='indeterminate');self.progress.start(80)
-                self.status.set('%s candidates · generation %s' % (completed,event.get('generation',0)))
+                self.status.set('%s simulated · round %s' % (completed,event.get('generation',0)))
         if typ=='candidate':self._add_row(event['row'])
         if typ=='complete':
             self.progress.stop()
@@ -1641,7 +2127,9 @@ class EMXPage(ttk.Frame):
             from emx_search import pareto
             try:self.pareto_ids=[str(r['id']) for r in pareto(list(self.rows.values()))]
             except (TypeError,ValueError):self.pareto_ids=[]
-            self._refresh_results();self._schedule_plot();self._result_buttons_update()
+            self._refresh_results();self._schedule_plot();self._result_buttons_update();self._first_chart()
+            if getattr(self,'_loaded_note','') and self.status.get().startswith(self._loaded_note) and not any(r.get('_data_pending') for r in self.rows.values()):
+                self.status.set(self._loaded_note)
 
     def _sample_value(self, row, metric):
         try: frequency=float(self.sample_frequency.get())
@@ -1660,11 +2148,11 @@ class EMXPage(ttk.Frame):
         # Display columns may name keys that are about to disappear.
         self.results.configure(displaycolumns='#all')
         self.results.configure(columns=('status','values','objectives','constraint','snp')+METRICS+keys)
-        self.results.heading('#0',text='Candidate');self.results.column('#0',width=85,stretch=False)
-        for name,title,width in [('status','Status',150),('values','Parameters',200),('objectives','Objectives',140),('constraint','Feasibility',85),('snp','SNP',160)]:
-            self.results.heading(name,text=title);self.results.column(name,width=width,minwidth=65)
+        self.results.heading('#0',text='Result',anchor='w');self.results.column('#0',width=70,stretch=False)
+        for name,title,width in [('status','Status',130),('values','Parameters',260),('objectives','Goal values',140),('constraint','Limits met',85),('snp','SNP file',160)]:
+            self.results.heading(name,text=title,anchor='w');self.results.column(name,width=width,minwidth=65,stretch=name=='values')
         for metric in METRICS+keys:
-            self.results.heading(metric,text=metric+_metric_unit(metric),command=lambda m=metric:self._sort_results(m))
+            self.results.heading(metric,text=metric+_metric_unit(metric),anchor='e',command=lambda m=metric:self._sort_results(m))
             self.results.column(metric,width=85 if metric in METRICS else max(110,7*len(metric)+40),minwidth=65,stretch=False,anchor='e')
         if self.sort_column and self.sort_column not in METRICS+keys:self.sort_column=None;self.sort_reverse=False
 
@@ -1681,7 +2169,7 @@ class EMXPage(ttk.Frame):
         # Prefer the campaign's frozen source when results belong to a run.
         campaign_source=getattr(self.campaign,'source',None) if self.rows else None
         source=campaign_source or self.source or {}
-        keys=self._pin_metric_keys();self._configure_result_columns(keys)
+        keys=self._pin_metric_keys();self._configure_result_columns(keys);config=self._chart_context()[1]
         declared=(source.get('definition') or {}).get('emx_metrics') or []
         metrics=[m for m in METRICS if m in declared]
         if not metrics or source.get('custom_pins'):
@@ -1689,33 +2177,41 @@ class EMXPage(ttk.Frame):
             observed={m for row in self.rows.values() for sample in row.get('metrics') or [] for m in METRICS if m in sample}
             metrics=[m for m in METRICS if m in observed]
         if not metrics and not keys: metrics=list(METRICS)
-        self.results.configure(displaycolumns=('status',)+tuple(metrics)+keys+('values','objectives','constraint','snp'))
+        self.results.configure(displaycolumns=('status',)+tuple(metrics)+keys+('values',)+(('objectives',) if config.get('objectives') else ())+(('constraint',) if config.get('constraints') else ()))
+
+    def _show_legend(self):
+        """Only colours that can occur: without goals and limits there is nothing to meet."""
+        config=self._chart_context()[1];limits=bool(config.get('constraints'));goals=bool(config.get('objectives'))
+        for chip in self.legend_chips.values():chip.pack_forget()
+        for state,shown in (('optimal',goals),('feasible',limits),('infeasible',limits),('fail',(goals or limits) and any(row.get('status') in ('failed','rejected','cancelled') for row in self.rows.values()))):
+            if shown:self.legend_chips[state].pack(side='left',padx=(0,4))
+        background,foreground=ROW_COLORS['feasible' if limits else 'pending'];self.results.tag_configure('feasible',background=background,foreground=foreground)
 
     def _refresh_results(self):
-        self._update_display_columns()
+        self._update_display_columns();self._show_legend()
         frequencies=sorted({float(s['frequency_hz']) for r in self.rows.values() for s in r.get('metrics') or []
                             if isinstance(s.get('frequency_hz'),(int,float)) and not isinstance(s.get('frequency_hz'),bool) and math.isfinite(s['frequency_hz'])})
         labels=[repr(f) for f in frequencies]
         self.frequency_combo.configure(values=labels)
         if self.sample_frequency.get() not in labels: self.sample_frequency.set(labels[0] if labels else '')
         for ident,row in self.rows.items():
-            values=row.get('values') or {}; text=', '.join('%s=%s' % x for x in values.items())
+            values=row.get('values') or {}; text=',  '.join('%s %s' % (str(k).replace('_',' '),'auto' if v is None else v) for k,v in values.items())
             warnings=row.get('warnings') or []
             status=row.get('status','') + (' (%s warnings)' % len(warnings) if warnings else '')
-            if row.get('data_error'):status+=' · SNP unavailable'
-            elif row.get('evaluation_error'):status+=' · Objective unavailable'
-            elif row.get('_data_pending'):status+=' · Reading SNP'
+            if row.get('data_error'):status+=' · no S-parameters'
+            elif row.get('evaluation_error'):status+=' · goal not computed'
+            elif row.get('_data_pending'):status+=' · reading'
             feasible=row.get('feasible')
             if row.get('status') in ('failed','rejected','cancelled'): state='fail'
             elif row.get('status') == 'completed' and feasible is False: state='infeasible'
             elif row.get('status') == 'completed' and feasible is True: state='optimal' if ident in self.pareto_ids else 'feasible'
             else: state='pending'
             metrics=[self._sample_value(row,m) for m in METRICS+self._pin_keys]
-            vals=(status,text,', '.join(map(str,row.get('objective_values') or [])), 'Yes' if row.get('status') == 'completed' and feasible is True else 'No' if row.get('status') == 'completed' and feasible is False else '—',Path(row['snp_path']).name if row.get('snp_path') else '') + tuple('%.7g' % v if v is not None else '—' for v in metrics)
+            vals=(status,text,', '.join(map(str,row.get('objective_values') or [])), 'Yes' if row.get('status') == 'completed' and feasible is True else 'No' if row.get('status') == 'completed' and feasible is False else '—',row.get('snp_path') or '') + tuple('%.7g' % v if v is not None else '—' for v in metrics)
             tags=(state,'warning') if warnings else (state,)
             if self.results.exists(ident): self.results.item(ident,values=vals,tags=tags)
             else: self.results.insert('','end',iid=ident,text=ident,values=vals,tags=tags)
-        self._apply_sort()
+        self._apply_sort();self._update_empty_text()
 
     def _sort_results(self, metric):
         self.sort_reverse = not self.sort_reverse if self.sort_column == metric else False
@@ -1740,7 +2236,7 @@ class EMXPage(ttk.Frame):
         except ValueError: limits=[]
         try: frequencies=solver_frequencies(lambda k:self.v[k].get(),self._active_solver)
         except ValueError: frequencies=[]
-        return self.source or {},dict(mode=self.mode.get(),axes=list(self.axes.values()),objectives=goals,constraints=limits,emx=dict(frequencies_hz=frequencies))
+        return self.source or {},dict(mode='optimize' if self.mode.get()=='optimize' else 'sweep',axes=[] if self.mode.get()=='single' else list(self.axes.values()),objectives=goals,constraints=limits,emx=dict(frequencies_hz=frequencies))
 
     def _refresh_chart_choices(self):
         from emx_charts import axis_options
@@ -1766,8 +2262,10 @@ class EMXPage(ttk.Frame):
         three_opt=mode=='optimize' and len(objectives)==3
         enabled=dict(x=True,y=True,x_frequency_hz=mode=='optimize',y_frequency_hz=True,grid_y=mode=='sweep' and len(options.get('dimensions',[])) in (2,3),slice=three_sweep,slice_value=three_sweep,z=three_opt,z_frequency_hz=three_opt)
         self.pairs_button.configure(state='normal' if mode=='optimize' else 'disabled')
+        self.pairs_button.pack(side='left',padx=(0,4),after=self.chart_toolbar_buttons[2]) if mode=='optimize' else self.pairs_button.pack_forget()
         for key,values in choices.items():
             self.chart_combos[key].configure(values=values,state='readonly' if enabled[key] else 'disabled')
+            for cell in getattr(self,'chart_cells',{}).get(key,()):cell.grid() if enabled[key] else cell.grid_remove()
             if self.chart_vars[key].get() not in values:self.chart_vars[key].set(values[0] if values else '')
         if mode=='sweep':
             dimensions=options.get('dimensions',[]);x=self.chart_vars['x'].get()
@@ -1803,8 +2301,8 @@ class EMXPage(ttk.Frame):
         return spec
 
     def _toggle_manager(self):
-        if self.manager_open.get():self.chart_editor.pack(fill='x')
-        else:self.chart_editor.pack_forget()
+        if self.manager_open.get():self.chart_editor.grid()
+        else:self.chart_editor.grid_remove()
 
     def _current_chart(self):
         tab=self.chart_notebook.select()
@@ -1817,17 +2315,22 @@ class EMXPage(ttk.Frame):
         visible=tk.BooleanVar(value=spec.get('legend_visible',True))
         plot=Plot(frame,self.select_row);plot.grid(row=1,column=0,sticky='nsew')
         legend=ttk.Frame(frame);legend.grid(row=1,column=1,sticky='ns')
-        listing=tk.Listbox(legend,width=20,height=3,bg=fw.PLOT_BG,fg=INK,selectbackground='#395b70',exportselection=False);listing.pack(side='left',fill='both',expand=True)
+        listing=tk.Listbox(legend,width=20,height=3,bg=fw.PANEL,fg=INK,selectbackground=ui_kit.TINT,selectforeground=INK,font=ui_kit.fonts(self)['small'],relief='flat',bd=0,highlightthickness=0,exportselection=False);listing.pack(side='left',fill='both',expand=True)
         scroll=ttk.Scrollbar(legend,command=listing.yview);scroll.pack(side='right',fill='y');listing.configure(yscrollcommand=scroll.set)
         chart=dict(frame=frame,plot=plot,legend=legend,listing=listing,visible=visible,spec=copy.deepcopy(spec),legend_ids=[],number=self._chart_counter)
         def toggle():
             chart['spec']['legend_visible']=visible.get()
-            if visible.get():legend.grid()
-            else:legend.grid_remove()
-        ttk.Checkbutton(bar,text='Legend',variable=visible,command=toggle).pack(side='left')
-        ttk.Label(bar,textvariable=plot.readout,style='Muted.TLabel').pack(side='left',fill='x',expand=True)
+            refresh_legend()
+        def refresh_legend():
+            """One curve or a colour map needs no legend."""
+            useful=len(chart['legend_ids'])>1
+            legend.grid() if useful and visible.get() else legend.grid_remove()
+            check.pack(side='left',padx=(6,10),before=readout) if useful else check.pack_forget()
+        chart['refresh_legend']=refresh_legend
+        check=ttk.Checkbutton(bar,text='Legend',variable=visible,command=toggle)
+        readout=ttk.Label(bar,textvariable=plot.readout,style='Muted.TLabel');readout.pack(side='left',fill='x',expand=True,padx=6,pady=3)
         chart['notes']=tk.StringVar(value='')
-        ttk.Label(frame,textvariable=chart['notes'],style='Muted.TLabel',wraplength=500).grid(row=2,column=0,columnspan=2,sticky='w')
+        ttk.Label(frame,textvariable=chart['notes'],style='Muted.TLabel',wraplength=700).grid(row=2,column=0,columnspan=2,sticky='w',padx=6)
         def select(event):
             chosen=listing.curselection()
             if chosen and chosen[0]<len(chart['legend_ids']):
@@ -1895,17 +2398,15 @@ class EMXPage(ttk.Frame):
         self.update_plot()
 
     def _sync_chart_selection(self):
+        """Tab titles say what each chart shows."""
         def axis(spec,key):
-            frequency=spec.get(key+'_frequency_hz')
-            return '%s @ %s Hz' % (spec.get(key,''),frequency) if spec.get('mode')=='optimize' and frequency is not None else str(spec.get(key,''))
-        titles=['Chart %s: %s / %s' % (c['number'],axis(c['spec'],'x'),axis(c['spec'],'y')) for c in self.charts]
-        self.chart_selector.configure(values=titles)
-        current=self._current_chart()
-        self.chart_selection.set(titles[self.charts.index(current)] if current else '')
-
-    def _choose_chart(self,event=None):
-        index=self.chart_selector.current()
-        if 0 <= index < len(self.charts):self.chart_notebook.select(self.charts[index]['frame'])
+            name=spec.get(key,'');frequency=spec.get(key+'_frequency_hz')
+            if spec.get('mode')=='optimize' and frequency is not None:return '%s @ %s' % (name,_ghz_text(frequency))
+            return self._field_text(name)
+        for chart in self.charts:
+            title='%s  vs  %s' % (axis(chart['spec'],'y'),axis(chart['spec'],'x'))
+            self.chart_notebook.tab(chart['frame'],text=title if len(title)<=34 else title[:33]+'…')
+        if hasattr(self,'empty_label'):self._update_empty_text()
 
     def _chart_selected(self,event=None):
         self._sync_chart_selection()
@@ -1944,13 +2445,17 @@ class EMXPage(ttk.Frame):
         identity=(row or {}).get('source') or {}
         fit_ready=eligible and self._fit_frequency_count(row)>=2
         if row:
-            self.result_target.set('Candidate %s · Target %s / %s · SNP %s%s' % (row.get('id'),identity.get('library','?'),identity.get('cell','?'),row.get('snp_path') or 'unavailable',(' · '+row['data_error']) if row.get('data_error') else ''))
-        else:self.result_target.set('Select a completed candidate with an existing SNP.')
-        if eligible and not fit_ready:self.result_target.set(self.result_target.get()+' · Schematic fitting requires at least 2 distinct measured frequency points; SNPFit Studio can open this SNP for viewing.')
+            self.result_target.set('Result %s · layout %s / %s · SNP %s%s' % (row.get('id'),identity.get('library','?'),identity.get('cell','?'),row.get('snp_path') or 'unavailable',(' · '+row['data_error']) if row.get('data_error') else ''))
+        else:self.result_target.set('Select a completed result in the table first.')
+        if eligible and not fit_ready:self.result_target.set(self.result_target.get()+' · A schematic needs at least 2 distinct measured frequency points.')
         for index,button in enumerate(self.result_buttons):button.configure(state='normal' if eligible and (index!=1 or fit_ready) and not self._result_worker and not self._loading else 'disabled')
         if hasattr(self,'start_btn') and not self.is_running:self.start_btn.configure(state='disabled' if self._result_worker or self._loading else 'normal')
         self.load_results_btn.configure(state='disabled' if self._result_worker or self._loading or self.is_running else 'normal')
         self.result_cancel_button.configure(state='normal' if self._result_worker else 'disabled')
+        if hasattr(self,'response_btn'):
+            self.result_cancel_button.pack(side='right',padx=(6,0)) if self._result_worker else self.result_cancel_button.pack_forget()
+            self.response_btn.configure(state='normal' if row and row.get('metrics') else 'disabled')
+            self.refresh_status()
 
     def _video_ready(self):
         campaign = self.campaign
@@ -2053,10 +2558,8 @@ class EMXPage(ttk.Frame):
     def _update_video_button(self):
         if hasattr(self, 'fmp_btn'):
             self._update_fmp_button()
-        if hasattr(self, 'single_btn'):
-            self.single_btn.configure(state=str(self.start_btn['state']))
         ready = self._video_ready()
-        self.video_btn.configure(text='Cancel Video' if self._video_active else 'Export Video',
+        self.video_btn.configure(text='Cancel video export' if self._video_active else 'Export optimization video',
                                  state='normal' if self._video_active or ready else 'disabled')
         path = self._portable_video_path() if ready else None
         self.video_play_btn.configure(state='normal' if path and path.is_file() else 'disabled')
@@ -2200,6 +2703,7 @@ class EMXPage(ttk.Frame):
                 self.chart_notebook.tab(frame,state='hidden')
             else:self.chart_notebook.tab(frame,state=self._pre_fit_tab_states.pop(key,'normal'))
         if self.only_fit.get() and self._fit_tabs:self.chart_notebook.select(self._fit_tabs[-1])
+        self.only_fit_check.pack(side='right') if self._fit_tabs else self.only_fit_check.pack_forget()
         self._sync_chart_selection()
 
     def _clear_fit_tabs(self):
@@ -2217,7 +2721,7 @@ class EMXPage(ttk.Frame):
             frame=ttk.Frame(self.chart_notebook);frame.columnconfigure(0,weight=1);frame.rowconfigure(1,weight=1)
             bar=ttk.Frame(frame);bar.grid(row=0,column=0,sticky='ew')
             plot=Plot(frame,self.select_row);plot.grid(row=1,column=0,sticky='nsew')
-            listing=tk.Listbox(frame,height=3,width=18,exportselection=False,bg=fw.PLOT_BG,fg=INK);listing.grid(row=1,column=1,sticky='ns')
+            listing=tk.Listbox(frame,height=3,width=18,exportselection=False,bg=fw.PANEL,fg=INK,font=ui_kit.fonts(self)['small'],relief='flat',bd=0,highlightthickness=0);listing.grid(row=1,column=1,sticky='ns')
             curves=[]
             for index,(name,values) in enumerate((('Original SNP',original[metric]),('Fit',fitted[metric]))):
                 points=[]
@@ -2229,8 +2733,8 @@ class EMXPage(ttk.Frame):
                 selected=l.curselection()
                 if selected:
                     idx=selected[0];c.pop(idx);l.delete(idx);draw()
-            ttk.Button(bar,text='Delete selected curve',style='Danger.TButton',command=delete_curve).pack(side='left')
-            ttk.Label(bar,text='Candidate %s · %s' % (ident,metric)).pack(side='left')
+            ttk.Button(bar,text='Delete selected curve',command=delete_curve).pack(side='left')
+            ttk.Label(bar,text='Result %s · %s' % (ident,metric)).pack(side='left')
             self._fit_tabs.append(frame);self.chart_notebook.add(frame,text='Fit %s %s' % (ident,metric));redraw()
         if self._fit_tabs:self.chart_notebook.select(self._fit_tabs[-1])
         self._toggle_fit_only()
@@ -2272,32 +2776,32 @@ class EMXPage(ttk.Frame):
             lo=min(all_colors) if all_colors else 0;hi=max(all_colors) if all_colors else 1
             type_changed=plot.chart_type!=data.get('type','line')
             plot.x_grid=data.get('x_grid',[]);plot.y_grid=data.get('y_grid',[])
-            plot.breaks=set();plot.chart_type=data.get('type','line');plot.top_margin=55 if plot.chart_type=='heatmap' else 20;plot.x_ticks=data.get('x_ticks') or [];plot.y_ticks=data.get('y_ticks') or [];plot.color_label=data.get('color_label') or '';plot.color_range=(lo,hi) if all_colors else None;plot.color_values=({str(p['id']):p['z'] for p in plot.surface_points} if plot.chart_type=='surface' else {str(p['id']):p['color'] for item in series for p in item.get('points',[]) if isinstance(p.get('color'),(int,float)) and math.isfinite(p['color'])});plot.color_label=plot.zlabel if plot.chart_type=='surface' else plot.color_label
+            plot.breaks=set();plot.chart_type=data.get('type','line');plot.top_margin=55 if plot.chart_type=='heatmap' else 28;plot.x_ticks=data.get('x_ticks') or [];plot.y_ticks=data.get('y_ticks') or [];plot.color_label=data.get('color_label') or '';plot.color_range=(lo,hi) if all_colors else None;plot.color_values=({str(p['id']):p['z'] for p in plot.surface_points} if plot.chart_type=='surface' else {str(p['id']):p['color'] for item in series for p in item.get('points',[]) if isinstance(p.get('color'),(int,float)) and math.isfinite(p['color'])});plot.color_label=plot.zlabel if plot.chart_type=='surface' else plot.color_label
             for index,item in enumerate(series):
                 ids=[];color=SERIES_COLORS[index%len(SERIES_COLORS)]
                 for point in item.get('points',[]):
                     ident=str(point['id']);ids.append(ident);shade=color
                     c=point.get('color')
                     if isinstance(c,(int,float)) and math.isfinite(c):
-                        t=(c-lo)/(hi-lo) if hi!=lo else .5;shade=value_color(t)
+                        t=(c-lo)/(hi-lo) if hi!=lo else .5;shade=plot_theme.value_color(t)
                     if point.get('break_before'):plot.breaks.add(ident)
                     points.append((point['x'],point['y'],ident,index,shade))
                 legend.append((item.get('label','Series %s' % (index+1)),ids,color))
             listing.delete(0,'end');chart['legend_ids']=[]
             for label,ids,color in legend:
                 listing.insert('end',label);listing.itemconfigure('end',foreground=color);chart['legend_ids'].append(ids)
+            chart['refresh_legend']()
             if plot.chart_type=='heatmap':
                 if not plot.x_grid:plot.x_grid=sorted(set(p[0] for p in points))
                 if not plot.y_grid:plot.y_grid=sorted(set(p[1] for p in points))
                 def grid_ticks(grid):
-                    values=sorted(set(grid));indices=sorted(set(round(i*(len(values)-1)/4) for i in range(min(5,len(values)))))
+                    values=sorted(set(grid));count=min(5,len(values));indices=sorted(set(round(i*(len(values)-1)/max(1,count-1)) for i in range(count)))
                     return [(values[i],'%.5g' % values[i]) for i in indices]
                 if not plot.x_ticks:plot.x_ticks=grid_ticks(plot.x_grid)
                 if not plot.y_ticks:plot.y_ticks=grid_ticks(plot.y_grid)
             plot.set_points(points,data.get('x_label',''),data.get('y_label',''))
             if type_changed:plot.reset()
             notes=data.get('notes') or [];conflicts=data.get('conflicts') or []
-            if all_colors:notes=list(notes)+['Color: %.5g to %.5g' % (lo,hi)]
             chart['notes'].set(' · '.join(map(str,notes+conflicts)))
             plot.readout.set('')
         self._selection_changed()
@@ -2319,11 +2823,54 @@ class EMXPage(ttk.Frame):
         ident=self.results.identify_row(event.y)
         if not ident:return
         self.select_row(ident);row=self.rows.get(ident,{})
-        self.menu.entryconfigure(0,state='normal' if row.get('log_path') else 'disabled')
-        self.menu.entryconfigure(2,state='normal' if row.get('snp_path') else 'disabled')
+        paths=self.candidate_log_paths(row)
+        index=self._menu_index
+        for key in ('solver','flux','setup','stream','folder'):
+            self.menu.entryconfigure(index[key],state='normal' if paths.get(key) else 'disabled')
+        self.menu.entryconfigure(index['snp'],state='normal' if row.get('snp_path') else 'disabled')
         source=row.get('source') or {}
-        self.menu.entryconfigure(3,state='normal' if all(source.get(k) for k in ('library','cell','view')) else 'disabled')
+        self.menu.entryconfigure(index['layout'],state='normal' if all(source.get(k) for k in ('library','cell','view')) else 'disabled')
         self.menu.tk_popup(event.x_root,event.y_root)
+
+    def candidate_log_paths(self,row):
+        """Files of one candidate (a path may not exist yet while it runs): solver / stream logs under its logs/,
+        the setup error log, the campaign's flux_run.log and the run folder."""
+        directory=row.get('job_dir') or row.get('run_dir')
+        campaign_dir=getattr(self.campaign,'output_dir',None) if self.campaign else None
+        logs=os.path.join(directory,'logs') if directory else None
+        paths=dict(folder=directory,
+                   solver=os.path.join(logs,'solver.log') if logs else None,
+                   stream=os.path.join(logs,'stream.log') if logs else None,
+                   setup=row.get('setup_log_copy') or row.get('setup_log_path'),
+                   flux=os.path.join(campaign_dir,'flux_run.log') if campaign_dir else None)
+        if directory and not os.path.isdir(directory):
+            paths['folder']=directory if os.path.isdir(os.path.dirname(directory)) else None
+        if not paths['solver'] and row.get('log_path'):paths['solver']=row['log_path']       # older campaign: the recorded log
+        elif logs and not os.path.isfile(paths['solver']) and row.get('log_path') and os.path.isfile(str(row['log_path'])):
+            paths['solver']=row['log_path']          # a pre-logs/ campaign keeps its old log names
+        return paths
+
+    def view_candidate_log(self,kind):
+        ids=self.results.selection()
+        if not ids:return
+        row=self.rows[ids[0]];path=self.candidate_log_paths(row).get(kind)
+        if not path:
+            messagebox.showinfo('Log','No %s log is recorded for candidate %s.'%(kind,ids[0]),parent=self);return
+        titles=dict(solver='Solver log',flux='Flux run log',setup='Setup / error log',stream='strmout log')
+        from log_viewer import LogViewer
+        self.last_log_viewer=LogViewer(self,path,'%s - %s'%(titles[kind],ids[0]),focus=row.get('id') if kind=='flux' else None,
+                                       follow=bool(self.is_running))
+        return self.last_log_viewer
+
+    def open_run_folder(self):
+        ids=self.results.selection()
+        if not ids:return
+        path=self.candidate_log_paths(self.rows[ids[0]]).get('folder')
+        if not path:
+            messagebox.showinfo('Run folder','No run folder is recorded for candidate %s.'%ids[0],parent=self);return
+        from log_viewer import show_folder
+        self.last_folder_dialog=show_folder(self,path)
+        return self.last_folder_dialog
 
     def candidate_details(self):
         ids=self.results.selection()
@@ -2335,7 +2882,7 @@ class EMXPage(ttk.Frame):
                      warnings=row.get('warnings') or [],error=row.get('error'),errors=row.get('errors') or [],
                      metric_units={'frequency_hz':'Hz','L':'nH','Lp':'nH','Ls':'nH','Q':'dimensionless','Qp':'dimensionless','Qs':'dimensionless','k':'dimensionless'},
                      metrics=row.get('metrics') or [])
-        self._log_window('Candidate details · '+str(ids[0]),json.dumps(details,ensure_ascii=False,indent=2,default=str),readonly=True)
+        self._log_window('Result '+str(ids[0]),json.dumps(details,ensure_ascii=False,indent=2,default=str),readonly=True)
 
     def open_candidate_log(self):
         selection=self.results.selection()
@@ -2361,12 +2908,12 @@ class EMXPage(ttk.Frame):
     def show_log(self):self._log_window('Campaign log','\n'.join(self.log_lines))
 
     def _log_window(self,title,content,readonly=False):
-        window=tk.Toplevel(self);window.title('Flux Studio — '+title);window.geometry('800x500');window.rowconfigure(1,weight=1);window.columnconfigure(0,weight=1)
-        fw.apply(window,product='flux');fw.header(window,'Flux Studio',title).grid(row=0,column=0,columnspan=2,sticky='ew')
-        text=tk.Text(window,bg=fw.PLOT_BG,fg=INK,insertbackground=INK,wrap='none');text.grid(row=1,column=0,sticky='nsew');text.insert('1.0',content)
+        window,body=ui_kit.window(self,title);body.rowconfigure(0,weight=1);body.columnconfigure(0,weight=1)
+        text=ui_kit.text_box(body,wrap='none',width=110,height=28);text.grid(row=0,column=0,sticky='nsew');text.insert('1.0',content)
         if readonly:text.configure(state='disabled')
-        scroll=ttk.Scrollbar(window,command=text.yview);scroll.grid(row=1,column=1,sticky='ns');text.configure(yscrollcommand=scroll.set)
-        ttk.Button(window,text='Save log',command=lambda:self._save_text(text.get('1.0','end-1c'))).grid(row=2,column=0,sticky='e')
+        scroll=ttk.Scrollbar(body,command=text.yview);scroll.grid(row=0,column=1,sticky='ns');text.configure(yscrollcommand=scroll.set)
+        ttk.Button(body,text='Save as…',command=lambda:self._save_text(text.get('1.0','end-1c'))).grid(row=1,column=0,sticky='e',pady=(10,0))
+        ui_kit.show(window,self)
 
     def _save_text(self,content):
         path=filedialog.asksaveasfilename(parent=self,defaultextension='.log')
@@ -2392,7 +2939,7 @@ class EMXPage(ttk.Frame):
         if path:self.v['output'].set(path)
 
     def save_settings(self):
-        if not self.source:messagebox.showerror('Save settings','Sync an applied layout first.',parent=self);return
+        if not self.source:messagebox.showerror('Save settings','Draw a valid layout first.',parent=self);return
         path=filedialog.asksaveasfilename(parent=self,defaultextension='.json',filetypes=[('JSON','*.json')])
         if not path:return
         values={k:v.get() for k,v in self.v.items()}
@@ -2406,20 +2953,26 @@ class EMXPage(ttk.Frame):
         except Exception as exc:messagebox.showerror('Save settings',str(exc),parent=self)
 
     def load_settings(self):
-        if not self.source:messagebox.showerror('Load settings','Sync an applied layout first.',parent=self);return
+        if not self.source:messagebox.showerror('Load settings','Draw a valid layout first.',parent=self);return
         path=filedialog.askopenfilename(parent=self,filetypes=[('JSON','*.json')])
         if not path:return
         try:
             with open(path,'r',encoding='utf-8') as file:data=json.load(file)
-            if data.get('schema')!='flux.emx.ui.settings.v1' or data.get('model')!=self.source['design']['model']:raise ValueError('Settings do not match the applied model.')
+            if data.get('schema')!='flux.emx.ui.settings.v1' or data.get('model')!=self.source['design']['model']:raise ValueError('These settings belong to another device model.')
             from emx_search import SearchSpace
             axes=data.get('axes',[]);SearchSpace(self.source['fields'],axes)
             self._discovery_generation+=1
             self._discovery_request=None
             saved_solver=data.get('solver','emx')
-            if saved_solver not in em_solver.SOLVERS:raise ValueError('Unknown solver in settings.')
+            if saved_solver not in em_solver.solvers():raise ValueError('Unknown solver in settings.')
+            if data.get('run_mode','local') not in em_solver.run_modes():raise ValueError('Unknown run mode in settings.')
+            values=data.get('values') or {}
+            # Older files keep tech file, key and conditions only in ``values``: they belong to the profile then in use.
+            owner=saved_solver if saved_solver!='emx' else next((n for n in em_solver.profiles() if n+'_executable' in values),None)
             for name,stored in (data.get('solver_store') or {}).items():
-                if name in self._store and isinstance(stored,dict):self._store[name]=stored
+                if name in self._store and isinstance(stored,dict):
+                    kept={key:values[key] for key in PROFILE_KEYS if name==owner and key in values}
+                    self._store[name]=dict(self._store[name] or {},**dict(kept,**stored)) if name!='emx' else stored
             self._store[saved_solver]=None;self._install(saved_solver)
             self.equal_current.set(bool(data.get('equal_current',False)));self.include_grounds.set(bool(data.get('include_grounds',True)))
             self.run_mode.set(data.get('run_mode','local'))
@@ -2453,6 +3006,4 @@ class EMXPage(ttk.Frame):
         if self._plot_after:
             self.after_cancel(self._plot_after);self._plot_after=None
         self._hydrate_tasks.put(None)
-        if self._external_settings:
-            for widget in self._settings_widgets:widget.destroy()
         super().destroy()

@@ -322,14 +322,15 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
             del child_env[key]
     child_env['LANG'] = 'en_US.UTF-8'
     child_env['LC_ALL'] = 'en_US.UTF-8'
-    wrapper = ('TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_LICENSE="${CDS_LIC_FILE-}"; '
+    import command_hook
+    command_hook.mark_environment(child_env, 'virtuoso')
+    wrapper = (command_hook.MARK_SHELL +
+               'TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_LICENSE="${CDS_LIC_FILE-}"; '
                'TFGEN_LM_SET="${LM_LICENSE_FILE+x}"; TFGEN_LM_LICENSE="${LM_LICENSE_FILE-}"; '
                'if [ -n "$1" ]; then source "$1" || exit $?; fi; '
                'if [ -n "$6" ]; then export PATH="$6${PATH:+:$PATH}"; fi; '
-               'if [ "$TFGEN_CDS_SET" = x ]; then export CDS_LIC_FILE'
-               '="$TFGEN_CDS_LICENSE"; fi; '
-               'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE'
-               '="$TFGEN_LM_LICENSE"; fi; '
+               'if [ "$TFGEN_CDS_SET" = x ]; then export CDS_LIC_FILE="$TFGEN_CDS_LICENSE"; fi; '
+               'if [ "$TFGEN_LM_SET" = x ]; then export LM_LICENSE_FILE="$TFGEN_LM_LICENSE"; fi; '
                # The launcher runs with umask 077 (private logs); Virtuoso would then create cell directories 0700 /
                # files 0600 that the design user cannot read.  The job directory itself is made 0700 by jobfiles, not by this umask.
                'umask 022; '
@@ -341,6 +342,7 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
         if not runuser:
             raise RuntimeError('Root automation requires the existing runuser system utility. Launch Flux as the design user.')
         args = [runuser, '-u', owner, '--'] + args
+    args = command_hook.wrap_argv(args, 'virtuoso')    # command wrapper (no-op when none is set)
     # The log is opened (exclusively, no symlink) before the process starts and the same descriptor is the child's
     # stdout/stderr and our reader afterwards: nothing is written to this file by path.
     log_fd = jobfiles.create(directory, 'stdout.log', 0o644, read=True)
@@ -359,10 +361,11 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
         output = _read_fd(log_fd)
     finally:
         os.close(log_fd)
+    command_hook.check_started('virtuoso', proc.returncode, output)
     known_startup_error = '*Error* The default SKILL generic function has not been defined for the function "asiEnvGetVar". Ensure that this function is called with the correct argument(s) (tool partition name).'
     error_lines = [line for line in output.splitlines() if '*Error*' in line or 'SYNTAX ERROR' in line]
     unexpected_errors = [line for line in error_lines if line.strip() != known_startup_error]
-    # A legacy technology libInit emits this single known simulator-registration
+    # A legacy PDK libInit emits this single known simulator-registration
     # error before any job script. A completed job must still prove its own marker.
     completed = 'TFGEN_SUCCESS' in output or 'TFGEN_PDK_SUCCESS' in output
     if proc.returncode != 0 or unexpected_errors or (error_lines and not completed):

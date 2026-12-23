@@ -359,8 +359,7 @@ SEMANTICS = {
         'port_order': 'structures[].semantics.port_layouts give each main port [side, order] under a condition '
                       '(when, a rule expression): side top / bottom, the sign of order is the x side (negative = '
                       'left of the axis), its magnitude the rank outwards (1 = next to the axis)',
-        'zh': 'R0 时主端口腿默认向下（-y）引出；例外按条件列在各结构的 port_layouts（对边时次级腿向上；八边形电感半匝、'
-              '共面嵌套较小匝数为偶数时有腿在上）'
+        'zh': 'R0 时主端口腿默认向下（-y）引出；例外按条件列在各结构的 port_layouts',
     },
     'tap_lead': {
         'values': {'auto': 'per TAP: off-axis contact -> none; else vertical on the side without legs; else '
@@ -380,7 +379,7 @@ SEMANTICS = {
                 'otherwise GND_PGS and GND_RING are separate conductors joined in the parent',
         'ownership': 'PGS and ring drawn by these switches belong to the magnet cell (same parameters for every '
                      'structure; class level: passive_registry shared pgs / ring).  The rings of a Passive_TOP '
-                     'interface (top_assembly gnd / vdd rings, ground ring fitted by the layout generator) belong to '
+                     'interface (top_assembly gnd / vdd rings, AP GND ring fitted by the layout generator) belong to '
                      'the TOP and are never part of the magnet or of Passive_TOP',
         'zh': 'PGS / GND 环由 pgs_enabled / ring_enabled 控制，属于磁件 cell 本身（四种结构同名同义）；'
               'Passive_TOP 接口里的 GND/VDD 环属于 TOP，不属于磁件',
@@ -391,8 +390,8 @@ STRUCTURE_SEMANTICS = {
     'differential_inductor': dict(
         leg_direction='both legs at the bottom', ports='P = L1 at -x (left), N = L2 at +x (right)',
         title_zh='对称差分电感', description_zh='中心对称的差分电感，可选中心抽头 CTAP',
-        exceptions_zh=['L1 在左下，与八边形电感相反', '没有 tap_side 参数', 'CTAP 在竖轴上：tap_lead auto 取顶部竖直引线'],
-        exceptions=['L1 is on the left, unlike the octagonal inductor', 'no tap_side',
+        exceptions_zh=['L1 在左下', '没有 tap_side 参数', 'CTAP 在竖轴上：tap_lead auto 取顶部竖直引线'],
+        exceptions=['L1 is on the left', 'no tap_side',
                     'CTAP on the vertical axis: tap_lead auto -> vertical lead at the top'],
     ),
 }
@@ -438,17 +437,3 @@ def port_layout_of(model, values):
     """The id of the layout whose ``when`` holds for these form values (form_values), or None."""
     hits = [layout['id'] for layout in PORT_LAYOUTS.get(model, []) if eval_rule(layout['when'], values)]
     return hits[0] if len(hits) == 1 else None
-
-
-# Tables structure packs extend: their first read loads the packs (structure_rules.LazyDict / LazyList), so a
-# caller that reads them before the model list gets the same content as later.
-import structure_rules as _structure_rules  # noqa: E402
-GROUP_OF = _structure_rules.LazyDict(GROUP_OF)
-INCONSISTENCIES = _structure_rules.LazyList(INCONSISTENCIES)
-MODEL_TEXT_ZH = _structure_rules.LazyDict(MODEL_TEXT_ZH)
-OPTION_TEXT_ZH = _structure_rules.LazyDict(OPTION_TEXT_ZH)
-PORT_LAYOUTS = _structure_rules.LazyDict(PORT_LAYOUTS)
-REASONS_ZH = _structure_rules.LazyDict(REASONS_ZH)
-SEMANTICS = _structure_rules.LazyDict(SEMANTICS)
-STRUCTURE_SEMANTICS = _structure_rules.LazyDict(STRUCTURE_SEMANTICS)
-TEXT_ZH = _structure_rules.LazyDict(TEXT_ZH)

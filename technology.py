@@ -85,7 +85,7 @@ def _number(value):
 
 
 def drawing_grid(technology):
-    """Return a working drawing grid; fallback values are not technology rules."""
+    """Return a working drawing grid; fallback values are not foundry rules."""
     value = technology.get('grid')
     if _number(value) and value > 0:
         return float(value)
@@ -471,6 +471,131 @@ def _unique_stack(candidates, relations):
         ordered.append(selected)
         remaining.remove(selected)
     return ordered
+
+
+_CANNOT_FIND = re.compile(r"Cannot find file '([^']+)'")
+_TECH_MISSING = re.compile(r"attached technology library '([^']+)' for design library '([^']+)' was not found")
+
+
+def _run_user(runtime):
+    import cadence
+    return (runtime or {}).get('user') or cadence.OWNER
+
+
+def _user_can_read(path, user):
+    """Whether account ``user`` can read ``path`` (runuser test -r when Flux is root and the user is another)."""
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        return True
+    if os.geteuid() == account.pw_uid or os.geteuid() != 0:
+        return os.access(str(path), os.R_OK)
+    import shutil
+    import subprocess
+    runuser = shutil.which('runuser') or shutil.which('runuser', path='/usr/sbin:/sbin')
+    test = shutil.which('test', path=os.defpath)
+    if not runuser or not test:
+        return True
+    return subprocess.run([runuser, '-u', account.pw_name, '--', test, '-r', str(path)], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env={'PATH': os.defpath, 'LANG': 'C', 'LC_ALL': 'C'},
+                          timeout=10).returncode == 0
+
+
+def access_problem(directory, mapping, runtime=None):
+    """A sentence naming the paths the design user could not read when a technology query failed, else ''.
+
+    Reads the job's Virtuoso log ("Cannot find file '<cds.lib>'", TECH-2000152 "attached technology library ... was
+    not found") and checks the cds.lib include chain with the design user's own permissions.  Typical cause: Flux
+    runs as root and hands the tools to TFGEN_RUN_USER, which cannot enter a 0700 home holding the PDK / cds.lib."""
+    user = _run_user(runtime)
+    missing, techs = [], []
+    try:
+        log = jobfiles.read_text_file(str(Path(directory) / 'ocean.log'))
+    except (OSError, jobfiles.JobFileError):
+        log = ''
+    for match in _CANNOT_FIND.finditer(log):
+        if match.group(1) not in missing:
+            missing.append(match.group(1))
+    for match in _TECH_MISSING.finditer(log):
+        if match.group(1) not in techs:
+            techs.append(match.group(1))
+    try:
+        import runtime_config
+        chain, _ = runtime_config.mapping_include_chain(mapping, (runtime or {}).get('environment'))
+        for path in [Path(mapping)] + list(chain):
+            if not _user_can_read(path, user) and str(path) not in missing:
+                missing.append(str(path))
+    except (OSError, ValueError, KeyError):
+        pass
+    if not missing and not techs:
+        return ''
+    blocked = []
+    for path in missing:
+        # the first ancestor the user cannot enter is usually the real cause (a 0700 home directory)
+        for parent in reversed(Path(path).parents):
+            if parent != Path('/') and Path(parent).is_dir() and not _user_can_traverse(parent, user):
+                blocked.append('{} (mode {:04o}, owner uid {})'.format(parent, stat.S_IMODE(parent.stat().st_mode),
+                                                                        parent.stat().st_uid))
+                break
+    text = 'The design user {} cannot read {}'.format(user, ', '.join(missing) if missing else 'the PDK')
+    if techs:
+        text += '; Virtuoso did not find the technology library {}'.format(', '.join(techs))
+    if blocked:
+        text += '; blocked at {}'.format(', '.join(dict.fromkeys(blocked)))
+    return text + ('. Give {0} read access to the PDK and the workspace cds.lib (and its INCLUDEs), or run Flux as an '
+                   'account that can read them (TFGEN_RUN_USER).'.format(user))
+
+
+def _user_can_traverse(path, user):
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        return True
+    if os.geteuid() == account.pw_uid or os.geteuid() != 0:
+        return os.access(str(path), os.X_OK)
+    import cadence
+    try:
+        return cadence._native_can_traverse(Path(path), account)
+    except (ValueError, OSError):
+        return True
+
+
+def load_technology(library, workspace, run_dir=None, cds_lib=None, runtime=None):
+    """Discover a library's live attached technology in the requested workspace."""
+    if not isinstance(library, str) or not NAME.fullmatch(library):
+        raise ValueError('Library names must start with a letter and contain only letters, digits and underscores (up to 80 characters).')
+    workspace = Path(workspace).expanduser().resolve()
+    if workspace.is_file():
+        if workspace.name != 'cds.lib':
+            raise ValueError('The workspace file must be cds.lib.')
+        workspace = workspace.parent
+    import cadence
+    mapping = cadence.runtime_config.resolve_mapping(workspace, cds_lib)
+    if not mapping.is_file():
+        raise ValueError('The selected workspace has no cds.lib.')
+    directory = Path(run_dir).resolve() if run_dir is not None else job_dir('technology', runtime=runtime)
+    if not directory.exists():
+        directory.mkdir(parents=True, exist_ok=False)
+        directory.chmod(0o755)
+        if os.geteuid() == 0:
+            account = pwd.getpwnam(cadence.OWNER)
+            os.chown(directory, account.pw_uid, account.pw_gid)
+    records = directory / 'technology.tsv'
+    extra = {'runtime': runtime} if runtime is not None else {}
+    try:
+        stdout = run_skill(_probe_source(library, records), workspace, directory, cds_lib=str(mapping) if cds_lib else None, **extra)
+        if 'TFGEN_PDK_SUCCESS' not in stdout or not records.is_file():
+            raise RuntimeError('The PDK query returned no success marker. See this task\'s logs.')
+        result = _normalize(records, workspace)
+    except (ValueError, RuntimeError) as exc:
+        hint = access_problem(directory, mapping, runtime)
+        if hint:
+            raise ValueError(hint + ' (' + str(exc) + ')') from exc
+        raise
+    result['run_dir'] = str(directory)
+    result['cds_lib'] = str(mapping)
+    jobfiles.write_new(directory, 'technology.json', json.dumps(result, ensure_ascii=False, indent=2), 0o644)
+    return result
 
 
 def load_profile(filename):

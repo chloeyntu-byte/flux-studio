@@ -3,8 +3,8 @@
 All native work (preview, OA generation, stream export, EMX) is mocked.
 """
 import copy
-import os
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +13,8 @@ from unittest.mock import patch
 import backend
 import emx_campaign
 import result_data
+
+RULES = {'fab_a': 'faba', 'fab_b': 'fabb'}          # invented name patterns in the form of edition_data.json
 
 
 def diff_inductor_source(center_tap=True, extra_fields=()):
@@ -33,7 +35,7 @@ def diff_inductor_source(center_tap=True, extra_fields=()):
     tech = dict(layers=[dict(name='M3', order=3), dict(name='M1', order=1), dict(name='M2', order=2)],
                 library_path='/private/lib')
     return dict(schema='flux.emx.source.v1', design=design, fields=fields, definition=dict(emx_metrics=['L', 'Q']),
-                identity=dict(library='LIB', technology='generic_a', workspace='/private/ws', cds_lib='/private/cds.lib',
+                identity=dict(library='LIB', technology='faba180', workspace='/private/ws', cds_lib='/private/cds.lib',
                               library_path='/private/lib'),
                 library=dict(name='LIB', available=True, layers=tech['layers'], _tech=tech),
                 runtime=dict(user='nobody', environment={'SECRET': 'x'}))
@@ -69,7 +71,7 @@ def run_mocked(tmp, source, axes, cleanup=None, reject=(), timeout=(), snp_text=
         return {'ok': True, 'geometry': {'metrics': {'body_extent': 40.0 + design['parameters'].get('width', 0)}}}
 
     def prepare(generated, overrides=None, run_dir=None, source_context=None):
-        return {'source': dict(library='LIB', cell=generated['cell'], view='layout', technology='generic_a',
+        return {'source': dict(library='LIB', cell=generated['cell'], view='layout', technology='faba180',
                                workspace='W', cds_lib='D', library_path='P'),
                 'inputs': {'process_file': {'path': str(proc), 'sha256': 'abc'}}, 'ports': copy.deepcopy(PORTS),
                 'effective_settings': {}, 'stream_argv': [], 'emx_argv': [], 'frequencies_hz': [1e9, 2e9],
@@ -106,6 +108,9 @@ class CampaignMetadataTests(unittest.TestCase):
         self.dir = Path(self.tmp.name) / 'camp'
         self.dir.mkdir()
         axes = [dict(name='width', sampling='step', minimum=5, maximum=8, step=1)]
+        patcher = patch.object(emx_campaign.edition_data, 'get', return_value=dict(RULES))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.campaign, self.rows = run_mocked(str(self.dir), diff_inductor_source(), axes, reject=(7,), timeout=(8,))
         self.meta = json.loads((self.dir / 'campaign.json').read_text())
         self.index = json.loads((self.dir / 'index.json').read_text())
@@ -125,7 +130,7 @@ class CampaignMetadataTests(unittest.TestCase):
         self.assertEqual(schema['layers.body']['part'], 'layers')
         self.assertNotIn('current', schema['width'])
         process = meta['process']
-        self.assertEqual((process['technology'], process['library'], process['id']), ('generic_a', 'LIB', None))
+        self.assertEqual((process['technology'], process['library'], process['id']), ('faba180', 'LIB', 'fab_a'))
         self.assertEqual(process['layer_stack'], ['M1', 'M2', 'M3'])
         self.assertEqual(process['emx_proc'], str(self.dir / 'tech.proc'))
         self.assertEqual(process['proc_sha256'], 'abc')
@@ -148,7 +153,7 @@ class CampaignMetadataTests(unittest.TestCase):
         self.assertEqual(ok['network']['ports'], PORTS)
         self.assertEqual(ok['network']['snp_port_order'], ['L1', 'L2', 'CTAP'])
         self.assertEqual(ok['network']['snp_port_roles'], ['P', 'N', 'CT'])
-        self.assertEqual((ok['technology'], ok['library']), ('generic_a', 'LIB'))
+        self.assertEqual((ok['technology'], ok['library']), ('faba180', 'LIB'))
         self.assertIsNone(ok['failure'])
         self.assertEqual(by_width[7.0]['status'], 'rejected')
         self.assertEqual(by_width[7.0]['failure'], dict(stage='preview', code='metal_spacing'))
@@ -179,7 +184,7 @@ class CampaignMetadataTests(unittest.TestCase):
             for name, value in row['design']['parameters'].items():
                 self.assertEqual(record[name], value)
             self.assertEqual(record['ports'], ['L1', 'L2', 'CTAP'])
-            self.assertEqual((record['technology'], record['library']), ('generic_a', 'LIB'))
+            self.assertEqual((record['technology'], record['library']), ('faba180', 'LIB'))
         self.assertFalse(list((self.dir / 'results').glob('manifest.json.tmp-*')))
 
     def test_job_dirs_kept_by_default(self):
@@ -220,13 +225,16 @@ class OptionTests(unittest.TestCase):
         self.assertEqual([emx_campaign.port_role(x) for x in ('L1:GND_RING', 'L2', 'CTAP', 'P1', 'PCT', 'SCT')],
                          ['P', 'N', 'CT', 'P1', 'PCT', 'SCT'])
 
-    def test_process_key_comes_from_the_environment_only(self):
-        # this edition has no built-in process guess: FLUX_FMP_PROCESS names the key, else there is none
-        with patch.dict(os.environ, {'FLUX_FMP_PROCESS': ''}):
-            for technology in ('generic_a', 'reference', '', None):
-                self.assertIsNone(emx_campaign.guess_process(technology), technology)
-        with patch.dict(os.environ, {'FLUX_FMP_PROCESS': 'proc_x'}):
-            self.assertEqual(emx_campaign.guess_process('generic_a'), 'proc_x')
+    def test_process_guess_is_only_given_when_unambiguous(self):
+        with patch.object(emx_campaign.edition_data, 'get', return_value=dict(RULES)):
+            for technology, expected in (('faba180', 'fab_a'), ('FAB-A_180', 'fab_a'), ('fabb65', 'fab_b'),
+                                         ('faba_fabb', None), ('other28', None), ('', None), (None, None)):
+                self.assertEqual(emx_campaign.guess_process(technology), expected, technology)
+        with patch.object(emx_campaign.edition_data, 'get', return_value=None):
+            with patch.dict(os.environ, {'FLUX_FMP_PROCESS': 'named'}):
+                self.assertEqual(emx_campaign.guess_process('faba180'), 'named')
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(emx_campaign.guess_process('faba180'))
 
     def test_failure_classification(self):
         self.assertEqual(emx_campaign.classify_failure('generate', 'x', [{'code': 'via_array_fit'}]),
@@ -241,7 +249,7 @@ class LegacyCampaignTests(unittest.TestCase):
             directory = Path(tmp)
             (directory / 'results').mkdir()
             (directory / 'campaign.json').write_text(json.dumps(dict(
-                schema='flux.emx.campaign.v1', run_id='old', identity=dict(library='L', technology='generic_a'),
+                schema='flux.emx.campaign.v1', run_id='old', identity=dict(library='L', technology='faba65'),
                 design=dict(model='differential_inductor', parameters=dict(width=5)),
                 config=dict(mode='sweep', axes=[dict(name='width', sampling='linear', minimum=5, maximum=6, count=2)]),
                 effective_settings={})))
@@ -252,7 +260,7 @@ class LegacyCampaignTests(unittest.TestCase):
             snapshot = result_data.load_campaign(directory)
             self.assertEqual(len(snapshot['rows']), 1)
             self.assertNotIn('options', snapshot['rows'][0])
-            manifest = emx_campaign._manifest(snapshot['rows'], dict(technology='generic_a'))
+            manifest = emx_campaign._manifest(snapshot['rows'], dict(technology='faba65'))
             self.assertEqual(manifest['records'][0]['ports'], [])
             self.assertEqual(manifest['records'][0]['options']['pgs'], True)
 

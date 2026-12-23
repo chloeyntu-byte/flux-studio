@@ -44,6 +44,8 @@ class PortableRuntimeTests(unittest.TestCase):
             patch.object(runtime.pwd, 'getpwuid', side_effect=lambda uid: self.users[uid]),
             patch.object(runtime.pwd, 'getpwnam', side_effect=lambda name: next(user for user in self.users.values() if user.pw_name == name)),
             patch.object(runtime, 'discover_source_process', return_value=None),
+            # No bridge script beside the checkout under test: keeps the result independent of the host folder
+            patch.object(runtime, 'default_cadence_env', return_value=None),
         ]
         for item in self.patches:
             item.start()
@@ -90,7 +92,7 @@ class PortableRuntimeTests(unittest.TestCase):
 
     def test_same_user_editor_snapshot_preserves_private_child_environment(self):
         snapshot = dict(uid=1234, pid=42, executable=str(self.binary), workspace=str(self.workspace),
-                        environment=dict(PATH=str(self.link.parent), **{'LM_LICENSE_FILE': 'private-license-marker'}, LD_LIBRARY_PATH='private-loader-marker'))
+                        environment=dict(PATH=str(self.link.parent), LM_LICENSE_FILE='private-license-marker', LD_LIBRARY_PATH='private-loader-marker'))
         discovered = self.discover(context={'source_process': snapshot})
         self.assertEqual(discovered['source'], 'running Virtuoso')
         self.assertEqual(discovered['environment']['LM_LICENSE_FILE'], 'private-license-marker')
@@ -179,14 +181,14 @@ class PortableRuntimeTests(unittest.TestCase):
                 if name == 'cmdline':
                     return SimpleNamespace(read_bytes=lambda: b'virtuoso\0-64\0')
                 if name == 'environ':
-                    return SimpleNamespace(read_bytes=lambda: b'PATH=/test/path\0CDS_LIC_FILE' b'=private\0LD_PRELOAD=ignored\0UNRELATED=ignored\0')
+                    return SimpleNamespace(read_bytes=lambda: b'PATH=/test/path\0CDS_LIC_FILE=private\0LD_PRELOAD=ignored\0UNRELATED=ignored\0')
                 raise AssertionError(name)
 
         original_path = runtime.Path
         with patch.object(runtime, 'Path', side_effect=lambda value: FakeFolder() if value == '/proc' else original_path(value)):
             process = runtime._process(42)
         self.assertEqual(process['uid'], 1234)
-        self.assertEqual(process['environment'], dict(PATH='/test/path', **{'CDS_LIC_FILE': 'private'},
+        self.assertEqual(process['environment'], dict(PATH='/test/path', CDS_LIC_FILE='private',
             LD_LIBRARY_PATH=None, LD_PRELOAD='ignored', PYTHONHOME=None, PYTHONPATH=None,
             TCL_LIBRARY=None, TK_LIBRARY=None, QT_PLUGIN_PATH=None))
 

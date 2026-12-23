@@ -85,6 +85,46 @@ def create(directory, name, mode=0o644, owner=None, read=False):
         os.close(dfd)
 
 
+def make_dir(directory, name, mode=0o755, owner=None):
+    """Create the sub-directory ``name`` of ``directory`` (an existing real directory is fine; a symlink or a file of
+    that name is refused).  ``owner``: (uid, gid) or ``'dir'``, applied when running as root."""
+    dfd = _directory(directory)
+    try:
+        try:
+            os.mkdir(name, mode, dir_fd=dfd)
+            created = True
+        except FileExistsError:
+            created = False
+        except OSError as exc:
+            raise JobFileError('Cannot create {}/{}: {}'.format(directory, name, exc.strerror)) from exc
+        try:
+            fd = os.open(name, _DIR, dir_fd=dfd)
+        except OSError as exc:
+            raise JobFileError('{}/{} exists but is not a real directory ({}).'.format(directory, name, exc.strerror)) from exc
+        try:
+            if created:
+                os.fchmod(fd, mode)
+                if owner is not None and os.geteuid() == 0:
+                    ids = _owner_ids(owner, dfd)
+                    os.fchown(fd, ids[0], ids[1])
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def append(directory, name, data, mode=0o644, owner='dir'):
+    """Append ``data`` to ``name``: created when absent (exclusive, owner as in ``create``), else opened like
+    ``rewrite(append=True)`` (no symlink, regular, single link, expected owner)."""
+    try:
+        fd = create(directory, name, mode, owner)
+    except JobFileExists:
+        rewrite(directory, name, data, owner=owner, append=True)
+        return
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(_as_bytes(data))
+
+
 def _as_bytes(data):
     return data if isinstance(data, bytes) else data.encode('utf-8')
 

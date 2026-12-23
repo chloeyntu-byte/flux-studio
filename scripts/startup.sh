@@ -186,6 +186,11 @@ tfgen_start_app() {
     printf 'Flux UI starting: %s\n' "$TFGEN_PYTHON_BIN"
     # Keep the supervising shell so a real Tk/app failure reaches the CIW.
     # Original diagnostic descriptor is private to that supervisor.
-    "$TFGEN_PYTHON_BIN" "$tfgen_root/app.py" "$@" 3>&- 4>&-
+    # A Tk without smooth fonts borrows the one of the Cadence installation, for this process only.
+    local tfgen_font_environment=() tfgen_font_entry
+    while IFS= read -r -d '' tfgen_font_entry; do
+        tfgen_font_environment+=("$tfgen_font_entry")
+    done < <("$TFGEN_PYTHON_BIN" -B "$tfgen_root/scripts/tk_fonts.py" 2>/dev/null 3>&- 4>&- || true)
+    env ${tfgen_font_environment[@]+"${tfgen_font_environment[@]}"} "$TFGEN_PYTHON_BIN" "$tfgen_root/app.py" "$@" 3>&- 4>&-
     printf '%s\n' 'Flux UI exited successfully.'
 }

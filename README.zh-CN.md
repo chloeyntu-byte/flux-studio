@@ -14,8 +14,8 @@
 - 以[结构包](docs/STRUCTURE_PACKS.md)加载更多结构：变压器、单端或抽头电感、巴伦以及自定义变体。结构包中的模型与内置电感共用参数面板、规则检查、原生版图生成、EMX、优化和 SNPFit 流程。
 - 用 **Leg Pin 管理器**在引出线（leg）上放置自定义 pin，并为每个 EMX 目标或约束指定在哪两个 pin 之间计算。
 - 在 2D 编辑器旁边用 **3D** 查看已应用的版图（可选，依赖 [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)）。
-- 使用用户 technology JSON 离线生成几何；原生模式读取用户 OA 设计库实际附着的技术；可从工作区 `cds.lib` 绑定一个设计库（对话框或 `TFGEN_LIBRARY`），会话随之锁定到该库的工艺。
-- 配置 EMX、扫描类型化参数、多目标优化，查看候选表、热图、曲面及保留的 SNP 结果。
+- 自动识别环境：工作区 `cds.lib`、设计库附着的工艺、Virtuoso/Spectre/EMX 安装位置、许可文件和 EMX 工艺文件。没有 Cadence 时，用[工艺文件](docs/TECHNOLOGY.md)提供金属和规则，离线生成几何。
+- 在同一个 **EM simulation** 页做单次仿真、扫参或多目标优化；可用 EMX 或自己的命令行求解器，在本机或经由自己的调度系统运行；查看结果表、热图、曲面和保留的 SNP 文件。
 - 不开界面也能用：`flux_api` / `flux_cli.py` 提供结构目录、检查、生成、引脚间距范围、离线草图和外部界面用的表单规则；Passive_TOP 把多个磁性器件装配进一个单元并做一次多端口 EMX；真实金属连通性检查（`magconn`）和 N 端口结果的无源性/因果性检查（`nport_checks`）。
 - 接收其他工具的设计：`app.py --design FILE` 载入设计文件或 `ds.flux_handoff.v1` 交接包；`flux_api.design_digest` 让双方对同一几何算出同一摘要，每个 EMX 候选都记录交接信息和实际生成设计的摘要。迁移到其他机器或以 root 运行，见 [docs/PORTABILITY.md](docs/PORTABILITY.md)。
 - 从选中结果打开内置 **SNPFit Studio**，也可单独启动，用明确的 RLC(K) 电路拟合 Touchstone 数据，导出数值结果与 SPICE 模型。
@@ -36,7 +36,7 @@
 
 ### 版图预览与屏蔽
 
-每次修改参数都由最终写版图的同一几何核心校验。**Apply Parameters** 重绘预览、列出规则警告，并保持视图与保存的设计一致。
+每次修改参数都由最终写版图的同一几何核心校验。输入时预览随之更新（**Live preview**）；预览下方一行说明版图是否有效，点 **Show** 列出规则警告。
 
 ![参数变化时几何随之更新](docs/screenshots/flux-param-morph.gif)
 
@@ -55,10 +55,6 @@
 ![3D 视图旋转](docs/screenshots/flux-3d-rotate.gif)
 
 ![3D Metal 视图](docs/screenshots/flux-3d-metal.png)
-
-![叠层变压器 3D Metal 视图（结构包，不随仓库提供）](docs/screenshots/flux-pack-stacked-3d.png)
-
-*叠层变压器的 3D Metal 视图。该结构是**结构包**，不包含在本仓库中。*
 
 **3D 依赖 Layout 3D Viewer。** 3D 预览使用 [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer) 的嵌入接口：Flux 导入其 `native/embed.py` 模块，接口约定见该仓库的 [docs/EMBEDDING.md](https://github.com/chloeyntu-byte/layout-3d-viewer/blob/main/docs/EMBEDDING.md)。请使用 Layout 3D Viewer 最新版本。
 
@@ -99,6 +95,18 @@ python3 -B app.py --example
 启用 3D 预览后，Leg Pins 模式会把 2D 编辑器和 3D 视图并排显示；选中的 pin 在 3D 中高亮，在 3D 中点击 pin 会在编辑器中选中它（同名 pin 连续点击依次切换）。
 
 ![Leg Pins 与 3D 并排](docs/screenshots/flux-leg-pins-3d.png)
+
+### EM 仿真：单次、扫参、优化
+
+**EM simulation** 页用一个开关切换三种模式，每种只显示自己需要的设置：**Single run** 仿真当前版图；**Sweep** 仿真所给取值的每一种组合；**Optimize** 在给定范围内按目标和限制搜索。鼠标停在任一设置上会说明它的作用。
+
+![扫参：左侧给范围，启动按钮上显示仿真次数](docs/screenshots/flux-sweep.png)
+
+![优化：先定目标和限制，再定搜索范围](docs/screenshots/flux-optimize.png)
+
+求解器设置（频点、精度、文件、并行任务、命令行）由三种模式共用，点 **EM settings…** 弹出；按钮旁的一行是当前设置的摘要。
+
+![EM settings 窗口](docs/screenshots/flux-em-settings.png)
 
 ### 指定 pin 的 EMX 指标
 
@@ -153,7 +161,7 @@ python3 -B app.py --example
 python3 -B app.py --example
 ```
 
-显示虚构技术版图，不启动原生工具。修改参数后点击 **Apply Parameters**，再点击 **Generate Layout** 保存几何 JSON。加载真实设计库后，同一按钮创建并读回验证新的 OA cell。不带 `--example` 启动时为空工作区，可点 **Load example**。
+显示虚构技术版图，不启动原生工具。修改参数后点 **Save geometry…** 保存几何 JSON。加载设计库后，该按钮变为 **Generate layout**，创建并读回验证新的 OA cell。不带 `--example` 启动时会查找工作区；找不到时，页面上可选 **Load library…** 或示例工艺。
 
 也可使用保留的环境感知启动器：
 
@@ -183,7 +191,7 @@ SNPFIT_PYTHON=python3 ./snpfit_launcher/launch gui --runtime ./local-runtime
 python3 -B examples/generate_synthetic.py
 ```
 
-查看合成 campaign（理想耦合电感回放，其设计标签指向一个未内置的变压器模型）：打开 **Sweep & Optimization**，点击 **Load Results**，选择 `examples/campaign`。添加图表，设置 X=`inner_diameter`、Y=`Qp`、Grid Y=`inner_width`、Y Hz=`1000000000.0`。数值由保留的理想电路 SNP 重建；几何标签仅作演示，不代表 EM 预测，此回放禁用原生候选操作。
+查看合成 campaign（理想耦合电感回放，其设计标签指向一个未内置的变压器模型）：打开 **EM simulation**，选 **More → Open earlier results…**，再选 `examples/campaign`。两个扫描参数的热图会自动出现；点 **Edit…** 可换指标（Vertical = `Qp`）或频点。数值由保留的理想电路 SNP 重建；几何标签仅作演示，不代表 EM 预测，此回放禁用原生候选操作。
 
 ## 结构包
 
@@ -214,9 +222,9 @@ python3 -B flux_cli.py packs
 
 `examples/generic_technology.json` 完全**虚构**。M1..M9/AP 名称、任意层号、叠层顺序、过孔尺寸及规则不代表任何制造工艺，不可用于制造或真实流片映射。格式见[技术配置说明](docs/TECHNOLOGY.md)。
 
-通过 **Technology JSON** 或 `app.py --technology your-technology.json` 加载用户 JSON。此入口仅支持离线预览/JSON 导出。原生输出仍使用精确关联的 OA 技术、真实层/过孔定义及用户现有库映射；通用示例不能授权原生写入。
+通过 **More → Open technology file…** 或 `app.py --technology your-technology.json` 加载用户 JSON。此入口仅支持离线预览/JSON 导出。原生输出仍使用精确关联的 OA 技术、真实层/过孔定义及用户现有库映射；通用示例不能授权原生写入。
 
-原生工作先按 `examples/flux_config.sh` 配置工作区、库映射及已有工具，再通过 **Show library / cell** 的刷新/加载操作连接。调用版图的上下文可用 `./launch.sh --context context.json` 传入。EMX Settings 支持用户自行指定匹配的 process、layer map、工具、频点和输出目录；仓库不提供工艺叠层或许可配置。
+原生工作时，在工作区 `cds.lib` 旁启动 Flux，或点 **Load library…**；Flux 会读取附着的工艺并查找已安装的工具（见 [docs/PORTABILITY.md](docs/PORTABILITY.md)）。只有找不到时才需要在 `flux_config.sh` 里指定（模板：`examples/flux_config.sh`）。调用版图的上下文可用 `./launch.sh --context context.json` 传入。**EM settings… → Files** 显示识别到的 process、layer map 和程序，也可另选；仓库不提供工艺叠层或许可配置。
 
 SNPFit 原生设置接收工作区、库/cell、现有库路径、Virtuoso、Ocean、Spectre 和可选环境脚本。独立旧 API 可使用 `SNPFIT_ENV_SCRIPT` 或 PATH 中的工具。Flux 通过集成 API 传递选中结果记录的身份与原生环境。执行原生原理图/符号操作前应核对目标；集成覆盖请求会先备份已有视图。
 
@@ -243,7 +251,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 855 项通过、9 项跳过（7 项需要第二个原生账户，2 项记录 v1.3 旧文件迁移的变化）；SNPFit 161 项通过、3 项跳过。
+复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 979 项通过、14 项跳过（多数需要第二个原生账户）；SNPFit 163 项通过、1 项跳过。
 
 ## 限制
 

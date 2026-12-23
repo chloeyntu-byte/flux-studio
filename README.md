@@ -14,8 +14,8 @@ Parametric RF inductor and transformer layouts, EMX campaigns, and equivalent-ci
 - Load further structures — transformers, single-ended or tapped inductors, baluns, your own variants — as [structure packs](docs/STRUCTURE_PACKS.md). Pack models get the same parameter panel, rule checks, native generation, EMX, optimization and SNPFit hand-off as the built-in inductor.
 - Place your own pins along the terminal leads with the **Leg Pin manager**, and point every EMX objective or constraint at the pins it should be measured between.
 - Look at the applied layout in **3D** next to the 2D editor (optional, through [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)).
-- Read user technology JSON for offline geometry, or discover the technology attached to a user-owned OA design library for native layout generation; bind one workspace library from its `cds.lib` (dialog or `TFGEN_LIBRARY`) and lock the session to its technology.
-- Configure EMX, sweep typed parameters, optimize multiple objectives, inspect candidate tables, heatmaps, surfaces and retained SNP results.
+- Find the environment by itself: the workspace `cds.lib`, the technology attached to your design library, the Virtuoso, Spectre and EMX installations, the license file and the EMX process file. Without Cadence, a [technology file](docs/TECHNOLOGY.md) gives the metals and rules for offline geometry.
+- Run one simulation, sweep parameters or optimize for several goals on one **EM simulation** page, with EMX or your own command-line solver, on this machine or through your scheduler; inspect result tables, heatmaps, surfaces and retained SNP files.
 - Drive Flux without the GUI: `flux_api` / `flux_cli.py` catalog, check, generate, leg-gap range, offline sketch and form rules for external UIs; Passive_TOP assembly of several magnetics in one cell with one multi-port EMX; real-metal connectivity (`magconn`) and passivity / causality checks of N-port results (`nport_checks`).
 - Take designs from another tool: `app.py --design FILE` loads a design file or a `ds.flux_handoff.v1` package; `flux_api.design_digest` gives both sides the same geometry identity, and every EMX candidate records the hand-off with the digest of the design it actually generated. Running Flux on another machine or as root: [docs/PORTABILITY.md](docs/PORTABILITY.md).
 - Open selected results in the bundled **SNPFit Studio**, or launch it independently to fit explicit RLC(K) circuits to Touchstone data; export numerical results and SPICE models.
@@ -36,7 +36,7 @@ The open-source edition contains **one** built-in structure: the symmetric **dif
 
 ### Layout preview and shielding
 
-Every parameter edit is validated by the same geometry core that writes the final layout. **Apply Parameters** redraws the preview, lists rule warnings and keeps the view in sync with the stored design.
+Every parameter edit is validated by the same geometry core that writes the final layout. The preview follows while you type (**Live preview**); the line below it says whether the layout is valid, and **Show** lists the rule warnings.
 
 ![Parameters change, the geometry follows](docs/screenshots/flux-param-morph.gif)
 
@@ -55,10 +55,6 @@ The 2D/3D selector on the preview toolbar switches between the 2D editor, **3D S
 ![3D view rotating](docs/screenshots/flux-3d-rotate.gif)
 
 ![3D Metal view](docs/screenshots/flux-3d-metal.png)
-
-![Stacked transformer in 3D Metal — structure pack, not included](docs/screenshots/flux-pack-stacked-3d.png)
-
-*Stacked transformer in 3D Metal. This structure is a **structure pack** and is not part of the repository.*
 
 **3D needs Layout 3D Viewer.** The preview uses the embedding interface of [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer): Flux imports its `native/embed.py` module, whose contract is described in that repository's [docs/EMBEDDING.md](https://github.com/chloeyntu-byte/layout-3d-viewer/blob/main/docs/EMBEDDING.md). Use the latest version of Layout 3D Viewer.
 
@@ -80,7 +76,7 @@ python3 -B app.py --example
 
 ### Leg Pin manager
 
-**Leg Pins** on the preview toolbar turns the Layout page into a pin editor for the terminal leads ("legs"). Everything except the legs is dimmed and pins are drawn in one bright colour; the left panel lists every leg with its pins, their distance from the free end and their length.
+**Leg pins** on the preview toolbar turns the Layout page into a pin editor for the terminal leads ("legs"). Everything except the legs is dimmed and pins are drawn in one bright colour; the left panel lists every leg with its pins, their distance from the free end and their length.
 
 ![Leg Pin manager with several renamed pins](docs/screenshots/flux-leg-pins.png)
 
@@ -99,6 +95,18 @@ python3 -B app.py --example
 With the 3D preview enabled, Leg Pins puts the 2D editor and the 3D view side by side; the selected pin is marked in 3D, and clicking a pin in 3D selects it in the editor (repeated clicks step through pins that share a name).
 
 ![Leg Pins next to the 3D view](docs/screenshots/flux-leg-pins-3d.png)
+
+### EM simulation: single run, sweep, optimize
+
+The **EM simulation** page has one switch with three modes, and each shows only what it needs: **Single run** simulates the drawn layout, **Sweep** simulates every combination of the values you give, **Optimize** searches ranges for your goals and limits. Hover over any setting to read what it does.
+
+![Sweep: ranges on the left, the number of runs on the start button](docs/screenshots/flux-sweep.png)
+
+![Optimize: goals and limits first, then the search ranges](docs/screenshots/flux-optimize.png)
+
+Solver settings (frequencies, accuracy, files, parallel jobs, command line) are shared by the three modes and open from **EM settings…**; the line beside the button sums them up.
+
+![EM settings](docs/screenshots/flux-em-settings.png)
 
 ### EMX metrics on chosen pins
 
@@ -153,7 +161,7 @@ From the repository root, using your existing interpreter:
 python3 -B app.py --example
 ```
 
-The fictional layout appears without starting native tools. Edit parameters, click **Apply Parameters**, then **Generate Layout** to save geometry JSON. With a native design library loaded, Generate Layout creates and verifies a new OA cell instead. Starting without `--example` shows an empty workspace with **Load example**.
+The fictional layout appears without starting native tools. Edit parameters, then **Save geometry…** to save the geometry JSON. With a design library loaded the button is **Generate layout**, which creates and verifies a new OA cell. Starting without `--example` looks for your workspace; when there is none, the page offers **Load library…** and the example technology.
 
 The existing environment-aware launcher is also available:
 
@@ -183,7 +191,7 @@ SNPFIT_PYTHON=python3 ./snpfit_launcher/launch gui --runtime ./local-runtime
 python3 -B examples/generate_synthetic.py
 ```
 
-To inspect the synthetic campaign (an ideal coupled-inductor replay; its design labels refer to a transformer model that is not built in), open **Sweep & Optimization**, click **Load Results** and select `examples/campaign`. Add a chart with X=`inner_diameter`, Y=`Qp`, Grid Y=`inner_width`, and Y Hz=`1000000000.0`. Values are reconstructed from the retained ideal-circuit SNPs. Geometry labels are illustrative, not EM predictions, and native candidate actions are disabled for this replay.
+To inspect the synthetic campaign (an ideal coupled-inductor replay; its design labels refer to a transformer model that is not built in), open **EM simulation**, choose **More → Open earlier results…** and select `examples/campaign`. A heatmap of the two swept parameters appears; **Edit…** changes the metric (Vertical = `Qp`) or the frequency. Values are reconstructed from the retained ideal-circuit SNPs. Geometry labels are illustrative, not EM predictions, and native candidate actions are disabled for this replay.
 
 ## Structure packs
 
@@ -214,9 +222,9 @@ A runnable example lives in [`examples/packs/`](examples/packs/example_tapped_in
 
 `examples/generic_technology.json` is **fictional**. Its M1..M9/AP names, arbitrary layer numbers, stack order, via dimensions and rules do not represent any manufacturing process. Do not use it for fabrication or native stream mapping. See [technology configuration](docs/TECHNOLOGY.md) for the schema.
 
-Load your JSON with **Technology JSON** or `app.py --technology your-technology.json`. These profiles support offline preview/JSON export only. Native output continues to use the exact attached OA technology, its real layer/via definitions and your existing library mapping; a generic profile cannot authorize native writes.
+Load your JSON with **More → Open technology file…** or `app.py --technology your-technology.json`. These profiles support offline preview/JSON export only. Native output continues to use the exact attached OA technology, its real layer/via definitions and your existing library mapping; a generic profile cannot authorize native writes.
 
-For native work, configure your workspace, library mapping and existing executables using the fields in `examples/flux_config.sh`, then use **Show library / cell** and its refresh/load actions. An invoking layout context can be passed with `./launch.sh --context context.json`. EMX Settings lets you specify your own matching process file, layer map, executable, frequency grid and output directory. Flux never supplies a process stack or license configuration.
+For native work, start Flux beside your workspace `cds.lib` or choose **Load library…**; Flux reads the attached technology and looks for the installed tools (see [docs/PORTABILITY.md](docs/PORTABILITY.md)). Only if something is not found, set it in `flux_config.sh` (template: `examples/flux_config.sh`). An invoking layout context can be passed with `./launch.sh --context context.json`. **EM settings… → Files** shows the process file, layer map and executable that were found and lets you choose others. Flux never supplies a process stack or license configuration.
 
 SNPFit's native settings accept workspace, library/cell, existing library path, Virtuoso, Ocean, Spectre and an optional environment script. The standalone legacy API can use `SNPFIT_ENV_SCRIPT` or executables already on PATH. Flux forwards its selected result's recorded identity and native environment through the integration API. Native schematic/symbol operations require review of the selected target; integrated overwrite requests back up existing views first.
 
@@ -243,7 +251,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md). Current counts: Flux 855 passed, 9 skipped (7 need a second native account, 2 document the v1.3 legacy-file change); SNPFit 161 passed, 3 skipped.
+Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md). Current counts: Flux 979 passed, 14 skipped (mostly cases that need a second native account); SNPFit 163 passed, 1 skipped.
 
 ## Limitations
 

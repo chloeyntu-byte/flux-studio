@@ -1,7 +1,7 @@
 """Read campaign display metrics from the retained Touchstone artifact."""
 import copy
-import hashlib
 import json
+from _vendor.vco_shared import edautil
 from pathlib import Path
 
 
@@ -20,11 +20,7 @@ def hydrate_row(row, metric_specs=None):
                 job = json.load(stream)
             network = dict(ports=job['ports'], frequencies_hz=job['frequencies_hz'], snp_sha256=network.get('snp_sha256'))
         before = path.stat()
-        hasher = hashlib.sha256()
-        with path.open('rb') as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b''):
-                hasher.update(block)
-        digest = hasher.hexdigest()
+        digest = edautil.sha256_file(path)
         expected = network.get('snp_sha256')
         if expected and digest.lower() != str(expected).lower():
             raise ValueError('SNP SHA-256 differs from the campaign record')
@@ -57,8 +53,8 @@ def _structure_axis(design):
 
 
 def _migrate_structure_axis(design, config, fields, rows, axis_rule):
-    """A former campaign swept ``structure`` (e.g. layout / layout_v2 of the implicit 1:1): the axis becomes the
-    option its pack names (e.g. ``crossing_style`` direct / cross), as the migrated designs of its rows.  Returns
+    """A former campaign swept ``structure`` (a routing variant): the axis becomes the option its structure pack
+    names, as the migrated designs of its rows.  Returns
     whether it was renamed."""
     if axis_rule is None:
         return False
@@ -108,7 +104,8 @@ def load_campaign(directory, current_source=None):
     config = copy.deepcopy(config)
     axis_rule = _structure_axis(design)
     renamed = _migrate_structure_axis(design, config, fields, rows, axis_rule)
-    source = dict(identity=copy.deepcopy(identity), design=migrated, fields=fields, offline=bool(meta.get('synthetic_example')))
+    source = dict(identity=copy.deepcopy(identity), design=migrated, fields=fields,
+                  offline=bool(meta.get('synthetic_example')))   # no library behind these results
     current_source = current_source if isinstance(current_source, dict) else {}
     current_id = current_source.get('identity') or {}
     keys = ('workspace', 'cds_lib', 'library', 'technology', 'library_path')
@@ -122,6 +119,7 @@ def load_campaign(directory, current_source=None):
         source['definition'] = copy.deepcopy(current_source.get('definition') or {})
     result = copy.deepcopy(rows)
     for row in result:
+        # a campaign that ships with its SNP files names them relative to its own folder
         if row.get('snp_path') and not Path(row['snp_path']).is_absolute():
             row['snp_path'] = str((directory / row['snp_path']).resolve())
         if renamed and isinstance(row.get('values'), dict) and 'structure' in row['values']:

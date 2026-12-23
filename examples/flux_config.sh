@@ -49,13 +49,13 @@ export FLUX_VL3D_ROOT="${FLUX_VL3D_ROOT:-}"
 export FLUX_VL3D_PYTHONPATH="${FLUX_VL3D_PYTHONPATH:-}"
 
 # Optional parametric-model fitter (a separate tool) used by "Fit parametric model" on the
-# Sweep & Optimization page; started as: $FMP_APP <campaign_dir> --from-flux [--process ...].
+# EM simulation page (More); started as: $FMP_APP <campaign_dir> --from-flux [--process ...].
 # Default: fmp-app on PATH. The button is disabled
 # when the path is missing or not executable.
 # export FMP_APP="/path/to/fmp-app"
 
-# Optional external EM solver and server submission (EM solver page: Solver = External solver,
-# Run = Submit to server).  Flux ships no values here; fill in your own.  See docs/FLUX_API.md, section 13.
+# Optional external EM solver and server submission (EM settings: Solver = External solver,
+# Jobs = Submit to server).  Flux ships no values here; fill in your own.  See docs/FLUX_API.md, section 13.
 # FLUX_EXTERNAL_SOLVER: the solver executable ({exe}); else a name or path written in the command template.
 # export FLUX_EXTERNAL_SOLVER="/path/to/your_em_solver"
 # The command template; placeholders such as {exe} {gds} {top} {tech} {ports} {include} {freqs} {corners}

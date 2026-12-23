@@ -20,6 +20,11 @@ component it belongs to.  The report names the engine (``method``) and the GDS r
 import math
 import struct
 from pathlib import Path
+try:
+    from _vendor.vco_shared import vcoif
+except ImportError:          # edition without that package: the same rules
+    import interface_hash as vcoif
+
 
 EPS = 1e-9          # tolerance on coordinates (the engines work on integer nm, see SCALE)
 SCALE = 1000        # um -> nm: every engine works on the integer database grid (exact for 0/45/90 degree edges)
@@ -437,22 +442,10 @@ def expectation(geometry):
 
 
 def normalize_shared(groups):
-    """The one structural check and canonical form of a shared-ground declaration, used by the assembly,
-    the interface write-back and the interface EM status check: a list of lists of non-empty strings; each group deduplicated, sorted, at
-    least two distinct names; groups sorted and deduplicated.  Anything else raises ValueError."""
-    if groups is None:
-        return []
-    if not isinstance(groups, list):
-        raise ValueError('shared ground conductors must be a list of net-name lists')
-    out = set()
-    for group in groups:
-        if not isinstance(group, list) or not all(isinstance(n, str) and n for n in group):
-            raise ValueError('shared ground conductor group %r must be a list of net names' % (group,))
-        names = tuple(sorted(set(group)))
-        if len(names) < 2:
-            raise ValueError('shared ground conductor group %r needs at least two distinct nets' % (group,))
-        out.add(names)
-    return [list(g) for g in sorted(out)]
+    """The one structural check and canonical form of a shared-ground declaration, used by the assembly, the interface
+    write-back and the EM status check (vcoif.normalize_shared): a list of lists of non-empty strings; deduplicated,
+    sorted, at least two distinct names; anything else raises ValueError."""
+    return vcoif.normalize_shared(groups)
 
 
 def validate_shared(groups, geometry):

@@ -32,21 +32,60 @@ class Base(unittest.TestCase):
 
 
 class ParseCdsLib(Base):
+    """``parse_cds_lib`` is ``edautil.cdslib.read`` with its default semantics, which are what Virtuoso IC 6.1.8 does:
+    (1) a relative path in a symlinked cds.lib is relative to the directory of the link, not of its target;
+    (2) a word that starts with ``--`` is a comment wherever it stands, ``--lib`` is not a path;
+    (3) a single quote is an ordinary character, only double quotes group."""
+
     def test_quotes_relative_paths_and_define_order(self):
         self.lib('ws/DesignA')
-        cds = self.write('ws/cds.lib', 'DEFINE "DesignA" "DesignA"\nDEFINE \'My Lib\' \'with space/lib\'\nDEFINE DesignA other/A2\n')
+        cds = self.write('ws/cds.lib', 'DEFINE "DesignA" "DesignA"\nDEFINE "My Lib" "with space/lib"\nDEFINE DesignA other/A2\n')
         libs, warnings = wl.parse_cds_lib(cds)
         self.assertEqual(list(libs), ['DesignA', 'My Lib'])
         self.assertEqual(libs['DesignA'], self.base / 'ws/other/A2')       # a later DEFINE wins
         self.assertEqual(libs['My Lib'], self.base / 'ws/with space/lib')
-        self.assertEqual(warnings, [])
+        # Virtuoso warns about the redefinition and about directories that do not exist; nothing else
+        self.assertTrue(all('redefines' in w or 'does not exist' in w for w in warnings), warnings)
+        self.assertTrue(any('redefines' in w for w in warnings))
+
+    def test_single_quotes_are_ordinary_characters(self):
+        # Virtuoso IC618: 'x' is a path with the quote characters, not a quoted word
+        cds = self.write('ws/cds.lib', "DEFINE Sq './sq'\n")
+        libs, _ = wl.parse_cds_lib(cds)
+        self.assertEqual(libs['Sq'], self.base / "ws/'./sq'")
+
+    def test_unreadable_or_missing_include_only_warns(self):
+        # a PDK mapping the user cannot read must not block choosing a library
+        self.write('ws/bad.lib', 'DEFINE Hidden hidden\n')
+        cds = self.write('ws/cds.lib', 'DEFINE Own own\nINCLUDE bad.lib\nINCLUDE nope.lib\nDEFINE After after\n')
+        real = open
+        bad = str(self.base / 'ws/bad.lib')
+
+        def deny(path, *args, **kwargs):
+            if os.path.realpath(str(path)) == os.path.realpath(bad):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return real(path, *args, **kwargs)
+        with patch('builtins.open', deny):            # root reads 0000 files, so the denial is injected at open()
+            libs, warnings = wl.parse_cds_lib(cds)
+            choices, choice_warnings = wl.library_choices(cds)
+        self.assertEqual([c['name'] for c in choices], ['Own', 'After'])
+        self.assertTrue(choice_warnings)
+        self.assertEqual(list(libs), ['Own', 'After'])
+        self.assertTrue(any('bad.lib' in w and 'cannot be read' in w for w in warnings), warnings)
+        self.assertTrue(any('nope.lib' in w for w in warnings), warnings)
+        # the same with a real 0000 file (not for root)
+        if os.geteuid() != 0:
+            (self.base / 'ws/bad.lib').chmod(0)
+            libs, warnings = wl.parse_cds_lib(cds)
+            self.assertEqual(list(libs), ['Own', 'After'])
+            self.assertTrue(any('bad.lib' in w for w in warnings))
 
     def test_include_and_softinclude_resolve_against_the_including_file(self):
         self.write('shared/inc/base.lib', 'DEFINE Shared ../libs/Shared\nINCLUDE nested.lib\n')
         self.write('shared/inc/nested.lib', 'DEFINE Nested nestedlib\n')
         cds = self.write('ws/cds.lib', 'INCLUDE ../shared/inc/base.lib\nSOFTINCLUDE missing.lib\nSOFTINCLUDE "../shared/inc/nested.lib"\nDEFINE Own own\n')
         libs, _ = wl.parse_cds_lib(cds)
-        self.assertEqual(libs['Shared'], self.base / 'shared/inc/../libs/Shared')
+        self.assertEqual(libs['Shared'], self.base / 'shared/libs/Shared')       # sub/../x is reported as x (normpath)
         self.assertEqual(libs['Nested'], self.base / 'shared/inc/nestedlib')
         self.assertEqual(libs['Own'], self.base / 'ws/own')
 
@@ -79,30 +118,33 @@ class ParseCdsLib(Base):
                          'DEFINE B --lib -- trailing\nDEFINE C lib#1 # x\nDEFINE D "quoted # path" # y\n'
                          'DEFINE E a--b\nUNDEFINE Nope --\n')
         libs, warnings = wl.parse_cds_lib(cds)
-        self.assertEqual(libs['A'], self.base / 'ws/./#models')
-        self.assertEqual(libs['B'], self.base / 'ws/--lib')
+        self.assertEqual(libs['A'], self.base / 'ws/#models')
+        self.assertNotIn('B', libs)                    # IC618: a word that starts with -- is a comment, so B is incomplete
         self.assertEqual(libs['C'], self.base / 'ws/lib#1')
         self.assertEqual(libs['D'], self.base / 'ws/quoted # path')
         self.assertEqual(libs['E'], self.base / 'ws/a--b')
-        self.assertEqual(warnings, [])
-        self.assertEqual(wl.strip_cds_comment('DEFINE A x # c').rstrip(), 'DEFINE A x')
+        self.assertTrue(all('does not exist' in w or 'incomplete' in w for w in warnings), warnings)
 
-    def test_symlinked_cds_lib_uses_the_target_directory(self):
+    def test_symlinked_cds_lib_uses_the_directory_of_the_link(self):
+        # IC618: relative paths are relative to the directory of the link, not of the
+        # real file; an INCLUDEd file's own lines are relative to that file's directory
         self.write('real/cds.lib', 'DEFINE Linked mylib\nINCLUDE side.lib\n')
         self.write('real/side.lib', 'DEFINE Side sidelib\n')
+        self.write('ws/side.lib', 'DEFINE Near nearlib\n')
         link = self.base / 'ws' / 'cds.lib'
-        link.parent.mkdir()
+        link.parent.mkdir(exist_ok=True)
         link.symlink_to(self.base / 'real/cds.lib')
         libs, _ = wl.parse_cds_lib(link)
-        self.assertEqual(libs['Linked'], self.base / 'real/mylib')
-        self.assertEqual(libs['Side'], self.base / 'real/sidelib')
+        self.assertEqual(libs['Linked'], self.base / 'ws/mylib')
+        self.assertEqual(libs['Near'], self.base / 'ws/nearlib')       # INCLUDE side.lib found beside the link
+        self.assertNotIn('Side', libs)
 
     def test_environment_variables_unknown_and_incomplete_lines_warn(self):
         with patch.dict(os.environ, {'FLUX_T_ROOT': str(self.base / 'x')}):
             cds = self.write('ws/cds.lib', 'DEFINE V $FLUX_T_ROOT/v\nDEFINE W ${FLUX_T_ROOT}/w\nASSIGN V y\nBOGUS 1 2\nDEFINE Short\nDEFINE "open x\n')
             libs, warnings = wl.parse_cds_lib(cds)
         self.assertEqual((libs['V'], libs['W']), (self.base / 'x/v', self.base / 'x/w'))
-        self.assertEqual(len(warnings), 3)
+        self.assertEqual(len([w for w in warnings if 'does not exist' not in w]), 3)     # unknown, incomplete, unparsable
 
     def test_resolve_selection_file_folder_and_parent(self):
         cds = self.write('ws/cds.lib', 'DEFINE A a\n')
@@ -161,7 +203,7 @@ class Describe(unittest.TestCase):
         self.assertEqual(wl.metal_groups([]), 'none')
 
     def test_conflict_warnings(self):
-        found = wl.conflict_warnings({'body': 'M12', 'pgs': 'M1', 'zz': 'X'}, {'body': 'M9', 'pgs': 'M1'}, {'body', 'pgs'}, 'generic_a', 'Lib')
+        found = wl.conflict_warnings({'body': 'M12', 'pgs': 'M1', 'zz': 'X'}, {'body': 'M9', 'pgs': 'M1'}, {'body', 'pgs'}, 'fab65', 'Lib')
         self.assertEqual([(w['role'], w['given'], w['used']) for w in found], [('body', 'M12', 'M9')])
         self.assertIn('M12', found[0]['message'])
         self.assertIn('M9', found[0]['message'])
@@ -211,7 +253,8 @@ class LibraryDialog(Base):
         found = patch.object(wl, 'discover_mapping', return_value=None)
         found.start()
         self.addCleanup(found.stop)
-        env = patch.dict(os.environ, {}, clear=False)
+        # nor the workspaces of this account and its open editors
+        env = patch.dict(os.environ, {'FLUX_SITE_SEARCH': 'no', 'XDG_CONFIG_HOME': str(self.base / 'config')}, clear=False)
         env.start()
         self.addCleanup(env.stop)
         for key in ('TFGEN_LIBRARY', 'TFGEN_WORKSPACE', 'TFGEN_CDS_LIB'):
@@ -285,7 +328,7 @@ class LibraryDialog(Base):
         state = ui.library_dialog
         state['advanced_open'].set(True)
         state['name'].set('DesignA')
-        state['workspace'].set(str(self.base / 'ws'))
+        state['typed_workspace'].set(str(self.base / 'ws'))
         state['mapping'].set('')
         calls = []
         with patch.object(ui, 'submit', side_effect=lambda *a: calls.append(a)):
@@ -352,6 +395,7 @@ class LibraryDialog(Base):
         layers = [layer for layer in tech['layers'] if layer['name'] not in ('M9', 'AP')]      # a smaller stack
         entry = _entry('DesignA', self.base / 'ws', self.cds, layers=layers)
         ui.bound_request = ('DesignA', str(self.base / 'ws'), str(self.cds))
+        ui.live_preview.set(False)                                    # the fixture library cannot be drawn
         ui._result(0, 'library', ui.revision, True, entry)
         self.pump()
         handoff = dict(schema='ds.flux_handoff.v1', ds_handoff={'id': 'conflict'},
@@ -372,6 +416,7 @@ class LibraryDialog(Base):
         self.assertIn(('library_conflict_workspace', None), warnings)
         self.assertEqual(report['coerced']['layers.body'][0], 'M9')                           # existing field still there
         self.assertIn('Warning: Layer role body', ui.status.get())
+        self.assertEqual(ui.kept_status, ui.status.get())             # still shown after the automatic check
         shown = [ui.error_tree.item(i, 'values')[1] for i in ui.error_tree.get_children()]
         self.assertTrue(any('Layer role body' in text for text in shown))
 

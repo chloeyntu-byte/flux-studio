@@ -16,6 +16,7 @@ def documented_variables():
     return sorted(set(re.findall(r'`(TFGEN_[A-Z_]+)`', section)))
 
 
+@unittest.skipUnless((ROOT / 'docs' / 'PORTABILITY.md').is_file(), 'this edition has no docs/PORTABILITY.md')
 class ConfigWhitelistTests(unittest.TestCase):
     def load(self, config_text, names):
         with tempfile.TemporaryDirectory(prefix='flux_config_') as tmp:

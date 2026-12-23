@@ -1220,8 +1220,6 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
     return errors, components
 
 
-
-
 def _pgs_fillet_rise(rule, grid):
     """Grid steps of the 45-degree PGS arm/spine fillet, and whether its rule is verified.
 

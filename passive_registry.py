@@ -1,4 +1,4 @@
-"""Passive class registry (hierarchy contract section 27, draft): inductor / transformer classes over Flux structures.
+"""Passive class registry (draft): inductor / transformer classes over Flux structures.
 
 Every Flux structure is registered in one of two classes.  A class fixes the standard ports (inductor: P, N, [CT];
 transformer: P1, P2, S1, S2, [PCT], [SCT]) and the target names; a structure maps the standard ports to its own Flux
@@ -13,10 +13,12 @@ The registry is derived from ``flux_api.catalog()`` (parameters, pin roles) and 
     reg.structures('inductor')                     # ['differential_inductor', 'octagonal_inductor']
     reg.port_pin('octagonal_inductor', 'P')        # 'L1'
     reg.space('transformer')                       # optimizer space: structure categorical + conditional subspaces
-    reg.switch(magnet, 'stacked_transformer', technology=tech)   # same ports, targets, constraints; new geometry
+    reg.switch(magnet, 'octagonal_inductor', technology=tech)    # same ports, targets, constraints; new geometry
 """
 import copy
 import math
+
+import structure_rules
 
 REGISTRY_SCHEMA = 'flux.passive.registry.v1'
 SPACE_SCHEMA = 'flux.passive.space.v1'
@@ -29,7 +31,7 @@ CLASSES = {
         roles={'P': ('inductor', 'positive'), 'N': ('inductor', 'negative'), 'CT': ('inductor', 'center_tap')},
         windings={'inductor': ['P', 'N', 'CT']},
         targets=['L', 'f0', 'Q_min', 'srf_min', 'area'],
-        # design_l_nh role keys (contract section 21) per class
+        # design_l_nh role keys per class
         design_l_roles=['inductor'],
         description='two main ports P / N, optional centre tap CT'),
     'transformer': dict(
@@ -54,7 +56,7 @@ GROUND = {'GND': dict(pins=['GND_PGS', 'GND_RING'], optional=True, winding_role=
                                   'separate conductors joined in the parent (or by pgs_connect_ring)')}
 for _cls in CLASSES.values():
     _cls['ground'] = ['GND']
-# Targets (contract section 27.3): name -> unit / meaning.  Only data: Flux never derives geometry from them here.
+# Targets: name -> unit / meaning.  Only data: Flux never derives geometry from them here.
 TARGETS = {
     'L': ('nH', 'differential inductance P-N at f0 (open CT), coil + legs'),
     'L1': ('nH', 'primary inductance P1-P2 at f0, coil + legs'),
@@ -97,19 +99,9 @@ _INDUCTOR_CANDIDATES = [{}, {'spacing': ['scale', 'spacing', 0.6]},
                         {'width': ['scale', 'width', 0.8], 'spacing': ['scale', 'spacing', 0.6]},
                         {'width': ['scale', 'width', 0.6], 'spacing': ['scale', 'spacing', 0.6]}]
 
-# Structure packs add their entries with register_structure_data (passive classes work with any subset).
-STRUCTURE_DATA = {
-    'differential_inductor': dict(
-        symbol_shape='inductor_symmetric',
-        model_pack=dict(id=None, status='fmp_unavailable', covers=''),     # the model fitter is not part of this edition
-        aliases=_INDUCTOR_ALIASES,
-        variables={'turns': 'integer', 'inner_diameter': 'continuous', 'width': 'grid', 'spacing': 'grid'},
-        leg_fields=['terminal_gap', 'leg_length'],
-        size=dict(kind='spiral', turns='turns', width='width', spacing='spacing'),
-        port_layouts=[dict(id='same_side', ports={'P': ['bottom', -1], 'N': ['bottom', 1]}, when=[], set={})],
-        layer_sets=[{'body': -2, 'crossing': -3, 'tap': -4}],
-        switch_candidates=_INDUCTOR_CANDIDATES),
-}
+# Registry data of each structure, registered by its structure pack (builtin_packs/, structure_packs.py) with
+# register_structure_data; the first read loads the packs.
+STRUCTURE_DATA = structure_rules.LazyDict()
 # Parameters never carried across a switch (they belong to the drawing style of one structure); structure packs add
 # the style fields of their structures.
 STYLE_FIELDS = ('leg_quantization',)
@@ -467,14 +459,10 @@ def extent_estimate(structure, params):
     b = builds(structure, params)
     if size['kind'] == 'spiral':
         return d / 2 + b['inductor']
-    get = lambda key: float(_parameter_value(params, size[key], defaults))   # noqa: E731
-    if size['kind'] == 'interleaved':
-        n = int(get('primary_turns')) + int(get('secondary_turns'))
-        return d / 2 + int(get('primary_turns')) * get('primary_width') + int(get('secondary_turns')) * get('secondary_width') + \
-            (n - 1) * get('coupling_gap')
-    if size['kind'] == 'stacked':
-        return d / 2 + max(b['primary'], get('offset') + b['secondary'])
-    raise ValueError('Unknown size model %r.' % size['kind'])
+    rule = structure_rules.hook(structure, 'size_extent')   # other size kinds come with their structure pack
+    if rule is None:
+        raise ValueError('Unknown size model %r.' % size['kind'])
+    return rule(size, d, b, lambda key: float(_parameter_value(params, size[key], defaults)))
 
 
 def mean_diameter(structure, params, extent=None):
@@ -583,7 +571,7 @@ def space(cls, prior=None, layout=None):
 def magnet_design(magnet):
     """The Flux design of an interface magnet: ``design`` (former form) or built from class / structure / params.
 
-    New form (contract section 27): ``structure`` + ``params`` (+ ``layers``, ``pgs``, ``ring``) -> design; when
+    New form: ``structure`` + ``params`` (+ ``layers``, ``pgs``, ``ring``) -> design; when
     ``design`` is also present it must describe the same structure (``magnet_design_mismatch`` otherwise) and the
     derived design wins only when ``params`` is given.
     """
@@ -751,7 +739,7 @@ SWITCH_MODES = ('footprint', 'mean_diameter', 'exact')
 
 def switch(magnet, new_structure, technology=None, mode='footprint', iface=None, memory=True, overrides=None,
            max_candidates=None, max_extent=None, tap_reach=None, leg_targets=None, layout=None):
-    """Move one magnet to another structure of the same class (contract section 27.4).
+    """Move one magnet to another structure of the same class.
 
     Kept: name, role, origin, class, ports (standard), port_map (translated pin by pin through the standard
     ports), targets, design_l_nh, pgs / ring parameters, leg fields (terminal gaps, leg length) and the shared
@@ -972,7 +960,7 @@ def switch(magnet, new_structure, technology=None, mode='footprint', iface=None,
                 candidates.append((layout, move, p, layers, 'mapped'))
     chosen = fallback = None
     terminal_match = {}
-    # every candidate by default (layouts x layer sets x switch candidates: e.g. 28 for stacked same side), the
+    # every candidate by default (layouts x layer sets x switch candidates), the
     # first that draws wins; ``max_candidates`` caps the list (a truncation is reported)
     if max_candidates is not None and len(candidates) > int(max_candidates):
         out['warnings'].append(dict(code='switch_candidates_truncated', message='%d of %d switch candidates tried '
@@ -1111,7 +1099,7 @@ _LOCAL_AXES = {'top': (1, 1), 'bottom': (1, -1), 'right': (0, 1), 'left': (0, -1
 
 
 def locate_taps(magnet, iface, technology, reach=TAP_REACH_UM):
-    """Contract 27.9 item 2: the routed TAP leads of ``magnet`` end at the TAP landings Active planned.
+    """The routed TAP leads of ``magnet`` end at the TAP landings Active planned.
 
     Per used TAP port whose lead leaves the coil (access top / bottom / left / right): the Active connection point
     of that port, taken into the magnet frame, must lie on the lead's axis (within half the lead width) and at most
@@ -1119,7 +1107,7 @@ def locate_taps(magnet, iface, technology, reach=TAP_REACH_UM):
     centre on it.  Otherwise the lead keeps its own end -- never the legs' end that a leg-length fit would drag it
     to -- and the landing is left to ``active_requests``.  Returns (parameter updates, records)."""
     import flux_api
-    import flux_interface
+    import interface_v1
     import passive_top
     structure = magnet_structure(magnet)
     design = magnet_design(magnet)
@@ -1135,7 +1123,7 @@ def locate_taps(magnet, iface, technology, reach=TAP_REACH_UM):
         return {}, []
     pins_now = {q['name']: q for q in now['pins']}
     pins_own = {q['name']: q for q in base['pins']}
-    frame = flux_interface._frame(iface)
+    frame = interface_v1._frame(iface)
     place = passive_top.Transform(magnet.get('origin', [0, 0]), magnet.get('orientation', 'R0'))
     table = port_table(structure)
     taps = {item['pin']: std for std, item in table.items() if item['terminal'] == 'center_tap'}
@@ -1355,8 +1343,7 @@ def pitch_fields(structure, params):
     names = list(STRUCTURE_DATA[structure]['leg_fields'])
     # fields some layouts set their leg gaps through (registry data ``pitch_fields`` of a pack structure)
     names += [k for k in STRUCTURE_DATA.get(structure, {}).get('pitch_fields', ()) if k not in names]
-    # the fields the port layout fits (same-side: each winding's leg gap, the pair gap) set its terminals even while
-    # unset (blank = straight from the slot): always offered
+    # the fields the port layout fits set its terminals even while unset: always offered
     layout = layout_of(structure, params) if structure in STRUCTURE_DATA else None
     fitted = set((layout or {}).get('fit') or ())
     out = []
@@ -1445,7 +1432,7 @@ def _fit_legs(structure, p, layers, old_structure, old_params, move, technology,
 
 def _check_in_interface(out, iface, old_magnet, new_magnet, technology):
     """Assemble the switched magnet in the interface (legs re-rooted to the new coil); TAP landings to move."""
-    import flux_interface
+    import interface_v1
     import passive_generic
     trial = copy.deepcopy(iface)
     magnets = trial.setdefault('passive', {}).setdefault('magnets', [])
@@ -1462,7 +1449,7 @@ def _check_in_interface(out, iface, old_magnet, new_magnet, technology):
         coil = passive_generic.interface_pins(new_magnet, technology)
         table = port_table(new_magnet['structure'])
         taps = {item['pin']: std for std, item in table.items() if item['terminal'] == 'center_tap'}
-        frame = flux_interface._frame(iface)
+        frame = interface_v1._frame(iface)
         import passive_top
         place = passive_top.Transform(new_magnet.get('origin', [0, 0]), new_magnet.get('orientation', 'R0'))
         for point in (iface.get('active') or {}).get('connection_points') or []:
@@ -1486,16 +1473,9 @@ def _check_in_interface(out, iface, old_magnet, new_magnet, technology):
 
 
 def register_structure_data(structure, data):
-    """Registry data of a structure-pack model (same keys as the STRUCTURE_DATA entries)."""
-    STRUCTURE_DATA[structure] = data
+    """Registry data of a structure-pack model (the keys documented above STRUCTURE_DATA)."""
+    dict.__setitem__(STRUCTURE_DATA, structure, data)
 
 
 def unregister_structure_data(structure):
-    if structure != 'differential_inductor':
-        STRUCTURE_DATA.pop(structure, None)
-
-
-# Tables structure packs extend: their first read loads the packs (structure_rules.LazyDict / LazyList), so a
-# caller that reads them before the model list gets the same content as later.
-import structure_rules as _structure_rules  # noqa: E402
-STRUCTURE_DATA = _structure_rules.LazyDict(STRUCTURE_DATA)
+    dict.pop(STRUCTURE_DATA, structure, None)

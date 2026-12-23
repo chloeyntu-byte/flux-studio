@@ -18,8 +18,8 @@ from Virtuoso. You do not need to export runtime paths or prepare a configuratio
 
    The relative load line assumes Virtuoso's working directory is that workspace and the folder is named
    `flux-studio`; otherwise load the actual absolute `cadence/flux_layout_menu.il` path.
-4. Open a layout window and choose **Flux Studio → Open RF Layout Generator**. Check the source library and
-   technology, Apply the desired parameters, and Generate a uniquely named new cell. The source cell is never
+4. Open a layout window and choose **Flux Studio → Open RF Layout Generator**. Check the library and
+   technology shown at the top, set the parameters, and choose **Generate layout** with a new cell name. The source cell is never
    overwritten.
 
 For standalone use, run `./launch.sh` from the workspace. Discovery looks in the caller's working directory and
@@ -60,7 +60,8 @@ to find the Cadence installation stops after 16 hops; EMX campaign output folder
 
 **Workspace library.** Load library opens a file dialog: pick the workspace `cds.lib` (or a folder; the nearest
 `cds.lib` in it or above is used), then choose one of the libraries it defines. The mapping is read with INCLUDE /
-SOFTINCLUDE, quotes and UNDEFINE honoured and relative paths taken from the real file's folder. The chosen library,
+SOFTINCLUDE, quotes and UNDEFINE honoured and relative paths taken from the folder of the
+file as named (for a symlink: the folder of the link). The chosen library,
 its attached technology and the identified metal groups are shown, the library list is then locked to it, and every
 metal follows that technology. Typing the library name and paths is still possible under *Advanced*. If a hand-off
 package names a metal the library's technology lacks, the library's own metal is used and the conflict is reported
@@ -70,11 +71,19 @@ package names a metal the library's technology lacks, the library's own metal is
 
 - Python: an existing interpreter with Python >= 3.7 and working Tkinter/Tcl (project `.venv`, launch `PATH`, active
   Conda / virtual environment, common user or `/opt` Conda installations). No package is installed.
-- Virtuoso: the menu caller's process executable and user are preferred; live-editor and `PATH` discovery are the
-  standalone fallbacks. There is no fixed installation path or design-user account.
+- Virtuoso, Spectre and EMX: the menu caller's process executable and user are preferred; live-editor and `PATH`
+  discovery are the standalone fallbacks. After that an installation on the machine is looked for: the installation
+  variables (`CDSHOME`, `IC_HOME`, ...), the installation the workspace `cds.lib` points into, the folders beside another
+  Cadence tool on `PATH`, then the usual installation folders, newest version first. Programs that other users could
+  replace are not taken. There is no fixed installation path or design-user account.
+- License: the environment or environment script when there is one; otherwise `license.dat` in or beside the found
+  installation. The path is given to the Cadence child processes only.
+- Recent workspaces: the Load library window offers the workspaces used before (`~/.config/flux/recent.json`) and those
+  open in Virtuoso.
 - Workspace and mapping: the menu supplies the current layout's workspace and loaded mapping file; standalone
   discovery follows the nearest workspace mapping or a suitable live Virtuoso session.
 - PDK: the backend probes the selected library's attached technology, grid, metals, spacing rules and native vias.
+  Without Cadence, **More > Open technology file…** (or `--technology FILE`) takes them from a JSON file.
 - Cadence environment: a small whitelist from the invoking editor is passed privately to isolated native children
   (`PATH`, `CDS_LIC_FILE`, `LM_LICENSE_FILE`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `PYTHONHOME`, `PYTHONPATH`,
   `TCL_LIBRARY`, `TK_LIBRARY`, `QT_PLUGIN_PATH`, `CDSHOME`, `IC_HOME`, `CDS_ROOT`, `CDS_INST_DIR`, `OA_HOME`,
@@ -96,12 +105,13 @@ need. Already-set `TFGEN_*` variables in the launching environment take preceden
 | `TFGEN_DESIGN_ROOT` | Optionally narrow generation to one existing design directory (`/` is rejected). |
 | `TFGEN_RUN_USER` | Root automation only: the intended design user. |
 | `TFGEN_ALLOW_ROOT` | `0`: refuse native EM runs as root when the design user is root (default: allowed, as for the layout); `1`: state it explicitly. |
-| `TFGEN_EMX_LICENSE_PROBE` | `0`: skip the license self-check of the detected `emx` (`emx --version`, `emx --license`). By default an unlicensed detected `emx` gives way to another licensed version of the same installation; the choice, version and license state are shown in EMX Settings. An explicitly chosen executable is used as given. |
+| `TFGEN_EMX_LICENSE_PROBE` | `0`: skip the license self-check of the detected `emx` (`emx --version`, `emx --license`). By default an unlicensed detected `emx` gives way to another licensed version of the same installation; the choice, version and license state are shown in EM settings. An explicitly chosen executable is used as given. |
+| `FLUX_SITE_SEARCH` | `no` switches off the search for installations and license files that are not on `PATH` or in the environment. |
 | `TFGEN_JOB_ROOT` | Root automation only: parent of the per-workspace job folders (see above). |
 
 ## Destination validation
 
-On any destination, verify the source library/PDK, Apply a valid design, generate one uniquely named test cell and
+On any destination, verify the source library/PDK, draw a valid design, generate one uniquely named test cell and
 inspect its saved OA verification before production use. A new PDK still needs local preview, native
 write/readback and foundry DRC verification. No `.cdsinit`, shared environment script, PDK, installation, license
 file or system service is changed by copying or loading this application.
@@ -109,5 +119,5 @@ file or system service is changed by copying or loading this application.
 ## EMX process files that need an explicit choice
 
 A process file whose folder holds a `CANDIDATE.json` with status `NOT_APPROVED_AS_DEFAULT` (naming that file) is never
-selected automatically: path detection leaves *Process file* empty and says why. Choose the file explicitly (EMX
-Settings > Process file, or `TFGEN_EMX_PROCESS`) to use it.
+selected automatically: path detection leaves *Process file* empty and says why. Choose the file explicitly (EM
+settings > Files > Process file, or `TFGEN_EMX_PROCESS`) to use it.

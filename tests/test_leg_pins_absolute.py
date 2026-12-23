@@ -150,7 +150,7 @@ if __name__ == '__main__':
 
 class EmxContactTests(unittest.TestCase):
     def test_legacy_pins_keep_their_edge_ports(self):
-        """same-named ratio 0 / 0.025 pins (former edge snapping) are accepted again."""
+        """Same-named ratio 0 / 0.025 pins (former edge snapping) are accepted again."""
         import emx_adapter
         layout = {'L1': [{'name': 'LEG_A', 'ratio': 0.0, 'length': 2.0}, {'name': 'LEG_A', 'ratio': 0.025, 'length': 1.0}],
                   'L2': [{'name': 'MID', 'ratio': 0.5, 'length': 1.0}]}
@@ -195,7 +195,7 @@ class EmxContactTests(unittest.TestCase):
 
 class EditorPinTests(unittest.TestCase):
     def test_unedited_absolute_pins_are_saved_unchanged(self):
-        """saving the leg-pin editor must not turn untouched absolute pins into ratios."""
+        """Saving the leg-pin editor must not turn untouched absolute pins into ratios."""
         import app
         base = flux_api.generate(design(), TECH)
         leg = {l['id']: l for l in leg_pins.legs(base['geometry'], base['grid'])}['L1']

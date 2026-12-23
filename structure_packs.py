@@ -1,22 +1,23 @@
-"""Load structure packs: add-on winding models registered at start-up.
+"""Structure packs: the winding structures Flux draws, registered at start-up.
 
-The open-source edition ships one built-in structure (the differential
-inductor).  Every other structure -- transformers, single-ended or tapped
-inductors, baluns, house-style variants -- is delivered as a *structure pack*:
-a Python file or package that defines ``register(flux)`` and calls
-``flux.register_model(definition, builder)`` for each model it provides.
+The core (structures.py, geometry.py, leg_gaps.py, flux_form.py, flux_api.py, ...) holds the workflow and the
+shared engine; every structure is registered by a *structure pack*: a Python package or file that defines
+``register(flux)`` and hands the core its model definition, geometry builder, passive-registry data and structure
+rules (structure_rules.py).
 
-Packs are searched, in order, in
+Built-in packs (builtin_packs/, part of Flux, always loaded) come first, in the fixed order of
+``builtin_packs.ORDER``.  The order is the catalog order (flux_api.catalog, catalog_sha256), so it never depends on
+the file system.  Without builtin_packs/ the only built-in pack is the differential inductor (differential_pack.py).
 
-1. every entry of ``FLUX_PACKS`` (``os.pathsep``-separated).  An entry may be
-   a pack file, a pack package directory, or a directory of packs;
-2. ``packs/`` next to this file.
+External packs follow: every entry of ``FLUX_PACKS`` (``os.pathsep``-separated; a pack file, a pack package
+directory, or a directory of packs).  ``FLUX_PACKS_DISABLE=1`` skips the external packs (the built-in ones always
+load).  An external pack that fails to load is reported and skipped; models it managed to register before failing
+are removed again.  A built-in pack that fails to load is an installation error and raises.
 
-Set ``FLUX_PACKS_DISABLE=1`` to skip discovery (built-in models only).
-A pack that fails to load is reported and skipped; models it managed to
-register before failing are removed again.  See docs/STRUCTURE_PACKS.md.
+Packs load once per process, on the first read of a model registry or rule table (structure_rules.packs_ready).
 """
 import hashlib
+import importlib
 import importlib.util
 import os
 from pathlib import Path
@@ -27,22 +28,23 @@ import traceback
 
 API_VERSION = 2
 SUPPORTED_API_VERSIONS = (1, 2)
-PACK_DIR = Path(__file__).resolve().parent / 'packs'
+PACK_DIR = Path(__file__).resolve().parent / 'packs'     # packs installed into the Flux folder
+BUILTIN_PACKAGE = 'builtin_packs'
 _LOCK = threading.RLock()
 _STATE = {'loaded': False, 'packs': []}
 
 
-# Module attributes and sys.modules entries added by packs (API 2), so reset() can take them back.
-_EXTENSIONS = []   # (module, name, previous value or _MISSING)
+# Module attributes and sys.modules entries added by external packs (API 2), so reset() can take them back.
+_EXTENSIONS = []   # (module, name)
 _MODULES = []      # names added to sys.modules
-_MISSING = object()
+_BUILTIN_MODELS = []
 
 
 class PackAPI(object):
     """The object handed to a pack's ``register(flux)``.
 
     API 1: ``register_model(definition, builder)`` -- a complete model with its own builder
-    (``builder(parameters, layers, technology, variant)``).
+    (``builder(parameters, layers, technology, variant)``, backend.register_model).
     API 2 adds ``register_structure(definition, builder, registry=None)`` -- a structure drawn after the shared
     parameter screening and TAP-lead resolution (``builder(result, layers, technology, model)``), optionally with
     its passive-class registry data -- plus ``extend(module, names)`` and ``provide_module(name, module)`` for
@@ -51,28 +53,30 @@ class PackAPI(object):
     """
     api_version = API_VERSION
 
-    def __init__(self, path):
-        import backend
+    def __init__(self, path, builtin=False):
         import geometry
         import structures
         import technology
-        self.pack_path = Path(path)
-        self.geometry = geometry
-        self.technology = technology
         self.screen_parameters = structures.screen_parameters
         self.builtin_definitions = structures.MODEL_DEFINITIONS
         self.build_builtin = structures.generate_model
+        self.pack_path = Path(path)
+        self.builtin = builtin
+        self.geometry = geometry
+        self.technology = technology
         self.registered = []
-        self._backend = backend
 
     def register_model(self, definition, builder):
-        self._backend.register_model(definition, builder)
+        import backend
+        backend.register_model(definition, builder)
         self.registered.append(definition['id'])
 
     def register_structure(self, definition, builder, registry=None):
         import passive_registry
         import structures
-        self._backend._validate_definition(definition)
+        if not self.builtin:
+            import backend
+            backend.validate_definition(definition)
         structures.register_structure(definition, builder)
         self.registered.append(definition['id'])
         if registry is not None:
@@ -87,15 +91,29 @@ class PackAPI(object):
     def extend(self, module, names):
         target = sys.modules.get(module) or importlib.import_module(module)
         for name, value in names.items():
-            if hasattr(target, name):
+            if name in target.__dict__:
                 continue          # an earlier pack (or the core) already provides it
-            _EXTENSIONS.append((target, name))
+            if not self.builtin:
+                _EXTENSIONS.append((target, name))
             setattr(target, name, value)
 
     def provide_module(self, name, module):
         if name not in sys.modules:
             sys.modules[name] = module
-            _MODULES.append(name)
+            if not self.builtin:
+                _MODULES.append(name)
+
+
+def _has_builtin_packs():
+    return (Path(__file__).resolve().parent / BUILTIN_PACKAGE / '__init__.py').is_file()
+
+
+def builtin_order():
+    """Names of the built-in packs in catalog order; a tree without builtin_packs/ has the differential inductor."""
+    if not _has_builtin_packs():
+        return ('differential_inductor',)
+    import builtin_packs
+    return tuple(builtin_packs.ORDER)
 
 
 def search_paths(environ=None):
@@ -110,10 +128,9 @@ def _is_package(path):
 
 
 def discover(environ=None, problems=None):
-    """Return pack locations (files or package directories), de-duplicated.
+    """External pack locations (files or package directories), de-duplicated.
 
-    An unreadable search location is skipped; when ``problems`` is a list a
-    report entry is appended for it.
+    An unreadable search location is skipped; when ``problems`` is a list a report entry is appended for it.
     """
     found, seen = [], set()
     for root in search_paths(environ):
@@ -131,7 +148,8 @@ def discover(environ=None, problems=None):
         except OSError as exc:
             if problems is not None:
                 problems.append({'name': root.name or str(root), 'source': root.name, 'version': None,
-                                 'models': [], 'error': _public_error('%s: %s' % (type(exc).__name__, exc)),
+                                 'models': [], 'builtin': False,
+                                 'error': _public_error('%s: %s' % (type(exc).__name__, exc)),
                                  'error_detail': '%s: %s' % (type(exc).__name__, exc)})
             continue
         for item in candidates:
@@ -159,12 +177,37 @@ def _module_name(path):
     return 'flux_pack_%s_%s' % (slug, digest)
 
 
+def _register(module, api, entry):
+    entry['name'] = str(getattr(module, 'PACK_NAME', entry['name']))
+    entry['version'] = getattr(module, 'PACK_VERSION', None)
+    required = getattr(module, 'FLUX_PACK_API', 1)
+    if required not in SUPPORTED_API_VERSIONS:
+        raise ImportError('Pack needs structure-pack API %r; this Flux provides %r.' % (required, API_VERSION))
+    register = getattr(module, 'register', None)
+    if not callable(register):
+        raise ImportError('Pack does not define register(flux).')
+    register(api)
+    if not api.registered:
+        raise ValueError('Pack registered no models.')
+    entry['models'] = list(api.registered)
+
+
+def load_builtin(name):
+    """Import the built-in pack ``builtin_packs.<name>`` and run its ``register(flux)`` (errors raise)."""
+    module = importlib.import_module('%s.%s' % (BUILTIN_PACKAGE, name) if _has_builtin_packs() else 'differential_pack')
+    entry = {'name': name, 'source': '%s/%s' % (BUILTIN_PACKAGE, name), 'version': None, 'models': [],
+             'error': None, 'builtin': True}
+    api = PackAPI(Path(module.__file__).parent, builtin=True)
+    _register(module, api, entry)
+    _BUILTIN_MODELS.extend(api.registered)
+    return entry
+
+
 def load_pack(path):
-    """Import one pack and run its ``register(flux)``; returns a report dict."""
-    import backend
+    """Import one external pack and run its ``register(flux)``; returns a report dict (never raises)."""
     path = Path(path)
     entry = {'name': path.stem if path.is_file() else path.name, 'source': path.name,
-             'version': None, 'models': [], 'error': None}
+             'version': None, 'models': [], 'error': None, 'builtin': False}
     api = None
     name = _module_name(path)
     try:
@@ -178,19 +221,8 @@ def load_pack(path):
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
-        entry['name'] = str(getattr(module, 'PACK_NAME', entry['name']))
-        entry['version'] = getattr(module, 'PACK_VERSION', None)
-        required = getattr(module, 'FLUX_PACK_API', 1)
-        if required not in SUPPORTED_API_VERSIONS:
-            raise ImportError('Pack needs structure-pack API %r; this Flux provides %r.' % (required, API_VERSION))
-        register = getattr(module, 'register', None)
-        if not callable(register):
-            raise ImportError('Pack does not define register(flux).')
         api = PackAPI(path)
-        register(api)
-        if not api.registered:
-            raise ValueError('Pack registered no models.')
-        entry['models'] = list(api.registered)
+        _register(module, api, entry)
     except Exception as exc:
         for model in (api.registered if api else []):
             _unregister(model)
@@ -207,6 +239,8 @@ def _unregister(model):
     import passive_registry
     import structure_rules
     import structures
+    if model in _BUILTIN_MODELS:
+        return
     structure_rules.unregister(model)
     backend.unregister_model(model)
     structures.unregister_structure(model)
@@ -214,11 +248,18 @@ def _unregister(model):
 
 
 def ensure_loaded(environ=None):
-    """Load every discoverable pack exactly once per process."""
+    """Load the built-in packs (fixed order), then every external pack, exactly once per process."""
     with _LOCK:
         if _STATE['loaded']:
             return _STATE['packs']
         _STATE['loaded'] = True
+        try:
+            for name in builtin_order():
+                if not any(entry.get('builtin') and entry['name'] == name for entry in _STATE['packs']):
+                    _STATE['packs'].append(load_builtin(name))
+        except Exception:
+            _STATE['loaded'] = False
+            raise
         environ = os.environ if environ is None else environ
         if environ.get('FLUX_PACKS_DISABLE', '').strip() not in ('', '0'):
             return _STATE['packs']
@@ -229,24 +270,26 @@ def ensure_loaded(environ=None):
         return _STATE['packs']
 
 
-def report():
-    """Public summary (no tracebacks, no absolute paths)."""
-    return [{key: entry[key] for key in ('name', 'source', 'version', 'models', 'error')}
-            for entry in _STATE['packs']]
+def report(builtin=False):
+    """Public summary of the external packs (no tracebacks, no absolute paths).  ``builtin=True`` lists the built-in
+    packs too and marks every entry with ``builtin``."""
+    keys = ('name', 'source', 'version', 'models', 'error') + (('builtin',) if builtin else ())
+    return [{key: entry[key] for key in keys} for entry in _STATE['packs'] if builtin or not entry.get('builtin')]
 
 
 def reset():
-    """Forget loaded packs and their models (used by tests)."""
-    import backend
+    """Forget the external packs and their models (used by tests); the built-in packs stay registered."""
     with _LOCK:
         for entry in _STATE['packs']:
+            if entry.get('builtin'):
+                continue
             for model in entry.get('models', []):
                 _unregister(model)
         while _EXTENSIONS:
             target, name = _EXTENSIONS.pop()
-            if hasattr(target, name):
+            if name in target.__dict__:
                 delattr(target, name)
         while _MODULES:
             sys.modules.pop(_MODULES.pop(), None)
-        _STATE['packs'] = []
+        _STATE['packs'] = [entry for entry in _STATE['packs'] if entry.get('builtin')]
         _STATE['loaded'] = False

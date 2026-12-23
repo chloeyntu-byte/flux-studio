@@ -23,6 +23,7 @@ import passive_registry
 import structure_rules
 import structures
 from pack_support import isolate_packs
+from core_only import setUpModule  # noqa: F401,E402
 
 TECH = json.loads((ROOT / 'examples' / 'generic_technology.json').read_text())
 PACK_STRUCTURES = ('octagonal_inductor', 'coplanar_transformer', 'stacked_transformer')

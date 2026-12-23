@@ -73,7 +73,7 @@ class DoctorTests(unittest.TestCase):
             environment = dict(TFGEN_WORKSPACE=folder, PATH=str(tools),
                                TFGEN_VIRTUOSO=str(tools / 'virtuoso'),
                                TFGEN_EMX=str(tools / 'missing-emx'),
-                               **{'LM_LICENSE_FILE': 'private-license-marker'})
+                               LM_LICENSE_FILE='private-license-marker')
             with patch.dict(os.environ, environment, clear=True):
                 report = doctor.check_environment(tk_patchlevel='8.6.16', tk_photo=True)
             self.assertEqual(_entry(report, 'Workspace mapping')['status'], 'PASS')

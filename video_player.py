@@ -1,6 +1,5 @@
 """Local, streaming playback for Flux's portable optimization videos."""
 
-import fieldwork_tk as fw
 import argparse
 from itertools import accumulate
 from time import monotonic
@@ -18,9 +17,7 @@ class VideoPlayer(tk.Toplevel):
         except tk.TclError:
             self.animation.close()
             raise
-        self.title('Flux Studio — Optimization video')
-        fw.apply(self, product='flux')
-        fw.header(self, 'Flux Studio', 'Optimization video').pack(fill='x')
+        self.title('Flux · Optimization video')
         self.index = 0
         self.timer = None
         self.playing = False
@@ -33,12 +30,12 @@ class VideoPlayer(tk.Toplevel):
                            (height + usable_height - 1) // usable_height)
         self.picture = ttk.Label(self, anchor='center')
         self.picture.pack(fill='both', expand=True)
-        controls = ttk.Frame(self, padding=(12, 8))
+        controls = ttk.Frame(self, padding=(10, 8))
         controls.pack(fill='x')
         self.play = ttk.Button(controls, text='Play', width=8, command=self.toggle)
         self.play.pack(side='left')
         self.slider = ttk.Scale(controls, from_=0, to=len(self.animation.delays)-1, command=self.seek)
-        self.slider.pack(side='left', fill='x', expand=True, padx=12)
+        self.slider.pack(side='left', fill='x', expand=True, padx=10)
         self.counter = ttk.Label(controls)
         self.counter.pack(side='right')
         self.bind('<space>', lambda _: self.toggle())

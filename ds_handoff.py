@@ -14,6 +14,21 @@ HANDOFF_SCHEMA = 'ds.flux_handoff.v1'
 REPORT_SCHEMA = 'flux.import_report.v1'
 
 
+# ``ds_handoff.geometry`` of a package that sends no geometry: 'none' (shared with DS).  Older DS packages wrote 'flux'
+# for the same thing; they are read as 'none' and written back as 'none' (the old value kept in ``geometry_legacy``).
+GEOMETRY_NONE = 'none'
+LEGACY_GEOMETRY_NONE = ('flux',)
+
+
+def normalize_geometry(handoff):
+    """A copy of a ``ds_handoff`` block whose geometry marker is the unified ``'none'``."""
+    out = copy.deepcopy(handoff or {})
+    if out.get('geometry') in LEGACY_GEOMETRY_NONE:
+        out['geometry_legacy'] = out['geometry']
+        out['geometry'] = GEOMETRY_NONE
+    return out
+
+
 def is_handoff(source):
     return isinstance(source, dict) and source.get('schema') == HANDOFF_SCHEMA
 
@@ -21,7 +36,7 @@ def is_handoff(source):
 def unwrap(source):
     """(design, ds_handoff) of a hand-off package; ValueError when malformed.
 
-    A hand-off without geometry (DS r17: structure, PGS / ring / centre-tap flags, leg side, ports, work library and
+    A hand-off without geometry (structure, PGS / ring / centre-tap flags, leg side, ports, work library and
     EM frequency hint only) is valid: ``design.parameters`` may hold only flags or be absent, and ``design.layers``
     may be absent; Flux completes the sizes (geometry_free / complete_sizes) and the metals itself."""
     design, handoff = source.get('design'), source.get('ds_handoff')
@@ -40,7 +55,7 @@ def unwrap(source):
         raise ValueError('ds.flux_handoff.v1: design.parameters must be an object.')
     if design.get('layers') is not None and not isinstance(design.get('layers'), dict):
         raise ValueError('ds.flux_handoff.v1: design.layers must be an object.')
-    return design, copy.deepcopy(handoff or {})
+    return design, normalize_geometry(handoff)
 
 
 def is_size_field(entry):
@@ -50,9 +65,9 @@ def is_size_field(entry):
 
 
 def geometry_free(design, handoff, schema):
-    """True when the hand-off carries no geometry: it says so (``ds_handoff.geometry == 'none'``) or none of its
+    """True when the hand-off carries no geometry: it says so (``ds_handoff.geometry == 'none'``; the older DS value ``'flux'`` is the same) or none of its
     parameters is a size field of the model ``schema`` (name -> entry)."""
-    if (handoff or {}).get('geometry') == 'none':
+    if normalize_geometry(handoff).get('geometry') == GEOMETRY_NONE:
         return True
     given = (design or {}).get('parameters') or {}
     return not any(is_size_field(schema.get(name)) for name in given if name in schema)

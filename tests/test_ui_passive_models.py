@@ -5,8 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import app
-import backend
-from pack_support import EXAMPLE_MODEL, install_example_pack
+import stand_ins
 
 try:
     from test_ui_rule_warnings import ui, library, Variable
@@ -24,15 +23,13 @@ def models():
              default='warn', options=['warn', 'strict']),
     ]
     result = {}
-    # Schema-driven stand-ins: the UI must not branch on model names, so the
-    # generic models here are synthetic and neutral.
     for model, title, tap, secondary in (
-            ('synthetic_flat', 'Synthetic flat', False, False),
-            ('synthetic_half_turn', 'Synthetic half-turn spiral', True, False),
+            ('octagonal_inductor', 'Single-ended spiral', True, False),
             ('differential_inductor', 'Symmetric differential', True, False),
-            ('synthetic_secondary', 'Synthetic with secondary', False, True)):
+            ('coplanar_transformer', 'Interleaved transformer', False, False),
+            ('stacked_transformer', 'Stacked transformer', False, True)):
         schema = copy.deepcopy(shared_body)
-        if model == 'synthetic_half_turn':
+        if model == 'octagonal_inductor':
             next(field for field in schema if field['name'] == 'turns').update(integer=False, step=.5, unit='turns')
         if tap:
             schema.append(dict(name='center_tap', label='Include center TAP',
@@ -46,21 +43,15 @@ def models():
 
 
 def setUpModule():
-    """The synthetic schema-driven models are registered like any pack model (the core answers rule questions only
-    for registered structures)."""
-    for name, definition in models().items():
-        if name != 'differential_inductor' and backend._model_source(name) is None:
-            backend.register_model(definition, lambda parameters, layers, technology, variant: dict(
-                ok=False, errors=[], warnings=[], parameters=parameters, geometry={}))
+    global _unregister
+    _unregister = stand_ins.register(models())
 
 
 def tearDownModule():
-    for name in models():
-        if name != 'differential_inductor':
-            backend.unregister_model(name)
+    _unregister()
 
 
-def passive_ui(model='synthetic_half_turn'):
+def passive_ui(model='octagonal_inductor'):
     entry = library(warnings=[])
     for name in models():
         entry['model_default_layers'][name] = dict(body='M4', crossing='M3', tap='M2',
@@ -106,7 +97,7 @@ class PassiveModelUITests(unittest.TestCase):
         self.assertEqual(schema['rule_policy']['options'], ['warn', 'strict'])
 
     def test_fractional_turns_remain_float_across_integer_differential_model_switches(self):
-        controller = passive_ui('synthetic_half_turn')
+        controller = passive_ui('octagonal_inductor')
         controller.vars['turns'].set('1.5')
         self.assertEqual(controller.schema_for()['turns']['type'], 'float')
         self.assertEqual(controller.collect_design()['parameters']['turns'], 1.5)
@@ -117,7 +108,7 @@ class PassiveModelUITests(unittest.TestCase):
         self.assertTrue(any(error['fields'] == ['turns'] for error in controller.local_errors(controller.collect_design())))
         controller.vars['turns'].set('3')
         self.assertIsInstance(controller.collect_design()['parameters']['turns'], int)
-        controller.switch_model('synthetic_half_turn')
+        controller.switch_model('octagonal_inductor')
         self.assertEqual(controller.collect_design()['parameters']['turns'], 1.5)
 
     def test_tap_off_does_not_require_a_routing_metal_or_export_it(self):
@@ -157,7 +148,7 @@ class PassiveModelUITests(unittest.TestCase):
 
     def test_tap_autofallback_avoids_winding_underpass_and_pgs_metals(self):
         controller = passive_ui()
-        controller.library['model_default_layers']['synthetic_half_turn'].pop('tap')
+        controller.library['model_default_layers']['octagonal_inductor'].pop('tap')
         controller.vars['tap'].set('missing')
         controller.vars['body'].set('M4')
         controller.vars['crossing'].set('M3')
@@ -175,11 +166,11 @@ class PassiveModelUITests(unittest.TestCase):
         controller.vars['pgs_extent'].set('83.5')
         controller.vars['ring_extent'].set('141')
         shared = {key: controller.vars[key].get() for key in app.SHARED_KEYS + app.SHARED_ROLES}
-        for model in ('differential_inductor', 'synthetic_flat', 'synthetic_secondary'):
+        for model in ('differential_inductor', 'coplanar_transformer', 'stacked_transformer'):
             controller.switch_model(model)
             self.assertEqual(controller.local_errors(controller.collect_design()), [])
             self.assertEqual({key: controller.vars[key].get() for key in shared}, shared)
-        controller.switch_model('synthetic_half_turn')
+        controller.switch_model('octagonal_inductor')
         self.assertIs(controller.collect_design()['parameters']['center_tap'], True)
         self.assertEqual(controller.vars['tap'].get(), 'M2')
         self.assertEqual(controller.vars['rule_policy'].get(), 'strict')
@@ -243,134 +234,12 @@ class PassiveModelUITests(unittest.TestCase):
     def test_tap_layer_has_a_distinct_preview_color_and_frozen_controls(self):
         controller = passive_ui()
         controller.geometry_design = dict(layers=dict(body='M4', crossing='M3', tap='M2'))
-        self.assertEqual(controller.layer_color('M2'), '#e6a477')
+        self.assertEqual(controller.layer_color('M2'), app.ROLE_COLORS['tap'])
         self.assertNotEqual(controller.layer_color('M2'), controller.layer_color('M4'))
         controller.vars['center_tap'].set(True)
         controller.generating = True
         controller.update_controls()
         self.assertEqual(controller.field_widgets['tap'].options['state'], 'disabled')
-
-
-def pack_ui():
-    """Controller holding the real model definitions, including the example pack's."""
-    entry = library(warnings=[])
-    entry['model_default_layers'] = {}
-    controller = ui([entry])
-    controller.models = {item['id']: item for item in backend.models()}
-    controller.current_model = 'differential_inductor'
-    controller.model_selection = Variable(controller.models['differential_inductor']['title'])
-    controller.vars['model'].set('differential_inductor')
-    controller.configure_library('ExampleDesign', apply_defaults=True)
-    return controller
-
-
-class StructurePackModelUITests(unittest.TestCase):
-    def setUp(self):
-        install_example_pack(self)
-
-    def test_default_model_has_no_lead_mode_but_pack_models_expose_their_variants(self):
-        controller = pack_ui()
-        self.assertEqual(app.DEFAULT_MODEL, 'differential_inductor')
-        self.assertEqual(controller.model_structures(), [])
-        self.assertEqual(controller.collect_design()['structure'], 'layout')
-        self.assertEqual(controller.model_structures(EXAMPLE_MODEL),
-                         [('compact', 'Compact leads'), ('wide', 'Wide leads')])
-        controller.switch_model(EXAMPLE_MODEL)
-        self.assertEqual(controller.vars['structure'].get(), 'compact')
-        self.assertEqual(controller.collect_design()['structure'], 'compact')
-        controller.vars['structure'].set('wide')
-        design = controller.collect_design()
-        self.assertEqual(design['structure'], 'wide')
-        self.assertEqual(controller.local_errors(design), [])
-        design['structure'] = 'layout_unknown'
-        self.assertTrue(any(error['fields'] == ['structure'] for error in controller.local_errors(design)))
-
-    def test_variant_choice_survives_model_round_trip_and_resets_for_models_without_variants(self):
-        controller = pack_ui()
-        controller.switch_model(EXAMPLE_MODEL)
-        controller.vars['structure'].set('wide')
-        controller.switch_model('differential_inductor')
-        self.assertEqual(controller.vars['structure'].get(), 'layout')
-        controller.switch_model(EXAMPLE_MODEL)
-        self.assertEqual(controller.vars['structure'].get(), 'wide')
-        self.assertEqual(app.TransformerApp._structure_value(controller, EXAMPLE_MODEL, 'not-a-variant'), 'compact')
-
-    def test_layer_defaults_follow_the_models_declared_positions(self):
-        controller = pack_ui()
-        controller.switch_model(EXAMPLE_MODEL)
-        names = [layer['name'] for layer in controller.library['layers']]
-        controller.library['default_layers'] = {}
-        controller.library['model_default_layers'] = {}
-        controller.vars['body'].set('')
-        controller.vars['crossing'].set('')
-        self.assertEqual(controller._preferred_layer('body'), names[-2])
-        self.assertEqual(controller._preferred_layer('crossing'), names[-3])
-
-    def test_lead_mode_buttons_are_rebuilt_from_the_selected_model(self):
-        try:
-            root = tk.Tk()
-        except tk.TclError as exc:
-            self.skipTest('No usable Tk display: %s' % exc)
-        self.addCleanup(root.destroy)
-        root.withdraw()
-        from tkinter import ttk
-        controller = pack_ui()
-        controller.root = root
-        controller.structure_frame = ttk.Frame(root)
-        controller.structure_label = ttk.Label(root, text='Lead mode')
-        controller.structure_label.grid()
-        controller.vars['structure'] = tk.StringVar(root, value='compact')
-        controller.structure_buttons = []
-        controller.current_model = EXAMPLE_MODEL
-        app.TransformerApp._render_structure_buttons(controller)
-        self.assertEqual([button.cget('text') for button in controller.structure_buttons], ['Compact leads', 'Wide leads'])
-        self.assertTrue(controller.structure_label.winfo_manager())
-        controller.current_model = 'differential_inductor'
-        app.TransformerApp._render_structure_buttons(controller)
-        self.assertEqual(controller.structure_buttons, [])
-        self.assertFalse(controller.structure_label.winfo_manager())
-
-    def test_legacy_v1_file_reports_the_missing_structure_pack(self):
-        controller = pack_ui()
-        design = dict(library='ExampleDesign', cell='Old', structure='layout_v2',
-                      parameters={'inner_diameter': 110}, layers={})
-        with self.assertRaisesRegex(ValueError, 'structure pack'):
-            controller.validate_imported(dict(schema='tfgen.design.v1', design=design))
-        # A v2 file naming a pack model that is not loaded gets the same hint.
-        with self.assertRaisesRegex(ValueError, 'not available'):
-            controller.validate_imported(dict(schema='tfgen.design.v2', design=dict(
-                design, model='some_missing_pack_model')))
-
-    @unittest.skip('v1.3: v1 files migrate to coplanar_transformer (coplanar pack), not a transformer_implicit model')
-    def test_legacy_v1_file_keeps_its_model_when_the_pack_is_installed(self):
-        # Review regression: a v1 file must stay transformer_implicit, never be
-        # normalized into the built-in differential inductor.
-        from pack_support import register_temporary_model
-        schema = [{'name': name, 'label': name, 'part': 'body', 'default': value, 'min': 0.1, 'max': 1000}
-                  for name, value in (('inner_diameter', 110), ('inner_width', 10), ('outer_width', 10),
-                                      ('gap', 8), ('leg_length', 45), ('center_leg_gap', 30), ('pair_leg_gap', 15))]
-        register_temporary_model(self, dict(
-            id='transformer_implicit', title='Legacy implicit', description='Synthetic stand-in.',
-            defaults={field['name']: field['default'] for field in schema}, parameter_schema=schema,
-            layer_roles=['body', 'crossing'],
-            structures=[{'id': 'layout', 'title': 'Direct'}, {'id': 'layout_v2', 'title': 'Crossed'}]),
-            lambda *args: {'ok': False, 'errors': [], 'warnings': [], 'parameters': {}, 'geometry': {}})
-        controller = pack_ui()
-        parameters = {field['name']: field['default'] for field in schema}
-        parameters.update(inner_width=12, pgs_enabled=False, ring_enabled=False)
-        design = dict(library='ExampleDesign', cell='Old', structure='layout_v2',
-                      parameters=parameters, layers={'body': 'M4', 'crossing': 'M3', 'ground_route': 'M2'})
-        loaded = controller.validate_imported(dict(schema='tfgen.design.v1', design=design))
-        self.assertEqual((loaded['model'], loaded['structure']), ('transformer_implicit', 'layout_v2'))
-        self.assertEqual(loaded['parameters']['inner_width'], 12)
-
-    def test_pack_variant_round_trips_through_an_exported_design(self):
-        controller = pack_ui()
-        controller.switch_model(EXAMPLE_MODEL)
-        controller.vars['structure'].set('wide')
-        design = controller.collect_design()
-        loaded = controller.validate_imported(dict(schema='tfgen.design.v2', design=design))
-        self.assertEqual((loaded['model'], loaded['structure']), (EXAMPLE_MODEL, 'wide'))
 
 
 if __name__ == '__main__':
