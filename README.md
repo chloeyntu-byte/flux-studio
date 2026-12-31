@@ -2,7 +2,7 @@
 
 # Flux Studio
 
-Parametric RF inductor and transformer layouts, EMX campaigns, and equivalent-circuit fitting in one desktop workspace. Structures are pluggable: the differential inductor is built in, and any other structure loads as a **structure pack**.
+Parametric RF inductor layouts, EMX campaigns, and equivalent-circuit fitting in one desktop workspace. Structures are pluggable: the differential inductor is built in, and any other structure loads as a **structure pack**.
 
 ![Flux Studio: built-in differential inductor with centre TAP, PGS and ground ring](docs/screenshots/flux-example.png)
 
@@ -15,22 +15,16 @@ Parametric RF inductor and transformer layouts, EMX campaigns, and equivalent-ci
 - Place your own pins along the terminal leads with the **Leg Pin manager**, and point every EMX objective or constraint at the pins it should be measured between.
 - Look at the applied layout in **3D** next to the 2D editor (optional, through [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)).
 - Find the environment by itself: the workspace `cds.lib`, the technology attached to your design library, the Virtuoso, Spectre and EMX installations, the license file and the EMX process file. Without Cadence, a [technology file](docs/TECHNOLOGY.md) gives the metals and rules for offline geometry.
-- Run one simulation, sweep parameters or optimize for several goals on one **EM simulation** page, with EMX or your own command-line solver, on this machine or through your scheduler; inspect result tables, heatmaps, surfaces and retained SNP files.
+- Run one simulation, sweep parameters or optimize for several goals on one **EM simulation** page, with EMX, on this machine or through your scheduler; inspect result tables, heatmaps, surfaces and retained SNP files. Earlier runs stay in the **History** of the page.
+- Put several magnetics into one cell on the **Passive_TOP** page: open an interface file, take the coil of an EM result, check, draw and simulate the whole with one multi-port EMX.
 - Drive Flux without the GUI: `flux_api` / `flux_cli.py` catalog, check, generate, leg-gap range, offline sketch and form rules for external UIs; Passive_TOP assembly of several magnetics in one cell with one multi-port EMX; real-metal connectivity (`magconn`) and passivity / causality checks of N-port results (`nport_checks`).
 - Take designs from another tool: `app.py --design FILE` loads a design file or a `ds.flux_handoff.v1` package; `flux_api.design_digest` gives both sides the same geometry identity, and every EMX candidate records the hand-off with the digest of the design it actually generated. Running Flux on another machine or as root: [docs/PORTABILITY.md](docs/PORTABILITY.md).
+- Check designs in batches without Virtuoso from a saved technology snapshot (`flux_feasibility.py`), and keep EMX resource observations with every job.
 - Open selected results in the bundled **SNPFit Studio**, or launch it independently to fit explicit RLC(K) circuits to Touchstone data; export numerical results and SPICE models.
 
 ## Built-in structure and structure packs
 
-The open-source edition contains **one** built-in structure: the symmetric **differential inductor** with optional centre TAP. Each of the other inductor and transformer structures Flux has been used with — the single-ended **octagonal inductor**, the **coplanar transformer** (including the former implicit 1:1 with direct and crossed leads) and the **stacked transformer** — is a **separate structure pack**. These packs are not shipped with this repository. If you need one, please contact the maintainers through [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues). You can also write your own pack; see [Structure packs](#structure-packs) below.
-
-![Structure gallery: the built-in differential inductor and five structure-pack layouts](docs/screenshots/flux-structures.png)
-
-*Top left: built-in differential inductor. All other tiles are **structure packs** (not included): coplanar 1:1 with direct and crossed leads and a coplanar transformer (coplanar transformer pack), octagonal inductor with TAP (octagonal inductor pack), stacked transformer (stacked transformer pack).*
-
-![The same structures in the optional 3D preview](docs/screenshots/flux-structures-3d.png)
-
-*The same six layouts in 3D Studio. Everything except the top-left tile is a **structure pack** (not included).*
+Flux has **one** built-in structure: the symmetric **differential inductor** with optional centre TAP, patterned ground shield and ground ring. Other structures come as **structure packs**, which this repository does not include. You can write your own pack (see [Structure packs](#structure-packs) below) or ask the maintainers through [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues).
 
 ## Feature tour
 
@@ -119,39 +113,29 @@ Objectives and constraints can name the pins a metric is measured between. In th
 
 ### Sweeps and heatmaps
 
-A sweep solves every combination of the chosen parameter values with EMX. The heatmap puts two swept parameters on the axes and colours each cell by one metric at one frequency (here Qp at 1 GHz), so trends and the useful region are visible at a glance. Clicking a cell selects that candidate in the result table.
+A sweep solves every combination of the chosen parameter values with EMX. The heatmap puts two swept parameters on the axes and colours each cell by one metric at one frequency (here Q at 1 GHz), so trends and the useful region are visible at a glance. Clicking a cell selects that candidate in the result table.
 
-![Sweep results: Qp heatmap from the synthetic ideal-circuit replay](docs/screenshots/flux-results.png)
+![Sweep results: Q heatmap from the synthetic ideal-circuit replay](docs/screenshots/flux-results.png)
 
-*Synthetic replay of nine ideal coupled-inductor SNPs (see Quick start); not an EM prediction.*
+*Synthetic replay of nine ideal-inductor SNPs (see Quick start); not an EM prediction.*
 
 ### Multi-objective optimization and the Pareto front
 
-Optimize mode runs NSGA-II over the same parameters with several objectives and constraints at once, for example maximize Qp, keep Lp close to a target and push coupling k. There is rarely a single winner. A design is on the **Pareto front** when no other feasible design is at least as good on every objective and better on one; everything off the front loses on at least one objective without gaining elsewhere. With two objectives the front is a curve, with three it is a surface that you can rotate, and moving along it shows what one objective costs in another.
-
-![Rotating three-objective Pareto surface: Lp, Qp and signed k](docs/screenshots/flux-pareto-surface.gif)
-
-![Two-objective and three-objective optimizations of the same structure](docs/screenshots/flux-pareto-2d.png)
-
-*Real EMX optimizations of a 20 GHz coplanar 1:1 transformer (implicit coplanar, crossed leads — a **structure pack**, not included): a two-objective run and a three-objective run of the same structure; the surface is the three-objective front. Every point is one solved candidate; facets only join solved Pareto designs, nothing is interpolated, and a finite-budget front is not a proof of a global optimum.*
+Optimize mode runs NSGA-II over the same parameters with several objectives and constraints at once, for example maximize Q at two frequencies while L stays close to a target. There is rarely a single winner. A design is on the **Pareto front** when no other feasible design is at least as good on every objective and better on one; everything off the front loses on at least one objective without gaining elsewhere. With two objectives the front is a curve, with three it is a surface that you can rotate, and moving along it shows what one objective costs in another.
 
 ### SNPFit: from S-parameters to an equivalent circuit
 
-Select a result and hand it to the bundled **SNPFit Studio**. It fits an explicit RLC(K) circuit to the Touchstone data, compares the fitted model with the EMX samples point by point (L, Q and k for each winding), and can write a native schematic, symbol and layout illustration for the circuit. SNPFit also runs on its own for any Touchstone file (see Quick start).
-
-![Fitted model against EMX samples: Lp, Qp, Ls, Qs and k from 1 to 30 GHz](docs/screenshots/snpfit-pack-comparison.png)
-
-![Native schematic generated by SNPFit: each winding segment with its fitted L, R and Q](docs/screenshots/snpfit-pack-schematic.png)
+Select a result and hand it to the bundled **SNPFit Studio**. It fits an explicit RLC(K) circuit to the Touchstone data, compares the fitted model with the samples point by point (L and Q, and k between coupled windings), and can write a native schematic, symbol and layout illustration for the circuit. SNPFit also runs on its own for any Touchstone file (see Quick start).
 
 ![SNPFit on the synthetic RLC example: original and fitted L, Q and R](docs/screenshots/snpfit-results.png)
 
-*The first two images come from an independently generated, extracted and fitted coplanar transformer (a **structure pack**, not included); EMX is a simulation, not a measurement. The last image uses the bundled synthetic RLC example.*
+*The bundled synthetic RLC example, not a measurement.*
 
 ## Requirements
 
-Use an existing **Python 3.11+** with Tk, NumPy and Matplotlib. The shared theme itself supports Python 3.6+ and Tk 8.5/8.6. This release was checked on Linux with Python 3.11, NumPy 2.4 and Matplotlib 3.10; no environment or system component is installed by the launchers. Flux's geometry CLI uses only the standard library.
+Flux itself needs an existing **Python 3.7+** with Tk; its geometry and CLI use only the standard library; EMX runs and their checks also need NumPy. The bundled **SNPFit Studio** needs **Python 3.11+** with NumPy and Matplotlib. The shared theme supports Python 3.6+ and Tk 8.5/8.6. Checked on Linux with Python 3.11, NumPy 2.4 and Matplotlib 3.10; no environment or system component is installed by the launchers.
 
-Cadence Virtuoso/Ocean, EMX, stream export tooling, Spectre, a valid license environment and your own technology data are optional external requirements for the corresponding native operations. They are **not included**. Offline preview, synthetic examples and numerical SNPFit work without EDA software. Native execution is not part of this release's verification.
+Cadence Virtuoso/Ocean, EMX, stream export tooling, Spectre, a valid license environment and your own technology data are optional external requirements for the corresponding native operations. They are **not included**. Offline preview, synthetic examples and numerical SNPFit work without EDA software. The included tests mock the native tools.
 
 ## Quick start
 
@@ -191,21 +175,27 @@ SNPFIT_PYTHON=python3 ./snpfit_launcher/launch gui --runtime ./local-runtime
 python3 -B examples/generate_synthetic.py
 ```
 
-To inspect the synthetic campaign (an ideal coupled-inductor replay; its design labels refer to a transformer model that is not built in), open **EM simulation**, choose **More → Open earlier results…** and select `examples/campaign`. A heatmap of the two swept parameters appears; **Edit…** changes the metric (Vertical = `Qp`) or the frequency. Values are reconstructed from the retained ideal-circuit SNPs. Geometry labels are illustrative, not EM predictions, and native candidate actions are disabled for this replay.
+To inspect the synthetic campaign (a replay of ideal inductor circuits), open **EM simulation**, choose **More → Open earlier results…** and select `examples/campaign`. A heatmap of the two swept parameters appears; **Edit…** changes the metric (Vertical = `Q`) or the frequency. Values are reconstructed from the retained ideal-circuit SNPs. Geometry labels are illustrative, not EM predictions, and native candidate actions are disabled for this replay.
 
 ## Structure packs
 
-The open-source edition ships one built-in structure, the **differential inductor**. Everything else plugs in as a structure pack: a Python file (or package) with a `register(flux)` function that calls `flux.register_model(definition, builder)`.
+One structure is built in, the **differential inductor**. Everything else plugs in as a structure pack: a Python file (or package) with a `register(flux)` function that calls `flux.register_model(definition, builder)`.
 
 ```sh
 # load packs from a folder (or list pack files), then start Flux
 FLUX_PACKS=/path/to/packs python3 -B app.py --example
 
 # or install a pack permanently; packs/ is git-ignored apart from its README
-cp my_transformer_pack.py packs/
+cp my_structure_pack.py packs/
 
 # see which packs loaded, which models they added, and any load errors
 python3 -B flux_cli.py packs
+
+# one-command install, check, removal; build a ZIP from a pack folder
+python3 -B flux_cli.py packs install my_pack.zip --trust-code
+python3 -B flux_cli.py packs verify [ID]
+python3 -B flux_cli.py packs remove ID
+python3 -B flux_cli.py packs pack path/to/pack_dir
 ```
 
 What a pack gets for free:
@@ -251,7 +241,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md). Current counts: Flux 979 passed, 14 skipped (mostly cases that need a second native account); SNPFit 163 passed, 1 skipped.
+Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md).
 
 ## Limitations
 
@@ -260,7 +250,14 @@ Use your own private X display when reproducing these checks. The 3D tests use a
 - Touchstone support requires positive real reference impedances and explicit port mapping. Mixed-mode/compressed matrices are rejected.
 - Numerical acceptance uses the actual source samples and the chosen fixture. Sparse samples cannot certify unresolved resonance or continuous broadband accuracy.
 - SNPFit winding drawings are schematic illustrations; S data alone does not identify physical metal layers.
-- Native tools, licenses, technology association and another machine's ABI remain user responsibilities. This release was verified with examples/mocks only.
+- Native tools, licenses, technology association and another machine's ABI remain user responsibilities. The included tests use examples and mocks only.
+
+## Documentation
+
+- [Moving to another workspace or machine](docs/PORTABILITY.md): discovery, the Virtuoso layout menu, `flux_config.sh`, startup diagnostics.
+- [EM simulation and optimization](docs/EMX_STUDIO.md): run types, sampling, settings, objectives, results, resource observations.
+- [Passive models](docs/PASSIVE_MODELS.md): model and dimension reference, shielding, native OA writing, parameter files, offline feasibility checks.
+- [Flux API and CLI](docs/FLUX_API.md), [interface file draft](docs/INTERFACE_V1_DRAFT.md), [structure packs](docs/STRUCTURE_PACKS.md), [technology files](docs/TECHNOLOGY.md).
 
 ## RF-FIELDWORK
 

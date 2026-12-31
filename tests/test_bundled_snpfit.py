@@ -12,7 +12,7 @@ class BundledSNPFitTests(unittest.TestCase):
     def test_default_discovery_uses_the_bundled_copy(self):
         from flux_results import discover_snpfit
         environment = {k:v for k,v in os.environ.items() if k != 'TFGEN_SNPFIT_ROOT'}
-        with patch.dict(os.environ, environment, clear=True):
+        with patch.dict(os.environ, environment, clear=True), patch('edition_data.get', return_value=None):
             self.assertEqual(discover_snpfit(), ROOT/'snpfit_launcher')
 
     def test_existing_interpreter_command_name_launches_real_cli(self):

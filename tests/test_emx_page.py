@@ -415,13 +415,13 @@ class GuiTests(unittest.TestCase):
         self.page.objectives.insert('1.0','L, 1e9, minimize\nQ, 1e9, minimize\nL, 2e9, minimize\nQ, 2e9, minimize')
         self.page._add_row(dict(id='a',status='completed',feasible=True,violation=0,objectives=[1,1,1,1],metrics=[dict(frequency_hz=1e9,L=1,Q=1),dict(frequency_hz=2e9,L=2,Q=2)]))
         self.page._refresh_chart_choices();self.page.add_all_pairs();self.root.update()
-        self.assertEqual(len(self.page.charts),6);self.assertEqual(len(self.page.chart_notebook.tabs()),6)
+        self.assertEqual(len(self.page.charts),6);self.assertEqual(len(self.page.chart_notebook.tabs()),1)
         pairs={((c['spec']['x'],c['spec']['x_frequency_hz']),(c['spec']['y'],c['spec']['y_frequency_hz'])) for c in self.page.charts}
         self.assertIn((('L',1e9),('L',2e9)),pairs)
-        self.page.chart_notebook.select(5);self.root.update()
+        self.page._activate(self.page.charts[5]);self.root.update()
         self.assertIs(self.page._current_chart(),self.page.charts[5])
-        self.assertIn('GHz',self.page.chart_notebook.tab(5,'text'))
-        self.page.delete_chart();self.root.update();self.assertEqual(len(self.page.chart_notebook.tabs()),5)
+        self.assertIn('GHz',self.page.charts[5]['title'].get())
+        self.page.delete_chart();self.root.update();self.assertEqual(len(self.page.charts),5)
         self.page._clear_charts();self.assertEqual(len(self.page.chart_notebook.tabs()),0)
 
     def test_optional_none_slice_survives_chart_selection_and_update(self):
@@ -443,7 +443,7 @@ class GuiTests(unittest.TestCase):
         with mock.patch.object(window,'after',return_value=None):app=TransformerApp(window)
         window.geometry('1024x700');app.workspace_tabs.select(app.emx_page);self.root.update()
         page=app.emx_page;page.source={'fields':[]}
-        page.campaign=type('Campaign',(),dict(is_running=False,config=dict(mode='optimize',objectives=[dict(metric=m,frequency_hz=1e9) for m in ('L','Q','k')],emx=dict(frequencies_hz=[1e9])),source={'fields':[]}))()
+        page.campaign=type('Campaign',(),dict(is_running=False,events=queue.Queue(),config=dict(mode='optimize',objectives=[dict(metric=m,frequency_hz=1e9) for m in ('L','Q','k')],emx=dict(frequencies_hz=[1e9])),source={'fields':[]}))()
         page._new_chart(dict(mode='optimize',x='L',y='Q',color='k',x_frequency_hz=1e9,y_frequency_hz=1e9,color_frequency_hz=1e9));page.update_plot();self.root.update()
         plot=page.charts[0]['plot'];self.assertFalse(page.manager_open.get());self.assertGreaterEqual(plot.winfo_height()-plot.top_margin-40,80)
         for button in page.chart_toolbar_buttons:self.assertLessEqual(button.winfo_rootx()+button.winfo_width(),page.winfo_rootx()+page.winfo_width())
@@ -468,6 +468,33 @@ class GuiTests(unittest.TestCase):
         self.page._drain_discovery();self.assertEqual(self.page.v['process_file'].get(),'/auto/proc')
         config=self.page.config()['emx'];self.assertEqual(config['emx_executable'],'/manual/emx');self.assertEqual(config['process_file'],'/auto/proc')
         self.assertEqual(config['options_text'],'--3d=-*')
+
+    def test_process_file_is_shown_as_automatic_or_by_hand_and_clearing_finds_it_again(self):
+        import time
+        self.current['identity']=dict(technology='tech',workspace='/tmp');self.current['runtime']={}
+        def discover(technology,runtime,overrides):
+            mine=overrides.get('process_file')
+            return dict(emx_executable='/auto/emx',process_file=mine or '/auto/proc',process=dict(path=mine or '/auto/proc',source='user' if mine else 'auto',
+                        found_by='EMX setting process_file' if mine else 'site folder /auto',status='NOT_APPROVED_AS_DEFAULT',note='Trial only.',candidates=[]))
+        def settle():
+            deadline=time.monotonic()+2
+            while self.page._discovery_queue.empty() and time.monotonic()<deadline:time.sleep(.01)
+            self.page._drain_discovery()
+        origin=lambda:self.page.path_origins[1].get()
+        with mock.patch('emx_adapter.discover_config',side_effect=discover):
+            self.page.refresh_source();settle()
+            self.assertEqual((self.page.v['process_file'].get(),origin()),('/auto/proc','automatic'))
+            self.assertIn('site folder /auto',self.page.discovery_text.get());self.assertIn('NOT_APPROVED_AS_DEFAULT',self.page.discovery_text.get())
+            self.assertFalse(self.page._files_problem)             # a mark on the file is information, not a question
+            self.assertEqual(self.page.config()['emx']['process_found'],dict(path='/auto/proc',source='auto',found_by='site folder /auto'))
+            self.assertNotIn('process_file',self.page.shared_files())
+            self.page.v['process_file'].set('/my/proc');self.assertEqual(origin(),'by hand')
+            self.page._paths_edited();settle()
+            self.assertEqual((self.page.v['process_file'].get(),origin()),('/my/proc','by hand'))
+            config=self.page.config()['emx'];self.assertEqual(config['process_file'],'/my/proc');self.assertNotIn('process_found',config)
+            self.page.v['process_file'].set('');self.assertEqual(origin(),'')
+            self.page._paths_edited();settle()
+            self.assertEqual((self.page.v['process_file'].get(),origin()),('/auto/proc','automatic'))
 
     def test_technology_switch_clears_only_old_automatic_paths_before_discovery(self):
         self.current['identity']=dict(technology='tech1',library='lib1',workspace='/tmp')
@@ -534,19 +561,19 @@ class GuiTests(unittest.TestCase):
     def test_display_columns_follow_structure_and_legacy_all_frequencies(self):
         self.current['definition']=dict(emx_metrics=['L','Q'])
         self.page.refresh_source()
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','values'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','SRF','values'))
         self.current['definition']=dict(emx_metrics=['Lp','Ls','k','Qp','Qs'])
         self.page.refresh_source()
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','Lp','Ls','k','Qp','Qs','values'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','Lp','Ls','k','Qp','Qs','SRFp','SRFs','values'))
         self.current.pop('definition');self.page.refresh_source()
         self.page._add_row(dict(id='legacy',status='completed',metrics=[dict(frequency_hz=1,L=1),dict(frequency_hz=2,Q=2)]))
-        expected=('status','L','Q','values')
+        expected=('status','L','Q','SRF','values')
         self.assertEqual(self.page.results.cget('displaycolumns'),expected)
         self.page.sample_frequency.set('2.0');self.page._refresh_results()
         self.assertEqual(self.page.results.cget('displaycolumns'),expected)
         self.page._add_row(dict(id='another',status='completed',metrics=[dict(frequency_hz=1,Lp=3)]))
-        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','Lp','values'))
-        self.assertEqual(tuple(self.page.results.cget('columns'))[-7:],('L','Q','Lp','Ls','k','Qp','Qs'))
+        self.assertEqual(self.page.results.cget('displaycolumns'),('status','L','Q','Lp','SRF','SRFp','values'))
+        self.assertEqual(tuple(self.page.results.cget('columns'))[-10:],('L','Q','Lp','Ls','k','Qp','Qs','SRF','SRFp','SRFs'))
 
     def test_multicurve_legend_and_stable_selection(self):
         self.page.refresh_source();self.page.axes={
@@ -680,7 +707,7 @@ class GuiTests(unittest.TestCase):
     def test_default_output_follows_workspace_but_explicit_path_is_preserved(self):
         self.current['identity']=dict(workspace='/tmp/project-a')
         self.page.refresh_source()
-        suffix=Path(__import__('emx_page').__file__).resolve().parent.name+'_runtime'
+        suffix='flux_runtime'                    # no version or folder name in it
         self.assertEqual(self.page.v['output'].get(),str(Path('/tmp/project-a')/suffix/'emx_campaigns'))
         self.current['identity']['workspace']='/tmp/project-b';self.page.refresh_source()
         self.assertEqual(self.page.v['output'].get(),str(Path('/tmp/project-b')/suffix/'emx_campaigns'))

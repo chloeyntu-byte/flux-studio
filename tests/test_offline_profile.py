@@ -51,7 +51,7 @@ class OfflineProfileTests(unittest.TestCase):
             actual = hydrate_row(row)
             self.assertNotIn('data_error', actual)
             self.assertEqual(len(actual['metrics']), 41)
-            self.assertGreater(actual['metrics'][0]['Qp'], 0)
+            self.assertGreater(actual['metrics'][0]['Q'], 0)
 
     def test_invalid_via_is_rejected_before_geometry(self):
         data = json.loads(EXAMPLE.read_text())

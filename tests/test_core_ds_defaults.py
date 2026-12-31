@@ -170,7 +170,7 @@ class BaselineChangedKeysTests(unittest.TestCase):
             given = {'model': model, 'parameters': dict(self.SHIELDS), 'layers': {}}
             params = flux_api.normalize(given, stored=True)['parameters']
             for field in flux_api._models()[model]['parameter_schema']:
-                name, current = field['name'], params.get(field['name'])
+                name, current = field['name'], params.get(field['name'], field.get('default') if field.get('options') else None)
                 if field.get('options'):
                     values = [o for o in field['options'] if o != current][:1]
                 elif isinstance(field.get('default'), bool) or isinstance(current, bool):

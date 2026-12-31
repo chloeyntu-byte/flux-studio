@@ -24,15 +24,16 @@
 # installed elsewhere; no tool, PDK or global shell configuration is modified.
 # export TFGEN_EMX='emx'  # Or the actual executable path.
 # export TFGEN_EMX_CONFIG='../local_emx/emxconfig.il'
-# export TFGEN_EMX_PROCESS='../local_emx/matching_process.proc'
-# export TFGEN_EMX_LAYER_MAP='../local_emx/matching_layer_map'
+# export TFGEN_EMX_PROCESS='../local_emx/matching_process.proc'  # Instead of the file found automatically.
+# export TFGEN_LAYER_MAP='../local_emx/matching_layer_map'   # stream layer map for every solver; blank = auto-detect
+# export TFGEN_EMX_LAYER_MAP='../local_emx/matching_layer_map'   # older name, still accepted
 # export TFGEN_STRMOUT='strmout'
 
 # Automatic dependency discovery normally makes these fields unnecessary.
 # Explicit confirmed custom-Python dependencies remain authoritative overrides.
 # Keep Cadence libraries out of Tk.
 # The probe and actual GUI use these same optional interpreter-specific values.
-# Use ./launch.sh --diagnose for startup diagnostics.
+# See docs/PORTABILITY.md for startup diagnostics and the meaning of these fields.
 # export TFGEN_PYTHON_LD_LIBRARY_PATH='../python/lib'
 # export TFGEN_PYTHONHOME='../python'
 # export TFGEN_PYTHONPATH='../compatible_python_modules'
@@ -54,8 +55,11 @@ export FLUX_VL3D_PYTHONPATH="${FLUX_VL3D_PYTHONPATH:-}"
 # when the path is missing or not executable.
 # export FMP_APP="/path/to/fmp-app"
 
-# Optional external EM solver and server submission (EM settings: Solver = External solver,
-# Jobs = Submit to server).  Flux ships no values here; fill in your own.  See docs/FLUX_API.md, section 13.
+# Optional model fitter checkout for quick models and tuning (also FMP_ROOT); relative to the project directory.
+# export FLUX_FMP_ROOT="../fmp"
+
+# Optional external EM solver and server submission (EM settings offers the solver once its
+# command is set here; Jobs = Submit to server).  Flux ships no values here; fill in your own.  See docs/FLUX_API.md, section 13.
 # FLUX_EXTERNAL_SOLVER: the solver executable ({exe}); else a name or path written in the command template.
 # export FLUX_EXTERNAL_SOLVER="/path/to/your_em_solver"
 # The command template; placeholders such as {exe} {gds} {top} {tech} {ports} {include} {freqs} {corners}

@@ -33,7 +33,7 @@ class ParameterFileTests(unittest.TestCase):
         # reinterpret them as the built-in differential inductor.
         isolate_packs(self, disable=True)
         # v1.3: a pre-model-id file migrates to coplanar_transformer (same_side_paired 1:1), which its pack provides.
-        with self.assertRaisesRegex(ValueError, 'coplanar_transformer.*structure pack'):
+        with self.assertRaisesRegex(ValueError, 'coplanar_transformer.passive is not installed'):
             backend.normalize_design({})
         return
         register_temporary_model(self, dict(
@@ -46,7 +46,7 @@ class ParameterFileTests(unittest.TestCase):
 
     def test_unavailable_pack_model_is_reported_with_a_pack_hint(self):
         isolate_packs(self, disable=True)
-        with self.assertRaisesRegex(ValueError, 'structure pack'):
+        with self.assertRaisesRegex(ValueError, r'Pack \w+\.passive is not installed'):
             backend.normalize_design({'model': 'transformer_implicit'})
 
     def legacy_design(self, model='legacy_pair'):
@@ -126,8 +126,8 @@ class ParameterFileTests(unittest.TestCase):
         self.assertEqual([m['id'] for m in definitions], ['differential_inductor', EXAMPLE_MODEL])
         definitions[0]['defaults']['pgs_extent'] = 999
         definitions[1]['parameter_schema'].clear()
-        self.assertEqual(backend.models()[0]['defaults']['pgs_extent'], 95)
-        self.assertEqual(backend.models()[1]['defaults']['pgs_extent'], 95)
+        self.assertEqual(backend.models()[0]['defaults']['pgs_extent'], None)
+        self.assertEqual(backend.models()[1]['defaults']['pgs_extent'], None)
         self.assertTrue(backend.models()[1]['parameter_schema'])
         definitions[1]['structures'][0]['id'] = 'tampered'
         self.assertEqual(backend.models()[1]['structures'][0]['id'], 'compact')

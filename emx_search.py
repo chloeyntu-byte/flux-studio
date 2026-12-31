@@ -107,7 +107,7 @@ class SearchSpace:
             raise ValueError('duplicate field descriptors')
         self._axes = []
         seen = set()
-        groups = {}
+        groups = {}                     # paired axes (same group) share one dimension and move point by point
         for spec in axis_specs:
             if not spec.get('enabled', True):
                 continue
@@ -117,17 +117,17 @@ class SearchSpace:
             seen.add(name)
             values = _axis_values(spec, descriptors[name])
             group = str(spec.get('group') or '')
-            signature = (spec.get('sampling', 'linear'), tuple(spec.get('values') or [])) if spec.get('sampling') == 'choices' else (spec.get('sampling', 'linear'), spec.get('minimum'), spec.get('maximum'), spec.get('count'), spec.get('step'))
             if group and group in groups:
-                dimension, prior_signature = groups[group]
-                if signature != prior_signature or len(values) != len(self._axes[dimension][0][1]):
-                    raise ValueError('paired axes must have identical sampling and points')
+                dimension = groups[group]
+                first, points = self._axes[dimension][0]
+                if len(values) != len(points):
+                    raise ValueError('paired axes need the same number of values: %s has %d, %s has %d'
+                                     % (first, len(points), name, len(values)))
                 self._axes[dimension].append((name, values))
             else:
-                dimension = len(self._axes)
-                self._axes.append([(name, values)])
                 if group:
-                    groups[group] = (dimension, signature)
+                    groups[group] = len(self._axes)
+                self._axes.append([(name, values)])
         self.dimensions = len(self._axes)
         self.lengths = tuple(len(axis[0][1]) for axis in self._axes)
         self.size = 1

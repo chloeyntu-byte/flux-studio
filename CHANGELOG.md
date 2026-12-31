@@ -1,5 +1,75 @@
 # Changelog
 
+## v1.5.0 — 2026-12-31
+
+- EM settings has no *Solver* row while EMX is the only solver. It appears when a command template of your own is configured or a solver pack is installed.
+- **Fixed: a Passive_TOP solve could fail at its last check** because Spectre started as a 32-bit program (*libelf.so.1*, exit 127) when Flux had no site setup. Spectre now runs as 64-bit unless you choose otherwise, and a flow tries it before anything is drawn or solved (`spectre_unavailable`).
+- While Flux waits for a lock or queue to read a library, the empty layout view says for what and how long. When the read fails, it says why and has *Try again*.
+- EM page: a result below a PDK rule shows the rule in the *Status* column. Loaded results say with which frequencies and mesh they were solved; the settings beside *EM settings…* are then marked *Next run*.
+- Fixed: a dialog (for example *Load library*) could cut off its buttons when its text got longer after opening. It now grows.
+- The *Leg pins* list is as wide as its pin names need.
+- **A result of a sweep or optimization can become a coil of Passive_TOP**: select it (table or Pareto point) and press *Use in Passive_TOP*. Choose the magnetic; the window lists the sizes that change. Place, leg contacts, taps and target inductance stay. The Passive_TOP page names the result and the changes, *Undo* goes back, and a run uses a changed copy of the interface in its own folder; your file is not written.
+- Passive_TOP page: the layout cell has a name field. A cell that is in the library already is reported before the run, and the next free name is filled in.
+- EM page: results below a width or spacing rule of the PDK are marked in the table (*breaks PDK rule: …*). They still take part in the ranking.
+- EM page: loading earlier results sets the run type (single, sweep, optimization) to that of the results.
+- *Fit parametric model* says at once that results with leg pins cannot be fitted and what to run instead.
+- **Fixed: several leg pins on one leg stopped EMX** (*not allowed to be on the same edge*). Two or more pins inside a leg that have no port kind are now fed from below. The *Leg pins* panel shows the kind of every pin (*EMX port*); a pin at the free end can be fed through the end or from below. A single such pin per leg stays as before.
+- **Fixed: a hand-off without sizes could open with a ring too narrow for its link to the shield** (*Ring width must be at least …*). The ring is widened to what the library needs and the import note says so. Sizes that a file gives are not touched.
+- **Fixed: *Fit parametric model* in the *More* menu often did not react to a click**, because the page refreshed the entry under the pointer.
+- **Fixed: the model fitter refused layouts with a shield or ring** since ground pins are ports (*port_roles_invalid*). Its recognition page shows them as grounded.
+- EM page: a failed run says why, in the status line and in the table (the solver's last words, or that the command never started). While a run waits for a lock or a queue it says *queued, waiting for …*; Passive_TOP runs do the same.
+- EM page: charts over frequency stay when the next run is of another type (sweep, optimization); charts that cannot show the new results are replaced by a fitting one. Before, they went blank with *chart mode does not match campaign*.
+- Model fitter, *write into an existing cell*: the pin of the cell that takes the substrate and shield can be named (for example `GND`); before, only `gnd!` or a pin called `SUB`.
+- The Passive_TOP page shows the frequency list, process file and other solver settings a profile brings.
+- The buttons of the *Leg pins* panel stay in place when the note below changes.
+- **Fixed: a PGS ground lead could be wider than its metal allows** when the TOP lists a long sideways run as part of its stack; it is now at most the maximum width. Any Passive_TOP shape above the maximum width of its metal is refused (`assembly_metal_width`).
+- Fixed: a Cadence batch stopped at its time limit could leave a Virtuoso process behind; the whole session is now ended.
+- Flow profiles take `gds_check`, a command (for example a foundry DRC) that must pass on the streamed GDS before EMX starts.
+- The model fitter (fmp) can come with Flux in `fmp/` and is then used without any setting, by *Fit parametric model*, the quick model and tuning. `FLUX_FMP_ROOT` and `FMP_APP` still choose another copy.
+- Fixed: the inductance check after a Passive_TOP solve failed (*unknown design_l_nh winding roles*) for a pack inductor with parameters named like those of a transformer.
+- Passive_TOP: `active.leg_branches` draws side runs from a leg to contacts beside it, on one or several metals, as part of the EM solve. Contacts on a TAP that leaves sideways are accepted where its metal is.
+- Passive_TOP: a `pgs_ground` pin beside the coil on its horizontal axis gets a straight sideways shield lead; before, it was refused (`assembly_pgs_riser`).
+- `flux_cli.py flow --resume-checks`: after a good solve whose nport checks failed (Spectre did not start), run only the checks again and rewrite the receipt; no new solve.
+- **Changed EM page charts.** Charts are tiles on a page (at most three in a row, four as two by two) or on a page of their own (*Add to*). With **Frequency** on the horizontal axis every result is one curve; the **Curves** list shows and hides them. The chart settings are one row, *New chart…* and *Edit…* open and close them; the *Close* and *Frequency plot* buttons are gone.
+- **History of EM runs** at the bottom of the EM settings: table, charts and ranges of every single run, sweep and optimization are kept in `<workspace>/flux_runtime/emx_history`, to load or delete. Run folders from before are listed too. S-parameter files are not copied.
+- The results table shows the self-resonance frequency (SRF, SRFp, SRFs): the first crossing from inductive to capacitive between solved points, or `> highest solved frequency`.
+- Sweep and optimization: **Pair** moves the selected parameters point by point (each with its own range, same number of values) and replaces *Change together with*; saved settings with a `group` load as pairs.
+- Inductance targets and limits are typed in **pH** on the page; saved settings, goal text and requests keep nH.
+- **Fixed: Create schematic failed** on S-parameters with a 0 Hz point (*Invalid sampled band*), without `CDS_AUTO_64BIT` in the environment (*Native Spectre replay failed*) and, with the bundled SNPFit, on some tapped inductors (*Saved center-path wire geometry differs*). Refusals are reported in words; **Open SNPFit** also works for layouts that no SNPFit model covers.
+- `passive.em.magnet_dots` names the dotted terminals of each magnet after an EMX solve, from the sign of the mutual inductance.
+- Loading a design resets fields the file leaves at their default (for example the TAP lead end); before, the value of the former draft stayed.
+- Magnets that share a net inside Passive_TOP are joined in metal (`joined`, in the interface `passive.joined`). Two centre TAPs of one magnet can be joined the same way, and `layers` puts the run on several metals in parallel.
+- An underpass on the ring's own metal (for example the top metal, for a higher Q) is refused where the ring would touch it; `passive.magnets[].layer_bounds` gives the box of each metal of a magnet for the layout around it.
+- **Every pin is a port of the S-parameters, with every solver**: a layout with six pins gives an `.s6p`, ground pins included (EMX held them fixed and left them out before). The page no longer has the option *Ground pins are ports too*. L, Q and k are computed with the ground ports at 0 V and stay the same. Passive_TOP keeps its own port list.
+- **One run folder for every version**: `<workspace>/flux_runtime` instead of `<folder name>_runtime`. Older folders stay where they are; *Open earlier results…* opens campaigns from them.
+- **Fixed: results of a solver that writes the ground pins as ports showed "no S-parameters"**. The run completed, but the copy in `results/` got the extension of the signal count (`.s4p` for six ports) and the page could not read it. The copy is now named after the real port count, and L, Q and k are computed with the ground ports shorted to the reference, as EMX does. SNPFit gets the same. Earlier results open with *Open earlier results…*; no new run is needed.
+- **Fixed: a start in a workspace with many libraries seemed to hang** ("Reading the library…", empty library list). Flux opened every library of the `cds.lib` in Virtuoso, one after the other. A plain start now lists the libraries from the `cds.lib` text and opens only the one you choose; it loads the library used last in that workspace, or the only one you can write to, without asking. Missing, locked and foreign libraries no longer matter; a folder on a dead network mount counts as missing after 3 seconds.
+- **The EMX process file is found automatically**: the `emxconfig.il` entry of the attached technology, then the folders listed for it in `flux_site.json` (`emx_process_folders`). A file set in EM settings or `TFGEN_EMX_PROCESS` always comes first; one that does not exist is an error. The page marks the file *automatic* or *by hand*; clearing the field goes back to automatic. A `CANDIDATE.json` that says a file is not approved is recorded and shown, and no longer stops a run. Each run records the file, how it was found and what else was found (`process` in `job.json`, `flow.json` and the EM record); the same file gives the same hashes either way.
+- `flux_cli.py process-file --technology LIB` says which EMX process file a run would use and where it was looked for, without starting EMX.
+- The automatic PGS and ring sizes are measured from the outermost turn also where leads cross or return outside it. `body_extent` and `coil_bounds` are unchanged. A ring that would meet such a lead on its own metal is drawn just clear of it, with a warning.
+- **The underpass and TAP metals follow what fits.** A design that does not name them is drawn on another metal where the library default has no room for its via landing or wires, one role changed if that is enough, else both, so that a design never fails that would draw with one of the two named; the warnings `crossing_layer_auto` and `tap_layer_auto` name both metals and what was missing. On the Layout page both rows have an *Automatic* switch and show `auto · <metal>`; picking a metal fixes it. Saved designs, layouts and EM runs name the metals used. A metal named by the design is never replaced. When nothing draws, the error lists the metals tried and why each fails.
+- **Crossovers fold around the coil.** Where a small inner turn, a large spacing or a via landing larger than the wire left no room on the straight edge, the underpass now follows the octagon on its own metal and lands further down; pads may be wider than the wire, off its centre or shorter (`crossover.py`, `docs/CROSSOVERS.md`). The differential inductor uses it (`metrics.crossover_plan` says how each X was drawn); designs that could be drawn before keep their exact shapes. When it still does not fit, `crossover_room` and `via_width` name the missing um and the value that works.
+- The PGS-to-ring connection keeps the PDK spacing to the legs: without room for its two vias side by side they are turned (ring wide enough) or land on another flank of the ring; otherwise an error names the sizes that work. A gap between two nets one grid step below the rule is reported.
+- The shield and the ground ring follow the coil: left blank (new designs), the PGS reaches 10 µm and the inner ring edge 30 µm beyond the outermost turn, also for every candidate of a sweep. The field shows the size in use; a number sets it by hand. Existing files keep their sizes.
+- A paired 1:1 winding may be as thin as its metal allows (warning, as for the other drawings).
+- A design that cannot be drawn is refused within about a second; a diameter named in the message has been checked and may be a little above the smallest one.
+- One code tree: the modules for the interface file (`interface_v1`), layer roles, passive auto-tuning (`passive_tune`), the Passive_TOP flow (`flux_flow`) and quick models (`flux_quick`) and SNPFit are in every copy; without an installed model fitter `quick_model` / `passive_tune` report `fmp_unavailable`.
+- Structure packs install and remove with one command: `flux_cli.py packs install ZIP --trust-code | remove ID | pack DIR-or-ID | verify [ID] | list`. Packs have a manifest in the shared format `vco.pack.v2` with an id `<name>.passive`, versions and needed packs.
+- A design, campaign or interface whose structure is not installed names the missing pack.
+- **Passive_TOP page**: open an interface file or a run profile (`gui --interface`, `gui --profile`), see the assembled passives and the state of the EM record, check, draw or simulate them.
+- **Export…** collects the files for the next tool: design, S-parameters with their ports, updated interface, GDS with a report of the coil positions. **More > Packs…** installs, removes and checks packs.
+- A run folder Flux may not enter is reported as a missing permission, no longer as a symbolic link.
+- `campaign.json` records which Flux ran it (`producer`: tool, version, commit, dirty); the record of each result names its format (`flux.emx.candidate.v1`).
+- `tune` accepts the leg-limits file of the layout generator as it is.
+- `flux_cli.py describe --json` lists what each command reads and writes and which tool is at the other end; the same table is in `docs/FLUX_API.md`.
+- The command wrapper (`--command-wrapper`, `VCO_COMMAND_WRAPPER`) runs in the caller's environment; time spent waiting for it is no longer counted against the time limits.
+- A SKILL error ends the Virtuoso batch at once instead of running into the timeout; the message quotes the error line.
+- Virtuoso batches use a private virtual display (`CDS_NOGRAPH_DISPLAY`).
+- The process file, layer map and tools chosen in `emx.options` of a flow also apply to the GDS stream stage.
+- `keepouts[].provisional` is a marking only and no longer part of the EM dependency hash; existing hashes stay.
+- The launcher prefers a Python that has numpy, and an EM job without numpy stops before the layout export and says how to choose the interpreter (`TFGEN_PYTHON`). Before, every simulation was solved and then failed on reading its result.
+- Structure packs for Flux 1.4 need new versions: the structure-pack API is 2.1.
+
 ## v1.4.0 — 2026-12-23
 
 - **New interface.** Two pages: **Layout** and **EM simulation**. The preview follows while you type; validation is one line with the details behind **Show**; library, files and rarely used actions moved to the title bar and **More**. Every setting explains itself on hover.

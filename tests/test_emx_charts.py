@@ -64,6 +64,13 @@ class ChartsTest(unittest.TestCase):
         spec['color_frequency_hz'] = 2*F+1
         with self.assertRaises(ValueError): build_chart(spec,SOURCE,config,rows)
 
+    def test_curves_over_frequency_fit_every_run_and_others_say_what_to_do(self):
+        config = dict(mode='optimize', axes=[axis('a')], objectives=[dict(metric='L',frequency_hz=F)])
+        rows = [row('r',{'a':1})]
+        self.assertTrue(build_chart(dict(mode='sweep',x='@frequency',y='L'),SOURCE,config,rows)['series'])
+        with self.assertRaisesRegex(ValueError,'shows sweep results .* from an optimization: remove it'):
+            build_chart(dict(mode='sweep',x='a',y='L',y_frequency_hz=F),SOURCE,config,rows)
+
     def test_surface_measured_vertices_duplicates_and_degeneracy(self):
         config = dict(mode='optimize', objectives=[dict(metric=m,frequency_hz=F) for m in ('L','Q','Lp')])
         spec = dict(x='L',x_frequency_hz=F,y='Q',y_frequency_hz=F,z='Lp',z_frequency_hz=F)

@@ -1,5 +1,5 @@
 """Product adapters for the unmodified RF-FIELDWORK theme."""
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 
 def bind_status(variable, chip, busy=lambda: False):
     def refresh(*_):

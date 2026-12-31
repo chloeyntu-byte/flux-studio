@@ -8,11 +8,13 @@ everything that depends on one structure.
 
 ## Built-in packs
 
-The structures Flux ships are built-in packs in `builtin_packs/`, always loaded, in the fixed order of
-`builtin_packs.ORDER` (the catalog order; `catalog_sha256` depends on it).  `builtin_packs/_rules/` is shared by the
-packs (rules and drawing engines) and is not a pack itself.
+The structures other than the differential inductor are built-in packs in `builtin_packs/`. Every one that is
+installed there is always loaded, in the fixed order of
+`builtin_packs.ORDER` (the catalog order; `catalog_sha256` depends on it).  The rules and
+drawing engines they share are a pack of their own, `winding_rules.passive`: it registers no structure, and the packs that
+use it name it in `requires`.  When it is missing, those packs are passed over and `flux_cli.py packs list` says why.
 
-The symmetric differential inductor is in every edition: its pack is `differential_pack.py` beside the core, and a tree
+The symmetric differential inductor is always there: its pack is `differential_pack.py` beside the core, and a tree
 without `builtin_packs/` has only that structure.
 
 Packs load once per process, on the first read of a model registry or rule table (`structure_rules.packs_ready`), so
@@ -42,6 +44,33 @@ built-in packs stay.
 
 ## Installing a pack
 
+Structure packs can be added and removed with one command each:
+
+```sh
+python3 -B flux_cli.py packs install my_pack.zip --trust-code   # install a pack archive
+python3 -B flux_cli.py packs list [--json]         # every pack: id, version, structures, needed packs, errors
+python3 -B flux_cli.py packs verify [ID]           # check installed packs
+python3 -B flux_cli.py packs remove ID             # remove a pack
+python3 -B flux_cli.py packs pack path/to/pack_dir # build an installable ZIP from a pack folder
+python3 -B flux_cli.py packs                       # external packs only, with load errors
+```
+
+`install` needs `--trust-code`: a pack is Python that runs inside Flux, so install only packs you trust.  A pack folder may carry a manifest `pack.json`
+(`vco.pack.v2`, the format the related tools share):
+
+```json
+{"schema": "vco.pack.v2", "id": "my_coil.passive", "kind": "passive", "family": "my_coil", "version": "1.0", "order": 100,
+ "name": {"en": "My coil"}, "summary": {"en": "What it draws."}, "license": "MIT",
+ "requires": [{"id": "other_pack.passive", "version": ">=1.0,<2"}],
+ "provides": {"structures": ["my_coil"]}}
+```
+
+The folder has the name before the dot.  The pack id is not a structure id: design files, campaigns and interface files name
+structures only.  `packs pack` writes a manifest for a pack that has none; commands accept the id or the name.  One ZIP can
+hold several packs (`--with-requires` adds the ones a pack needs); packs for other tools in it are left alone.  ZIPs of the
+former format `flux.pack.v1` still install.  `FLUX_PACKS` may also name a folder laid out as `<kind>/<name>/`, shared with
+other tools; Flux loads the kind `passive` from it.
+
 A pack is either a single `*.py` file or a package directory containing
 `__init__.py`. Flux looks for packs in this order:
 
@@ -70,8 +99,8 @@ model it registered before failing is removed again, and the built-in models
 keep working. `FLUX_PACKS_DISABLE=1` starts Flux with built-in models only.
 
 Design files and campaigns refer to models by id. Opening a file whose model
-comes from a pack that is not installed gives an explicit "load the structure
-pack" error instead of guessing a substitute.
+comes from a pack that is not installed names that pack (`<name>.passive`)
+instead of guessing a substitute.
 
 ## Writing a pack
 
@@ -131,7 +160,7 @@ The `flux` object passed to `register` provides:
 | `geometry` | The shared engine: `GeometryBuilder`, `postprocess_geometry`, `validate_geometry`, `polygon_distance`. |
 | `technology` | Technology helpers (`drawing_grid`, `spacing_for`, ...). |
 | `builtin_definitions`, `build_builtin` | Reuse or wrap the built-in differential inductor. |
-| `pack_path`, `api_version` | The pack's own location and the API version (1). |
+| `pack_path`, `api_version` | The pack's own location and the API version (2). |
 
 **Builder contract.** `build(parameters, layers, technology, variant)` receives
 a private copy of the parameters, the selected metal for each role, and the
@@ -139,7 +168,9 @@ technology profile (offline JSON or the attached OA technology). `variant` is
 the selected routing variant when the definition lists `structures`, otherwise
 the model id. Return `{ok, errors, warnings, parameters, geometry}` where
 `geometry` holds `polygons`, `vias`, `ports`, `bounds` and `metrics`.
-`postprocess_geometry` adds the optional PGS/ring/ground routing, validates
+`postprocess_geometry` adds the optional PGS/ring/ground routing (`pgs_extent` / `ring_extent` may be `None`: the size
+follows the `body_extent` you pass, or `winding_extent`, the half width of the outermost turn, when body_extent also
+covers leads outside the turns; a builder that needs the ring before that asks `builder._ring_extent()`), validates
 the complete layout and sets `ok`. Report problems as
 `{'part', 'code', 'message', 'fields'}`; use `b.rule_issue(...)` for checks
 that should follow the user's *warn/strict* rule policy.
@@ -187,11 +218,13 @@ constraints, no port layouts).
 | `pin_names`, `catalog_entry(definition, entry)`, `new_design_options()`, `tap_lead_resolution` | catalog, form rules | pins, options / combinations, new-design options |
 | `constraints()` | form rules, eval | the option rules as `flux.rule_expr.v1` constraints in reason precedence |
 | `gap_write_back_field(model, net, item)` | leg_gap_range | field a verified range end is written back to |
-| `off_axis_tap(values)`, `routed_tap_sides(values, taps)`, `leg_reach_margin(values)` | extent | TAP lead sides, leg reach |
+| `off_axis_tap(values)`, `routed_tap_sides(values, taps)`, `leg_reach_margin(values)`, `lateral_reach_margin(values)` | extent | TAP lead sides, leg reach, extra reach of lateral TAP leads |
 | `size_extent(size, d, builds, get)` | passive registry | body size of the structure's own size kind |
 | `routing_variants` (a list) | backend catalog | former routing variants `[{id, title, description}]` |
 | `records_tap_landings(p)`, `em_dep_legacy_defaults` (a dict) | interface-file writer | TAP contacts taken back from an assembly; later fields left out of the EM hash at their defaults |
+| `digest_legacy_defaults` (a dict) | `flux_api.design_digest` | later fields left out of the design digest at their defaults, so stored digests keep matching |
 | `layer_defaults(tech, result, pick, anchor)`, `layer_defaults_model(p)`, `fixed_contract_roles` | default metals | the structure's metals |
+| `automatic_roles` | default metals (`tap_metal.py`) | the metal roles (`crossing`, `tap`) for which another metal may take the place of a library default without room |
 | `style_fields`, `style_inputs`, `style_note(style)`, `style_target(style, wanted)`, `fallback_fields`, `gui_labels`, `tap_note`, `tap_metal_inputs`, `legacy_required(p)`, `migration_notice(design)` | GUI | option controls of the Layout tab |
 | `legacy_structure_axis()` | campaign history | rename of a former `structure` sweep axis |
 
@@ -206,13 +239,23 @@ the registered set changes.
 
 ## 中文说明
 
-Flux 的每种绕组结构都由结构包注册。随 Flux 发布的四种结构（八边形电感、差分电感、共面变压器、叠层变压器）是
-`builtin_packs/` 下的内置包，启动后首次读取模型或规则时按 `builtin_packs.ORDER` 的固定顺序自动注册，无须安装；
-目录顺序与 `catalog_sha256` 取决于这个顺序。结构专用规则（组合矩阵、对称性、TAP、旧文件迁移、表单约束、默认金属等）
-放在 `builtin_packs/_rules/`，由各包经 `flux.register_rules` 注册（`structure_rules.py`），核心只按钩子分派。
-外部结构包用 `FLUX_PACKS` 指定，在内置包之后加载（结构包 API 1 / 2）。公开或精简版本只需选择发布哪些包目录。
+Flux 的每种绕组结构都由结构包注册。差分电感始终内置（核心旁的 `differential_pack.py`）；其他结构以结构包提供，
+安装在 `builtin_packs/` 下。已安装的包在启动后首次读取模型或规则时按 `builtin_packs.ORDER` 的固定顺序
+自动注册；目录顺序与 `catalog_sha256` 取决于这个顺序。结构专用规则（组合矩阵、对称性、TAP、旧文件迁移、表单约束、默认金属等）
+可以放在单独的规则包（自己不提供结构，结构包在 `requires` 里引用它，缺少时报出包名），由各包经 `flux.register_rules` 注册（`structure_rules.py`），核心只按钩子分派。
+外部结构包用 `FLUX_PACKS` 指定，在内置包之后加载（结构包 API 1 / 2）。
 
 ### 安装结构包
+
+一条命令安装或卸载结构包：
+
+```sh
+python3 -B flux_cli.py packs install my_pack.zip --trust-code   # 安装结构包压缩包
+python3 -B flux_cli.py packs list [--json]         # 全部结构包：id、版本、结构、依赖、错误
+python3 -B flux_cli.py packs verify [ID]           # 校验已安装的结构包
+python3 -B flux_cli.py packs remove ID             # 卸载
+python3 -B flux_cli.py packs pack path/to/pack_dir # 把结构包目录打成可安装的 ZIP
+```
 
 结构包是一个 `*.py` 文件，或者一个含 `__init__.py` 的包目录。Flux 按以下顺序查找：
 
@@ -225,7 +268,7 @@ cp my_transformer_pack.py packs/                            # 长期安装
 python3 -B flux_cli.py packs                                # 查看加载结果
 ```
 
-结构包在进程首次请求模型列表时加载一次，增加或修改后需重启 Flux。加载或注册失败的结构包会在 `flux_cli.py packs` 中报告（退出码 1）并被跳过；失败前已注册的模型会被撤回，内置模型不受影响。设置 `FLUX_PACKS_DISABLE=1` 只使用内置模型。设计文件和扫参记录按模型 id 引用结构；如果打开的文件所需结构包没有安装，Flux 会明确提示加载对应结构包，不会自动换成别的结构。
+结构包在进程首次请求模型列表时加载一次，增加或修改后需重启 Flux。加载或注册失败的结构包会在 `flux_cli.py packs` 中报告（退出码 1）并被跳过；失败前已注册的模型会被撤回，内置模型不受影响。设置 `FLUX_PACKS_DISABLE=1` 只使用内置模型。设计文件和扫参记录按模型 id 引用结构；如果打开的文件所需结构包没有安装，Flux 会写明缺少哪个包（`<名>.passive`），不会自动换成别的结构。包清单 `pack.json` 的格式（`vco.pack.v2`）见上文英文部分；旧格式的 ZIP 仍可安装。
 
 ### 编写结构包
 

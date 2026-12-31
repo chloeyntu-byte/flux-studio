@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent
 LAST_RUNTIME = None      # the most recent discovery, for diagnostics only: authorization uses the snapshot that runs the job
 NATIVE_ISOLATION_KEYS = ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONHOME',
     'PYTHONPATH', 'TCL_LIBRARY', 'TK_LIBRARY', 'QT_PLUGIN_PATH')
+RUNTIME_FOLDER = 'flux_runtime'         # <workspace>/flux_runtime: run products of every Flux version and copy
 NO_WORKSPACE = 'Cannot locate a workspace with cds.lib.'      # the UI starts empty on these two, they are no failure
 NO_LIBRARIES = 'No design library with a technology is in {}.'
 ENVIRONMENT_KEYS = frozenset(('PATH', 'CDS_LIC_FILE', 'LM_LICENSE_FILE',
@@ -68,6 +69,22 @@ def native_environment(base_environment, captured_environment):
     return result
 
 
+def caller_environment(environ=None):
+    """The environment Flux was called with: ``environ`` with the values the launcher replaced for the GUI's own
+    interpreter (LD_LIBRARY_PATH, PYTHONHOME, ...) put back."""
+    environ = os.environ if environ is None else environ
+    result = dict(environ)
+    original = original_python_environment(environ)
+    if original is None and 'TFGEN_CAPTURED_LD_LIBRARY_PATH' in environ:
+        original = {'LD_LIBRARY_PATH': environ['TFGEN_CAPTURED_LD_LIBRARY_PATH'] or None}
+    for key, value in (original or {}).items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = value
+    return result
+
+
 def _within(path, parent):
     try:
         path.relative_to(parent)
@@ -109,7 +126,9 @@ def _process(pid):
 
 
 def discover_source_process(workspace=None):
-    """Prefer the actual invoking ancestor; otherwise one matching live editor."""
+    """The invoking ancestor; otherwise the live editor of ``workspace``.  An editor in another workspace is never
+    taken for it (None: the caller goes on with its own environment).  Without a workspace the only live editor of
+    this user is taken, never another user's."""
     pid, visited = os.getppid(), set()
     while pid > 1 and pid not in visited:
         visited.add(pid)
@@ -137,9 +156,9 @@ def discover_source_process(workspace=None):
             if len(signatures) == 1:
                 return matching[0]
             raise ValueError('Several Virtuoso installations use this workspace. Launch Flux from the desired layout menu or set TFGEN_VIRTUOSO.')
-    if len(candidates) == 1:
-        return candidates[0]
-    return None
+        return None
+    own = [c for c in candidates if c['uid'] == os.getuid()]
+    return own[0] if len(own) == 1 else None
 
 
 def editor_workspaces():
@@ -601,10 +620,10 @@ LICENSE_HINT = ('No usable Cadence license/environment: set TFGEN_CADENCE_ENV (p
 
 
 def license_hint(text):
-    """LICENSE_HINT when ``text`` looks like a Cadence license checkout failure, else ''."""
-    low = str(text or '').lower()
-    if 'check out' in low and 'license' in low or 'license' in low and ('unable to' in low or 'cannot' in low):
-        return LICENSE_HINT
+    """LICENSE_HINT when a line of ``text`` looks like a Cadence license checkout failure, else ''."""
+    for low in str(text or '').lower().splitlines():     # one line: every log names a license somewhere
+        if 'license' in low and any(words in low for words in ('check out', 'unable to', 'cannot')):
+            return LICENSE_HINT
     return ''
 
 

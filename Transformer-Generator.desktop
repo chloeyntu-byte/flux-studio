@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Flux Passive Layout Studio
+Comment=Generate PDK-aware passive layouts from this project folder
+Exec=/bin/bash -c "flux_file=\\$1\ncase \\$flux_file in\n  file://localhost/*) flux_file=/\\${flux_file#file://localhost/} ;;\n  file:///*) flux_file=\\${flux_file#file://} ;;\n  file://*) printf '%%s\\\\n' 'Flux: a local desktop file is required.' >&2; exit 2 ;;\nesac\nif [[ \\$1 == file://* ]]; then\n  flux_raw=\\$flux_file; flux_file=''\n  while [[ -n \\$flux_raw ]]; do\n    if [[ \\${flux_raw:0:1} == %% && \\${flux_raw:1:2} =~ ^[[:xdigit:]]{2}\\$ ]]; then\n      [[ \\${flux_raw:1:2} != 00 ]] || exit 2\n      printf -v flux_char '%%b' \\"\\\\\\\\x\\${flux_raw:1:2}\\"\n      flux_file+=\\$flux_char; flux_raw=\\${flux_raw:3}\n    else\n      flux_file+=\\${flux_raw:0:1}; flux_raw=\\${flux_raw:1}\n    fi\n  done\nfi\n[[ -n \\$flux_file ]] || exit 2\nflux_root=\\$(cd -- \\"\\$(dirname -- \\"\\$flux_file\\")\\" && pwd -P) || exit 2\ncd -- \\"\\$flux_root\\" || exit 2\nexec /bin/bash \\"\\$flux_root/launch.sh\\"\n" flux-desktop %k
+Terminal=false
+Categories=Development;Engineering;
+StartupNotify=true

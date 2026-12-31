@@ -4,6 +4,7 @@ The topology is independent of any one foundry. All via stacks come from the
 supplied technology and same-net contacts are screened for accidental bypass.
 """
 import math
+import crossover
 import geometry as common
 
 DEFAULTS = dict(inner_diameter=100, width=8, spacing=8, turns=2,
@@ -12,6 +13,68 @@ DEFAULTS = dict(inner_diameter=100, width=8, spacing=8, turns=2,
 
 def _error(part, code, message, fields=()):
     return dict(part=part, code=code, message=message, fields=list(fields))
+
+
+def _below_minimum(b, layers, role, w):
+    """via_width: a wire narrower than its own metal allows has no legal native landing."""
+    short = [(b.rules[layers[name]].get('min_width') or 0, layers[name]) for name in ('body', role)]
+    least, metal = max(short)
+    if w < least - 1e-9:
+        b.errors.append(_error('crossing' if role == 'crossing' else 'tap', 'via_width',
+            'Winding width %.3f um is below the %.3f um minimum width of %s, so no native-via landing can be drawn; '
+            'increase width to at least %.3f um.' % (w, least, metal, b.grid_ceil(least + 2 * b.grid)), ['width']))
+        return True
+    return False
+
+
+def _side_of(k):
+    """Axis of the k-th X from the outermost turn inwards."""
+    return 'top' if k % 2 == 0 else 'bottom'
+
+
+def _plan_crossovers(b, layers, radii, w, pads, spacing, blocked, joint):
+    """Windows of every X of the inductor: ({axis: WindowPlan}, rings, None) or (.., failed WindowPlan).
+
+    ``blocked(axis, frame, radii)``: further obstacles (TAP stack and lead, ground link) in the window's frame.
+    The window with the innermost X goes first (it has the least room); a turn that carries an X at both ends
+    shares its circumference between the two windows, evenly if the first choice leaves too little.
+    ``joint(rings)``: arc position, from its own axis, up to which the innermost turn belongs to the centre join.
+    """
+    n, grid = len(radii), b.grid
+    rings = {i: crossover.Ring.octagon(r, w, grid) for i, r in enumerate(radii)}
+    joins = {axis: [crossover.Cross('X%d' % (n - 1 - k), n - 1 - k, n - 2 - k, w, pads)
+                    for k in range(n - 1) if _side_of(k) == axis] for axis in ('top', 'bottom')}
+    first = _side_of(n - 2)
+    order = [axis for axis in (first, 'bottom' if first == 'top' else 'top') if joins[axis]]
+    reach = max(max(size[:2]) for size in pads.options()) + max(spacing.values()) + 2 * grid
+    failed = None
+    taken = joint(rings[0]) + reach
+    for share in (False, True):
+        plans = {}
+        for axis in order:
+            frame = crossover.Frame(axis)
+            limited = {}
+            for i, ring in rings.items():
+                high = ring.length - ring.flat
+                if i == 0:
+                    high = min(high, ring.length - taken)
+                if share and 0 < i < n - 1:
+                    high = min(high, (ring.length - reach) / 2)
+                for other in plans.values():
+                    if other.split(i) is not None:
+                        high = min(high, ring.length - other.split(i) - reach)
+                limited[i] = ring.with_span(high=high)
+            obstacles = list(blocked(axis, frame, radii))
+            for other in plans.values():
+                obstacles += other.blocks(max(spacing.values()) + 2 * grid, frame)
+            plan = crossover.plan_window(limited, joins[axis], spacing=spacing, frame=frame, obstacles=obstacles)
+            if not plan.ok:
+                failed = plan
+                break
+            plans[axis] = plan
+        else:
+            return plans, rings, None
+    return None, rings, failed
 
 
 def generate_differential(parameters, layers, technology):
@@ -58,14 +121,13 @@ def generate_differential(parameters, layers, technology):
     if p['terminal_gap'] < clearance+2*grid:
         b.rule_issue('legs','terminal_spacing','Terminal gap must be at least %.4f um.'%(clearance+2*grid),['terminal_gap'])
     pad=(w,w)
+    tap_pad=None
     if n>1:
         pad=b.landing_size(layers['body'],layers['crossing'],w,winding=True)
-        if pad and max(pad)>w+1e-8:
-            b.errors.append(_error('crossing','via_width','Winding width is too small for a square native-via landing.',['width']))
+        if pad and max(pad)>w+1e-8: _below_minimum(b,layers,'crossing',w)
     if p['center_tap']:
         tap_pad=b.landing_size(layers['body'],layers['tap'],w,winding=True)
-        if tap_pad and max(tap_pad)>w+1e-8:
-            b.errors.append(_error('tap','via_width','Winding width is too small for a square tap-via landing.',['width']))
+        if tap_pad and max(tap_pad)>w+1e-8: _below_minimum(b,layers,'tap',w)
     if b.errors or pad is None: return result
     drop=pitch
     corner=max((pad[0]+pad[1])/2,w/2)
@@ -83,14 +145,67 @@ def generate_differential(parameters, layers, technology):
     hw=leg_gaps.drawn_half(w,grid); pin_half=leg_gaps.pin_half(w,grid,legacy)
     leg_cap=math.floor((factor*radii[-1]-w*factor/2-2*grid)/grid+1e-9)*grid
     h=min(preferred,cap) if n>1 else min(hp,cap)
-    if n>1 and cap < safe-1e-8:
-        b.errors.append(_error('body','crossover_room','Insufficient flat-edge space for the crossover landing or terminals; increase inner diameter.',['inner_diameter','spacing','width','terminal_gap']))
-        return result
+    # The centred X on the straight edge is kept wherever it fits; otherwise crossover.py folds the underpass
+    # around the turn and may use pads wider than the wire.
+    planned = n>1 and (max(pad)>w+1e-8 or cap < safe-1e-8)
+    plans=rings=None
+    end='top' if n%2 else 'bottom'; sign=1 if end=='top' else -1
+    tap_site=None
+    if p['center_tap'] and tap_pad and max(tap_pad)>w+1e-8:
+        tap_spec=crossover.Pads(b,layers['body'],layers['tap'],w)
+        tap_need=max(common._spacing(b.rules[m],max(w,min(tap_pad)),length,True) for m in tap_spec.metals)+2*grid
+        free=p['spacing']-tap_need if n>1 else radii[0]
+        inward=2*radii[0]-w-tap_need
+        tap_site=crossover.biased_pad(tap_spec,[0,sign*radii[0]],False,*((inward,free) if sign>0 else (free,inward)))
+        if 'short' in tap_site:
+            b.errors.append(_error('tap','via_width','The centre-tap landing is %.3f um wider than the space beside the %.3f um wire; '
+                                   'increase spacing to at least %.3f um or width to at least %.3f um.'
+                                   %(tap_site['short'],w,p['spacing']+tap_site['short'],tap_pad[1]),['width','spacing']))
+            return result
+    if n==1 and tap_site:
+        # A single turn whose tap pad is wider than the wire: same drawing path, without an X.
+        planned,plans,rings=True,{},{0:crossover.Ring.octagon(radii[0],w,grid)}
+    def joint(ring):
+        """Where the centre join ends: clear of the tap landing, so that landing touches the join only."""
+        if not p['center_tap']: return ring.snap(ring.flat/2)
+        px,py=tap_pad
+        shift=sign*(tap_site['origin'][1]-sign*radii[0]) if tap_site else 0
+        tap_metals={m for via in common._chain(technology,layers['body'],layers['tap']) for m in (via['lower'],via['upper'])}
+        keep=max(common._spacing(b.rules[m],max(w,min(px,py)),length,True) for m in tap_metals)+2*grid
+        box=[-px/2,ring.top+shift-py/2,px/2,ring.top+shift+py/2]
+        found=crossover.clear_joint(ring,box,keep,ring.length/2,ring.flat/2)
+        return ring.snap(ring.flat/2) if found is None else found
+    longest=max(pad+(tap_pad or (0,)))
+    if planned and n>1:
+        spec=crossover.Pads(b,layers['body'],layers['crossing'],w)
+        spacing={m:common._spacing(b.rules[m],max(w,max(min(size[:2]) for size in spec.options())),length,True) for m in spec.metals}
+        ground=[item for side in ('top','right') for item in b.ground_link_obstacles(side)]
+        def blocked(axis,frame,radii_):
+            out=[crossover.box_shape(metals,frame.local_box(box),max(spacing.values())+2*grid,'ground link') for metals,box in ground]
+            if p['center_tap']:
+                px,py=(tap_pad if tap_pad else (w,w))
+                y=sign*radii_[0]; centre=y+(tap_site['origin'][1]-sign*radii[0] if tap_site else 0)
+                metals={m for via in common._chain(technology,layers['body'],layers['tap']) for m in (via['lower'],via['upper'])}
+                out.append(crossover.box_shape(metals,frame.local_box([-px/2,centre-py/2,px/2,centre+py/2]),max(spacing.values())+2*grid,'centre tap'))
+                if layers['tap'] in spec.metals and p.get('tap_lead') not in ('none','lateral'):
+                    out.append(crossover.box_shape([layers['tap']],frame.local_box([-w/2,y,w/2,2*radii_[-1]]),spacing[layers['tap']]+2*grid,'centre tap'))
+            return out
+        plans,rings,failed=_plan_crossovers(b,layers,radii,w,spec,spacing,blocked,joint)
+        if plans is None:
+            def fits(diameter):
+                trial=[diameter/2+w/2+i*pitch for i in range(n)]
+                return _plan_crossovers(b,layers,trial,w,spec,spacing,blocked,joint)[0] is not None
+            least=crossover.smallest_that_fits(fits,p['inner_diameter'],1000,max(1.,2*grid),8)
+            b.errors.append(_error('body','crossover_room','The crossover landing of %s (%s end) lacks %.3f um along the turn (%s)%s'
+                %(failed.where[0],failed.where[1],failed.short,failed.blocker or 'end of the turn',
+                  '; increase inner_diameter to at least %.1f um.'%least if least else '; reduce width or the number of turns.'),
+                ['inner_diameter','spacing','width','terminal_gap']))
+            return result
     records={'L':leg_gaps.record('L','terminal_gap',p['terminal_gap'],'terminal_gap',round(2*hp-2*hw,9),
                                  2*leg_cap-2*hw,grid,clearance+2*grid)}
     leg_gaps.store(g,records)
     if leg_gaps.check(b,records): return result
-    if n>1 and h+1e-8<preferred:
+    if n>1 and not planned and h+1e-8<preferred:
         b.warnings.append(_error('crossing','target_gap_clamped','Crossover span was reduced to fit the available flat; PDK clearance is still required.',['inner_diameter','spacing']))
     # Keep same-net sections independent for the additional shortcut screen.
     sections=[]
@@ -98,7 +213,7 @@ def generate_differential(parameters, layers, technology):
     series_graph=[]
     def add(points,layer,part,feature,nodes,**metadata):
         before=len(g['polygons'])
-        b.add_path(points,w,layer,part,'L',feature=feature,**metadata)
+        b.add_path(points,w,layer,part,'L',feature=feature,whole=planned,**metadata)
         created = g['polygons'][before:]
         if created and created[0].get('centerline'):
             line = created[0]['centerline']
@@ -112,26 +227,49 @@ def generate_differential(parameters, layers, technology):
         for poly in created:
             poly['section_nodes'] = list(nodes)
             sections.append((poly,frozenset(nodes),feature))
-    def via(point,lower,upper,nodes,feature):
+    def via(point,lower,upper,nodes,feature,landing=None):
         before=len(g['polygons'])
         count=len(g['vias'])
         tap=feature=='tap_mid'
         if tap:
             from structures import TAP_SHARE_GRIDS, record_tap_stack
         # The CTAP contact stack shares a misaligned array only at the contact itself (structures.TAP_SHARE_GRIDS).
-        b.add_via_stack(point,lower,upper,w,'crossing','L',share_limit=(TAP_SHARE_GRIDS*grid) if tap else None)
+        if landing is not None: landing.draw(b,'crossing','L')
+        else: b.add_via_stack(point,lower,upper,w,'crossing','L',share_limit=(TAP_SHARE_GRIDS*grid) if tap else None)
         if tap:
             record_tap_stack(b,g,'CTAP',lower,upper,w,w,list(b.last_stack_vias),count)
         for poly in g['polygons'][before:]:
             poly.update(section=feature)
             sections.append((poly,frozenset(nodes),feature))
     def node(i,side,end): return '%d:%d:%s'%(i,side,end)
-    for i,r in enumerate(radii):
+    if planned:
+        radii=[rings[i].top for i in range(n)]
+        join_half=joint(rings[0])
+        terminal=b.snap(hp-leg_gaps.drawn_half(w,grid))
+        def split(i,axis):
+            t=plans[axis].split(i) if axis in plans else None
+            if t is not None: return t
+            return terminal if i==n-1 and axis=='bottom' else join_half
+        for i,ring in rings.items():
+            for side in (-1,1):
+                points=ring.arc(split(i,'top'),ring.length-split(i,'bottom'),side)[::-1]
+                add(points,layers['body'],'body','symmetric_half_turn',[node(i,side,'bottom'),node(i,side,'top')],turn_index=i,side='left' if side<0 else 'right')
+        for k,i in enumerate(range(n-1,0,-1)):
+            axis=_side_of(k); x=plans[axis].crosses['X%d'%i]
+            for side,layer,points in [(-1,layers['body'],x.over),(1,layers['crossing'],x.under)]:
+                ns=[node(i,side,axis),node(i-1,-side,axis)]
+                add(points,layer,'crossing','symmetric_crossover',ns,outer_turn=i,bridge_layer=layer)
+                if layer==layers['crossing']:
+                    via(None,layers['body'],layer,[ns[0]],'cross_%d_outer'%i,x.outer)
+                    via(None,layers['body'],layer,[ns[1]],'cross_%d_inner'%i,x.inner)
+        if n>1: g['metrics']['crossover_plan']=[plans[_side_of(k)].crosses['X%d'%i].record() for k,i in enumerate(range(n-1,0,-1))]
+        h=join_half
+    for i,r in enumerate(radii if not planned else []):
         a=factor*r
         for side in (-1,1):
             points=[[side*h,-r],[side*a,-r],[side*r,-a],[side*r,a],[side*a,r],[side*h,r]]
             add(points,layers['body'],'body','symmetric_half_turn',[node(i,side,'bottom'),node(i,side,'top')],turn_index=i,side='left' if side<0 else 'right')
-    for k,i in enumerate(range(n-1,0,-1)):
+    for k,i in enumerate(range(n-1,0,-1) if not planned else []):
         top=(k%2==0); sign=1 if top else -1; end='top' if top else 'bottom'; outer=radii[i]; inner=radii[i-1]
         # Body route is left outer to right inner; underpass is the other diagonal.
         for side,layer in [(-1,layers['body']),(1,layers['crossing'])]:
@@ -143,16 +281,19 @@ def generate_differential(parameters, layers, technology):
                 via(points[-1],layers['body'],layer,[ns[1]],'cross_%d_inner'%i)
     end='top' if n%2 else 'bottom'; sign=1 if end=='top' else -1
     mid=[0,sign*radii[0]]
-    add([[-h,mid[1]],[h,mid[1]]],layers['body'],'body','center_join',[node(0,-1,end),node(0,1,end),'mid'])
+    half=rings[0].arc(0,join_half) if planned else None
+    line=[[-x,sign*y] for x,y in half[:0:-1]]+[[x,sign*y] for x,y in half] if planned else [[-h,mid[1]],[h,mid[1]]]
+    if planned: line=crossover._clean(line)
+    add(line,layers['body'],'body','center_join',[node(0,-1,end),node(0,1,end),'mid'])
     leg_end=-(extent+p['leg_length']); port_depth=min(w,5.)
     for side,name,endpoint in [(-1,'L1','positive'),(1,'L2','negative')]:
         ns=[node(n-1,side,'bottom'),'port_'+name]
-        add([[side*h,-radii[-1]],[side*hp,-radii[-1]],[side*hp,leg_end]],layers['body'],'legs','signal_lead',ns,terminal_route=name)
+        add(([[side*h,-radii[-1]]] if not planned else [])+[[side*hp,-radii[-1]],[side*hp,leg_end]],layers['body'],'legs','signal_lead',ns,terminal_route=name)
         g['ports'].append(dict(name=name,layer=layers['body'],bbox=[[b.snap(side*hp-pin_half),b.snap(leg_end)],[b.snap(side*hp+pin_half),b.snap(leg_end+port_depth)]],net='L',part='legs',kind='signal',winding='L',endpoint=endpoint,access_direction='bottom'))
     if p['center_tap'] and p.get('tap_lead')=='none':
         # Pin directly on the TAP stack (no lead): rectangle inside the via enclosure on the TAP metal.
         from structures import tap_pin_rect
-        via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
+        via(tap_site['origin'] if tap_site else mid,layers['body'],layers['tap'],['mid'],'tap_mid')
         box=tap_pin_rect(b,layers['tap'],mid,w,list(b.last_stack_vias))
         if b.ground_conflict([box[0][0],box[0][1],box[1][0],box[1][1]],layers['tap'],w,'top'):
             b.errors.append(dict(_error('tap','tap_ground_conflict','The CTAP landing would touch the PGS-to-ring ground link or its centre via stack.',['tap','ground_route','pgs_connect_ring']),tap_shape='stack'))
@@ -161,7 +302,7 @@ def generate_differential(parameters, layers, technology):
         # Lateral lead (user sketch): stub to the horizontal axis, out to both sides, same-name pin at each end.
         import tap_lateral
         before=len(g['polygons'])
-        via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
+        via(tap_site['origin'] if tap_site else mid,layers['body'],layers['tap'],['mid'],'tap_mid')
         own=g['polygons'][before:]
         tap_spacing=common._spacing(rules[layers['tap']],w,length,True)
         virtual=b.ground_link_obstacles('top')
@@ -172,7 +313,7 @@ def generate_differential(parameters, layers, technology):
         if p.get('tap_lead')=='auto':
             # Legs only at the bottom: auto leaves vertically at the top (the former CTAP lead).
             g['metrics']['tap_lead_resolved']={'CTAP':dict(lead='vertical',side='top',reason='the only side without legs')}
-        via(mid,layers['body'],layers['tap'],['mid'],'tap_mid')
+        via(tap_site['origin'] if tap_site else mid,layers['body'],layers['tap'],['mid'],'tap_mid')
         from structures import tap_lead_end
         top=tap_lead_end(p,extent+p['leg_length'],b,extent)
         exit_x=b.tap_exit_x(mid,w,reserve_axis=abs(mid[0])<b.grid/2,span=(mid[1],top))
@@ -199,8 +340,16 @@ def generate_differential(parameters, layers, technology):
             shared = anodes & onodes
             if not shared or of == af or arc['layer'] != other['layer'] or not other.get('points'): continue
             segments = list(zip(centerline[:-1],centerline[1:]))
-            if any(x.endswith(':bottom') for x in shared): segments = segments[2:]
-            if any(x.endswith(':top') for x in shared): segments = segments[:-2]
+            if planned:
+                # The joint may lie anywhere on the turn: everything beyond the pad at the shared end is checked.
+                ends=[w+longest if any(x.endswith(e) for x in shared) else 0
+                      for e in (':bottom',':top')]
+                total=sum(math.hypot(q[0]-a[0],q[1]-a[1]) for a,q in segments)
+                rest=crossover.part_of(centerline,ends[0],total-ends[1],grid) if total-sum(ends)>grid else []
+                segments=list(zip(rest[:-1],rest[1:]))
+            else:
+                if any(x.endswith(':bottom') for x in shared): segments = segments[2:]
+                if any(x.endswith(':top') for x in shared): segments = segments[:-2]
             for start,stop in segments:
                 if common.polygon_distance(common._stroke([start,stop],w),other['points']) <= 1e-8:
                     key=('endpoint_bypass',af,of)

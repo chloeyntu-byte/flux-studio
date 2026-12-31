@@ -4,38 +4,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 80,
-      "inner_width": 4
+      "width": 4
     },
-    "snp_path": "ideal_0_0.s4p",
+    "snp_path": "ideal_0_0.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -83,7 +71,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "4d70b2d8c6bd9971bbbd676e154f50b15abd299ec59f4c6e16e97c77f0bccc22"
+      "snp_sha256": "ef99ff1f10c9be8ae430b5d7fba7201dd981594db9c9d82d86f2192f938f2d11"
     }
   },
   {
@@ -91,38 +79,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 80,
-      "inner_width": 8
+      "width": 8
     },
-    "snp_path": "ideal_0_1.s4p",
+    "snp_path": "ideal_0_1.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -170,7 +146,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "4c3f62dd40bead0a0d9a6fb929339291c85125d55d1a23527fda7c93d9a8f5f2"
+      "snp_sha256": "7287583bc582b417b7843022f9dc9a6b27c5a52200ed6aa7e3a672c078a9e5a1"
     }
   },
   {
@@ -178,38 +154,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 80,
-      "inner_width": 12
+      "width": 12
     },
-    "snp_path": "ideal_0_2.s4p",
+    "snp_path": "ideal_0_2.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -257,7 +221,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "66592e6a4a20402cbc5bb778719cab8fdd842fa3e37995d2dd9e9ef7e6b8c6b9"
+      "snp_sha256": "e5eee6a382bc3e68d191588c8a0fdd3e102140303bfce22b1d9aa68f0da28718"
     }
   },
   {
@@ -265,38 +229,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 110,
-      "inner_width": 4
+      "width": 4
     },
-    "snp_path": "ideal_1_0.s4p",
+    "snp_path": "ideal_1_0.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -344,7 +296,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "f0d39db5584b85a8bd2ab11c0249a8c4304dd1d727399a844c887fafad224d0a"
+      "snp_sha256": "6a146eaf27f3cac8aa9fa599c79b340943d41e0b21e41d61e5bb52a3dc2197bc"
     }
   },
   {
@@ -352,38 +304,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 110,
-      "inner_width": 8
+      "width": 8
     },
-    "snp_path": "ideal_1_1.s4p",
+    "snp_path": "ideal_1_1.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -431,7 +371,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "bed2eecea5110e1c21ae09085937da84e6215eed551f15ad8c37b5030b288826"
+      "snp_sha256": "1eb9c746c1637b69d20b5456ea6e6689e84e64d59bcd6eb4eaab07fab731d157"
     }
   },
   {
@@ -439,38 +379,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 110,
-      "inner_width": 12
+      "width": 12
     },
-    "snp_path": "ideal_1_2.s4p",
+    "snp_path": "ideal_1_2.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -518,7 +446,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "9bc667eeed1171c1246bc2e190a03aca59868809e17a2208b8eb6e029b93d257"
+      "snp_sha256": "945608cba3203af039ef0f5400c91199f4c603b0de14bcf32df164e30a18c3a3"
     }
   },
   {
@@ -526,38 +454,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 140,
-      "inner_width": 4
+      "width": 4
     },
-    "snp_path": "ideal_2_0.s4p",
+    "snp_path": "ideal_2_0.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -605,7 +521,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "48b05058dde880d3cb9aaf7267536e13171360d581f19e93818967166bb0aa35"
+      "snp_sha256": "932c9b8e92f1eb62e47f874df8b3c1e53e43e30320e292791635b703a87afb72"
     }
   },
   {
@@ -613,38 +529,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 140,
-      "inner_width": 8
+      "width": 8
     },
-    "snp_path": "ideal_2_1.s4p",
+    "snp_path": "ideal_2_1.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -692,7 +596,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "3bd2a953ac6661282e05e7655f642e4eb39cfa84807c61c6d4d361cba7b308d0"
+      "snp_sha256": "74b90b2a4750fb31581886d85b9edea460f35b788cfe59ea447984197c194c2a"
     }
   },
   {
@@ -700,38 +604,26 @@
     "status": "completed",
     "values": {
       "inner_diameter": 140,
-      "inner_width": 12
+      "width": 12
     },
-    "snp_path": "ideal_2_2.s4p",
+    "snp_path": "ideal_2_2.s2p",
     "network": {
       "ports": {
         "signals": [
-          "P1",
-          "P2",
-          "S1",
-          "S2"
+          "L1",
+          "L2"
         ],
         "grounds": [],
         "protocol": "fixed_ground_pins",
         "terminals": [
           {
-            "name": "P1",
-            "winding": "P",
+            "name": "L1",
+            "winding": "L",
             "endpoint": "positive"
           },
           {
-            "name": "P2",
-            "winding": "P",
-            "endpoint": "negative"
-          },
-          {
-            "name": "S1",
-            "winding": "S",
-            "endpoint": "positive"
-          },
-          {
-            "name": "S2",
-            "winding": "S",
+            "name": "L2",
+            "winding": "L",
             "endpoint": "negative"
           }
         ]
@@ -779,7 +671,7 @@
         9440608762.859226,
         10000000000.0
       ],
-      "snp_sha256": "95636a676d40f1093bce770ada2223113a3701e3741419db719d3adc03a620aa"
+      "snp_sha256": "7e5bb84d7b89c015f65b6cb6c08f61f9cb0207e1516bf31b13136fc0782cb4e5"
     }
   }
 ]

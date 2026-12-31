@@ -1,6 +1,6 @@
 """Built-in structure pack of the differential inductor (mirror-symmetric serial winding, optional true midpoint TAP).
 
-It lives beside the core so a tree without builtin_packs/ still has this one structure (structure_packs.builtin_order).
+It lives beside the core: every tree has this structure, whatever packs are installed (structure_packs.builtin_order).
 """
 PACK_NAME = 'differential_inductor'
 FLUX_PACK_API = 2

@@ -36,6 +36,9 @@ class StubEMXPage(ttk.Frame):
     def refresh_source(self):
         pass
 
+    def shared_files(self):
+        return {}
+
     def request_close(self, callback):
         callback()
 
@@ -131,7 +134,8 @@ class LegPinManagerTests(unittest.TestCase):
 
     # entry -----------------------------------------------------------------
     def test_entry_requires_applied_validated_unchanged_design(self):
-        self.assertFalse(self.app.enter_leg_mode())
+        with mock.patch.multiple(self.app, generating=False, applied_design=None):     # the first preview may be done already
+            self.assertFalse(self.app.enter_leg_mode())
         self.assertIn('Draw a valid layout first', self.dialogs['showinfo'].call_args[0][1])
         self.applied()
         self.app.vars['spacing'].set('9')
@@ -199,6 +203,30 @@ class LegPinManagerTests(unittest.TestCase):
         self.assertEqual(self.app.collect_design()['leg_pins'], self.app.applied_design['leg_pins'])
         self.assertIn('Leg pins: custom · 5 pins', self.app.leg_status.get())
         self.assertIn('EMX targets must name pins', self.app.leg_status.get())
+
+    def test_port_kind_follows_the_place_and_can_be_chosen_at_the_free_end(self):
+        self.enter()
+        for distance in (20.0, 35.0):
+            self.click_leg('L1', distance)
+            self.assertTrue(self.app.add_leg_pin())
+        self.settle()
+        self.assertTrue(self.app.preview_ok, self.app.preview_errors)
+        self.assertEqual({name: port.get('contact') for name, port in self.custom_ports().items() if port['leg'] == 'L1'},
+                         {'L1': None, 'pin_1': 'bottom', 'pin_2': 'bottom'})
+        self.assertEqual(str(self.app.leg_port_box.cget('state')), 'disabled')         # inside the leg: only from below
+        self.app.leg_pin_selected = ('L1', 0)
+        self.app._refresh_leg_panel()
+        self.assertEqual(str(self.app.leg_port_box.cget('state')), 'readonly')
+
+    def test_buttons_stay_where_they_are(self):
+        self.enter()
+        self.window.update()
+        places = set()
+        for text in ('', 'one line', 'a\nb\nc\nd'):
+            self.app.leg_info.set(text)
+            self.window.update()
+            places.add((self.app.leg_port_box.winfo_rooty(), self.app.leg_add_button.winfo_rooty()))
+        self.assertEqual(len(places), 1)
 
     def test_add_without_click_on_empty_leg_goes_to_free_end_and_delete_can_empty_a_leg(self):
         self.enter()

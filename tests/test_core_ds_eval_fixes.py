@@ -114,7 +114,7 @@ class RunProductsOutsideInstallation(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='flux-jobdir-') as tmp:
             (label, start, levels, trusted), = cadence._job_candidates({'workspace': tmp}, account)
             self.assertEqual(start, Path(tmp))
-            self.assertEqual([name for name, _, _ in levels], [cadence.ROOT.name + '_runtime', 'jobs'])
+            self.assertEqual([name for name, _, _ in levels], ['flux_runtime', 'jobs'])
             self.assertFalse(trusted)
             # without a workspace the old location is kept (nothing else known)
             self.assertEqual(cadence._job_candidates({}, account)[0][1:3], (cadence.ROOT, [('runtime', 0o700, 'account')]))

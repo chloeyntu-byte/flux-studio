@@ -28,9 +28,11 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import em_solver
+import emx_process
 import jobfiles
 import layer_map as layer_map_module
 import runtime_config
+from _vendor.vco_shared.edautil import nograph_display
 
 LOG = logging.getLogger('flux.emx')
 
@@ -338,26 +340,6 @@ def choose_licensed_emx(executable, runtime=None, explicit=False):
                      'the EMX license, or choose another emx in EMX settings.'.format('; '.join(tried)))
 
 
-def process_candidate_status(process):
-    """(status, warning) from a CANDIDATE.json beside the process file that names it (or names no file), else
-    (None, None).  ``NOT_APPROVED_AS_DEFAULT`` marks a file that may only be used by an explicit choice."""
-    marker = Path(process).parent / 'CANDIDATE.json'
-    if not marker.is_file():
-        return None, None
-    try:
-        data = json.loads(marker.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(data, dict):
-        return None, None
-    named = data.get('candidate')
-    if named and Path(str(named)).name != Path(process).name:
-        return None, None
-    status = data.get('status')
-    return (str(status) if status else None), (str(data.get('warning')) if data.get('warning') else None)
-
-
-
 def resolve_layer_map(technology, runtime, supplied, env, config_values, config_base, base):
     """The stream layer map of the GDS export (the same for every solver): dict(path, source, candidates, searched).
     Order: explicit field, TFGEN_LAYER_MAP / TFGEN_EMX_LAYER_MAP, EMX_layer_table of the emxconfig (only when it names
@@ -430,19 +412,22 @@ def drawing_only():
         _DRAWING.active = previous
 
 
-def discover_config(technology, runtime=None, overrides=None, environment=None):
-    """Resolve existing tools and an exact techlib process/map association.
+# The overrides that say which files and tools to use (the rest are settings of the solve).
+TOOL_CHOICE = ('config_file', 'strmout_executable', 'layer_map', 'process_file', 'emx_executable', 'allow_global_process',
+               'process_qualification')
 
-    Explicit fields: emx_executable, strmout_executable, process_file, layer_map,
-    config_file, technology, process_qualification.  A config process scalar is
-    accepted only when the caller explicitly sets allow_global_process=True.
-    Configuration-relative paths are based on its own directory, not the GUI.
-    """
+
+def tool_choice(overrides):
+    """The file and tool choices of EMX ``overrides``, for a stage that only streams: every stage of a run uses the same
+    ones.  Within :func:`drawing_only` without the solver's own (process file, executable)."""
+    unused = ('process_file', 'emx_executable') if getattr(_DRAWING, 'active', False) else ()
+    return {key: overrides[key] for key in TOOL_CHOICE if key not in unused and (overrides or {}).get(key) not in (None, '')}
+
+
+def _locate_config(technology, runtime, supplied, env):
+    """The emxconfig.il in use and its literal values, with what the tool search needs.  No EMX program is started."""
     if not isinstance(technology, str) or not technology:
         raise ValueError('An actual attached technology identity is required for EMX.')
-    supplied = dict(overrides or {})
-    env = dict(os.environ if environment is None else environment)
-    runtime = runtime or {}
     solver = em_solver.solver_name(supplied.get('solver'))
     base = runtime.get('workspace') or os.getcwd()
     if supplied.get('technology') not in (None, technology):
@@ -504,6 +489,58 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         config_path = _file(str(config_path), 'configuration', base)
         values = _literal_assignments(config_path)
         config_base = str(Path(config_path).parent)
+    return dict(solver=solver, base=base, values=values, config_path=config_path, config_base=config_base,
+                config_source=config_source, config_alternatives=config_alternatives, candidates=candidates,
+                explicit_executable=explicit_executable, direct=direct, search_path=search_path)
+
+
+def _find_process(technology, supplied, env, located):
+    """emx_process.find with the choices of this run and the association of the emxconfig.il in use."""
+    values, association = located['values'], dict(config=located['config_path'], base=located['config_base'], looked=located['candidates'])
+    try:
+        folder, name = values.get('EMX_process_path'), values.get('EMX_process_name')
+        if located['config_path'] and not supplied.get('allow_global_process') and not (isinstance(folder, list) and isinstance(name, list)):
+            association['problem'] = 'no per-technology EMX_process_path / EMX_process_name'
+        else:
+            association.update(folder=_technology_value(folder, technology), name=_technology_value(name, technology))
+    except ValueError as exc:
+        association['problem'] = str(exc)
+    if any(not isinstance(association.get(key), (str, type(None))) for key in ('folder', 'name')):
+        association['problem'] = 'the process entry for {} is not a file name'.format(technology)
+    chosen, by = supplied.get('process_file'), 'EMX setting process_file'
+    if not chosen and env.get(emx_process.ENVIRONMENT):
+        chosen, by = env[emx_process.ENVIRONMENT], 'environment ' + emx_process.ENVIRONMENT
+    # The window fills its field with the file it found and passes on how it found it: such a file is no user's choice.
+    shown = supplied.get('process_found')
+    if not (isinstance(shown, dict) and chosen and chosen == shown.get('path')):
+        shown = None
+    elif shown.get('source') != 'auto':
+        by, shown = shown.get('found_by') or by, None
+    return emx_process.find(technology, None if shown else chosen, by, located['base'], association, shown=shown)
+
+
+def find_process(technology, runtime=None, overrides=None, environment=None):
+    """The process file a run would use: dict(record, process_source, searched), as :func:`discover_config` finds it.
+    Only files are read: no EMX program is started and no license is taken.  Raises ValueError (emx_process)."""
+    supplied, env = dict(overrides or {}), dict(os.environ if environment is None else environment)
+    return _find_process(technology, supplied, env, _locate_config(technology, runtime or {}, supplied, env))
+
+
+def discover_config(technology, runtime=None, overrides=None, environment=None):
+    """Resolve existing tools and an exact techlib process/map association.
+
+    Explicit fields: emx_executable, strmout_executable, process_file, layer_map,
+    config_file, technology, process_qualification.  A config process scalar is
+    accepted only when the caller explicitly sets allow_global_process=True.
+    Configuration-relative paths are based on its own directory, not the GUI.
+    """
+    supplied = dict(overrides or {})
+    env = dict(os.environ if environment is None else environment)
+    runtime = runtime or {}
+    located = _locate_config(technology, runtime, supplied, env)
+    solver, base, values, config_path, config_base = (located[k] for k in ('solver', 'base', 'values', 'config_path', 'config_base'))
+    config_source, config_alternatives, candidates = (located[k] for k in ('config_source', 'config_alternatives', 'candidates'))
+    explicit_executable, direct, search_path = (located[k] for k in ('explicit_executable', 'direct', 'search_path'))
     attempts = []
     executable = None
     if solver != 'emx':
@@ -565,38 +602,22 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
         strmout = shutil.which('strmout', path=search_path)
     strmout = _file(strmout, 'strmout executable', base, executable=True)
     draw_only = getattr(_DRAWING, 'active', False)
-    process = supplied.get('process_file') or (env.get('TFGEN_EMX_PROCESS') if solver == 'emx' else None)
-    process_blocked = process_suggestion = None
+    record = None
     if draw_only:
         process, process_source = None, 'not needed (draw only)'
-    elif process:
-        process = _file(process, 'process file', base)
-        process_source = 'explicit project override'
     elif solver != 'emx':
         process, process_source = None, 'not used by {0} (its technology file is a setting of its own)'.format(em_solver.solver_label(solver))
+        if supplied.get('process_file'):
+            process, process_source = _file(supplied['process_file'], 'process file', base), 'explicit project override'
     else:
-        directory = values.get('EMX_process_path')
-        name = values.get('EMX_process_name')
-        if not supplied.get('allow_global_process') and (not isinstance(directory, list) or not isinstance(name, list)):
-            raise ValueError('No exact EMX process association for attached technology {}. Set an explicit process_file; no generic-PDK fallback is used.'.format(technology))
-        directory, name = _technology_value(directory, technology), _technology_value(name, technology)
-        if not isinstance(directory, str) or not isinstance(name, str) or not name:
-            raise ValueError('No named EMX process association for attached technology {}. A directory-first-file fallback is not permitted.'.format(technology))
-        process = _file(str(Path(directory) / name), 'process file', config_base)
-        process_source = 'exact attached-technology association'
-        status, note = process_candidate_status(process)
-        if status and 'NOT_APPROVED' in status.upper():
-            # never used without the user's explicit choice (EMX settings > Process file, or TFGEN_EMX_PROCESS)
-            process_blocked = ('Process file {} is marked {} ({}). Choose it explicitly in EMX settings (Process file) '
-                               'to use it.'.format(process, status, note or 'CANDIDATE.json'))
-            process_suggestion, process = process, ''
+        found = _find_process(technology, supplied, env, located)
+        record, process_source = found['record'], found['process_source']
+        process = record['path']
     layer_info = resolve_layer_map(technology, runtime, supplied, env, values, config_base, base)
     layer_map = layer_info['path']
     qualification = supplied.get('process_qualification', 'unverified process accuracy')
     warnings = ['Process accuracy is not certified by an extraction completing; verify the destination PDK option and material provenance.']
     warnings.extend(probe_warnings)
-    if process_blocked:
-        warnings.append(process_blocked)
     if config_alternatives:
         warnings.append('EMX configuration {} was selected; other configurations found and not used: {}.'.format(config_path, ', '.join(config_alternatives)))
     result = dict(supplied)
@@ -626,8 +647,8 @@ def discover_config(technology, runtime=None, overrides=None, environment=None):
                   layer_map_candidates=layer_info['candidates'], layer_map_searched=layer_info['searched'], config_file=config_path,
                   process_source=process_source, process_qualification=qualification, warnings=warnings,
                   config_source=config_source, config_alternatives=config_alternatives, config_sha256=_hash(config_path) if config_path else None,
-                  emx_version=emx_probe.get('version'), emx_license=emx_probe.get('detail'),
-                  process_requires_choice=process_blocked, process_suggestion=process_suggestion)
+                  emx_version=emx_probe.get('version'), emx_license=emx_probe.get('detail'), process=record)
+    result.pop('process_found', None)
     if draw_only:
         result['draw_only'] = True
     return result
@@ -866,8 +887,6 @@ def resolve_run_settings(config):
 
 def prepare_job(source, geometry, config, run_dir):
     """Freeze a job contract; no process launch, directory creation or mutation."""
-    if not (config or {}).get('process_file') and (config or {}).get('process_requires_choice'):
-        raise ValueError(config['process_requires_choice'])      # an unapproved process file needs an explicit choice
     if 'shared_conductors' in (config or {}):
         # never from a job config; an assembly declares it (its EM geometry carries the validated list).
         raise ValueError('shared_conductors cannot be set in an EMX config; declare options.shared_ground_conductors '
@@ -899,6 +918,9 @@ def prepare_job(source, geometry, config, run_dir):
     solver = em_solver.solver_name(config.get('solver'))
     run = em_solver.resolve_run(config)
     contract = port_contract(geometry, config)
+    if config.get('ground_outputs') and contract['protocol'] == 'fixed_ground_pins':
+        # every pin is a port of the result (a campaign: an sNp with as many ports as pins); the grounds stay known as such
+        contract['included'] = [row['solver_name'] for row in contract['definitions']]
     required = sorted({(region['layer'], region['purpose']) for terminal in contract['terminals'] for region in terminal['regions']})
     chosen_map, map_candidates = layer_map_module.choose_for_lpps(config, required)
     if chosen_map != config.get('layer_map'):
@@ -947,7 +969,7 @@ def prepare_job(source, geometry, config, run_dir):
     settings = resolve_run_settings(config)
     settings['frequencies_hz'] = frequencies
     gds = str(directory / 'layout.gds')
-    snp = str(directory / ('response.s{}p'.format(len(contract['signals']))))
+    snp = str(directory / ('response.s{}p'.format(touchstone_ports(contract))))
     stream = [inputs['strmout_executable']['path'], '-library', source['library'], '-topCell', source['cell'], '-view', source['view'],
               '-strmFile', gds, '-layerMap', inputs['layer_map']['path'], '-case', 'preserve', '-labelCase', 'preserve',
               '-convertPin', 'geometry', '-convertPcellPin', 'geometry', '-pinAttNum', '1',
@@ -1015,6 +1037,8 @@ def prepare_job(source, geometry, config, run_dir):
                 config_provenance=dict(path=config.get('config_file'), source=config.get('config_source'), sha256=config.get('config_sha256')),
                 process_qualification=config.get('process_qualification', 'unverified process accuracy'),
                 warnings=list(config.get('warnings', [])), stages=[])
+    if 'process_file' in inputs:
+        job['process'] = _process_record(config.get('process'), inputs['process_file'])
     # Run record: which solver, its full command line, how it is executed.
     tool_sources = dict(config.get('tool_sources') or {})
     if solver != 'emx':
@@ -1032,6 +1056,13 @@ def prepare_job(source, geometry, config, run_dir):
     if note:
         job['warnings'].append(note)
     return job
+
+
+def _process_record(found, used):
+    """The ``process`` section of the job: how the process file was found, for the file that is used."""
+    if not isinstance(found, dict) or found.get('path') != used['path']:
+        found = emx_process.record(used['path'], 'user', 'given with the job settings')
+    return dict(copy.deepcopy(found), path=used['path'], sha256=used['sha256'])
 
 
 def _execution(run, config):
@@ -1287,7 +1318,9 @@ def _native_command(argv, runtime, queue=True, resource='emx'):
     environment.update(LANG='C', LC_ALL='C')
     import command_hook
     command_hook.mark_environment(environment, resource if queue else None)
-    wrapper = (command_hook.MARK_SHELL +
+    if '-nograph' in argv:                  # an own display, not the one all -nograph runs of the account share
+        environment = nograph_display.environment(environment)
+    wrapper = (command_hook.CHILD_SHELL +
                'TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_VALUE="${CDS_LIC_FILE-}"; '
                'TFGEN_LM_SET="${LM_LICENSE_FILE+x}"; TFGEN_LM_VALUE="${LM_LICENSE_FILE-}"; '
                'if [ -n "$1" ]; then . "$1" || exit $?; fi; '
@@ -1303,6 +1336,7 @@ def _native_command(argv, runtime, queue=True, resource='emx'):
         command = [runuser, '-u', runtime['user'], '--'] + command
     if queue:
         command = command_hook.wrap_argv(command, resource)
+        environment = command_hook.wrap_environment(environment, resource)
     return command, environment
 
 
@@ -1484,6 +1518,18 @@ def _cleanup_group(child, grace_seconds=1.0, kill_seconds=2.0):
 OBSERVERS = {}            # run_dir -> run_log.RunLog (set by Campaign; never part of a job record)
 
 
+WAIT_LISTENERS = []       # callables (run_dir, stage, state, wrapper): 'queued' while the command wrapper (a lock, a queue)
+                          # still holds a command back, 'running' when that command starts
+
+
+def _tell_waiting(job, stage, state, clock):
+    for listener in list(WAIT_LISTENERS):
+        try:
+            listener(str(job.get('run_dir')), stage, state, ' '.join(shlex.quote(str(word)) for word in clock.words))
+        except Exception as exc:          # a display problem must not stop an extraction
+            LOG.warning('wait listener failed: %s', exc)
+
+
 def _candidate_of(job):
     return Path(str(job.get('run_dir') or '')).name or None
 
@@ -1521,6 +1567,7 @@ def stage_log_name(stage):
 def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=None):
     _check_inputs(job)
     import command_hook
+    from cadence import last_lines
     resource = command_hook.resource_of(stage)
     command, environment = _native_command(argv, runtime, queue=resource is not None, resource=resource)
     record = dict(stage=stage, argv=list(argv), cwd=job['run_dir'], started_utc=_utc(), status='running')
@@ -1533,7 +1580,7 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
         raise RuntimeError('EMX {} cancelled before process launch.'.format(stage))
     log = Path(job['run_dir']) / (log_name or stage_log_name(stage))
     jobfiles.make_dir(job['run_dir'], LOG_DIR, 0o755, owner='dir')
-    log_fd = jobfiles.create(log.parent, log.name, 0o644, owner='dir')
+    log_fd = jobfiles.create(log.parent, log.name, 0o644, owner='dir', read=True)
     with os.fdopen(log_fd, 'w', encoding='utf-8') as output:
         try:
             child = subprocess.Popen(command, cwd=job['run_dir'], env=environment, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
@@ -1543,6 +1590,7 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
             _observe(job, 'stage_end', stage, _candidate_of(job), 'launch_failed', None, 0, str(log), str(exc))
             raise RuntimeError('EMX {} could not launch {}: {}. See {}.'.format(stage, argv[0], exc, log)) from exc
         started = time.monotonic()
+        clock = command_hook.StartClock(resource, log_fd)      # the time limit counts from the command, not from the queue
         record.update(pid=child.pid, process_group=child.pid, log=str(log))
         stopped, caught, cleanup_error = None, None, None
         observer = None
@@ -1550,15 +1598,25 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
             _write(job)
             observer = _ResourceObserver(child.pid, job['run_dir'], stage, started)
             record['resources'] = observer.summary
+            queued = False
             while True:
                 observer.sample()
                 if child.poll() is not None:
                     break
+                if clock.words:
+                    held = clock.running_for() is None
+                    if held and not queued and clock.waited() >= 1.0:
+                        queued = True
+                        _tell_waiting(job, stage, 'queued', clock)
+                    elif queued and not held:
+                        queued = False
+                        _tell_waiting(job, stage, 'running', clock)
                 if cancel_event is not None and cancel_event.is_set():
                     stopped = 'cancelled'
                     break
-                if timeout is not None and time.monotonic() - started >= timeout:
-                    stopped = 'timed_out'
+                stopped = clock.expired(timeout)
+                if stopped:
+                    said = last_lines(jobfiles.read_text(log.parent, log.name))      # before the kill adds its own lines
                     break
                 time.sleep(.1)
         except BaseException as exc:
@@ -1580,6 +1638,9 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
                 observer.sample(final=True)
             record.update(exit_code=child.returncode, finished_utc=_utc(), seconds=round(time.monotonic() - started, 3),
                           status='cleanup_failed' if cleanup_error else (stopped or ('completed' if child.returncode == 0 else 'failed')))
+            if clock.words:
+                clock.running_for()
+                record['wrapper_wait_seconds'] = round(clock.waited(), 3)      # part of ``seconds``
             if cleanup_error:
                 record['error'] = cleanup_error
             _write(job)
@@ -1589,11 +1650,17 @@ def _run_stage(job, stage, argv, runtime, timeout, cancel_event=None, log_name=N
         raise RuntimeError('EMX {} cleanup_failed: {}. See {}.'.format(stage, cleanup_error, log)) from caught
     if caught is not None:
         raise caught
+    if stopped == 'wrapper_timed_out':
+        raise clock.queue_error()
     if stopped or child.returncode:
         if not stopped:
             command_hook.check_started(resource, child.returncode, jobfiles.read_text(log.parent, log.name))
         advice = (' The run exceeded its {:g} s time limit: raise "Stop a simulation after" in EM settings (Jobs).'.format(timeout)
                   if record['status'] == 'timed_out' and timeout else '')
+        if record['status'] == 'timed_out':
+            advice += ' Last output: {}'.format(said)
+        elif not stopped:
+            advice += ' Last output: {}'.format(last_lines(jobfiles.read_text(log.parent, log.name), 2))
         raise RuntimeError('EMX {} {}; exit {}.{} See {}.'.format(stage, record['status'], child.returncode, advice, log))
     return record
 
@@ -1681,10 +1748,21 @@ def _probe_source(job, runtime, cancel_event=None):
     _write(job)
 
 
+def require_numpy():
+    """Reading the solver's Touchstone needs numpy: say so before the layout export and the solve, not after."""
+    import sys
+    try:
+        import numpy  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError('This Python has no numpy, so the EM results could not be read: {}. Install numpy there, or set '
+                           'TFGEN_PYTHON in flux_config.sh to a Python with numpy and Tk.'.format(sys.executable)) from exc
+
+
 def export_layout(job, runtime, cancel_event=None):
     """Export only the frozen source; verify real property1 rather than TEXT."""
     if job.get('status') != 'prepared':
         raise ValueError('Only a prepared EMX job may export a new layout.')
+    require_numpy()
     _check_inputs(job)
     with _phase(job, 'export', 'source check, strmout to GDS, GDS audit; run dir {}'.format(job['run_dir'])):
         _create_run(job, runtime)
@@ -1816,8 +1894,10 @@ def summarize_network(network, ports, metric_specs=None):
     """Open-circuit differential winding L/Q and signed mutual coupling.
 
     ``metric_specs`` (``[{key, metric, pins}]``) adds metrics on explicitly
-    chosen pins; they appear per sample under ``pin_metrics`` (L in nH).
+    chosen pins; they appear per sample under ``pin_metrics`` (L in nH).  Ground pins the solver wrote as ports are
+    shorted first, so the numbers mean the same for every solver.
     """
+    network = _ground_extra_ports(network, len(ports['signals']))
     n = network['port_count']
     indices = {name: i for i, name in enumerate(ports['signals'])}
     specs, spec_errors = [], {}
@@ -1889,10 +1969,29 @@ def summarize_network(network, ports, metric_specs=None):
                 **({'pin_metric_errors': spec_errors} if spec_errors else {}))
 
 
-def _port_count(job):
-    """Ports of the Touchstone: the excited ones (EMX: the signals; a profile: its include list, grounds included unless
-    switched off)."""
-    return len(job['ports']['included']) if job.get('solver', 'emx') != 'emx' else len(job['ports']['signals'])
+def touchstone_ports(ports):
+    """How many ports the Touchstone of a port contract has: its include list (campaigns: every pin, grounds too;
+    Passive_TOP: the signals); records without that list: the signals."""
+    return len(ports.get('included') or ports['signals'])
+
+
+def _ground_extra_ports(network, count):
+    """The network of the first ``count`` ports with every further port (a ground pin that the solver wrote as a port)
+    shorted to the reference, as EMX holds its ground pins: S' = Sss - Ssg (1 + Sgg)^-1 Sgs."""
+    n = network['port_count']
+    if n <= count:
+        return network
+    rows, more = [], range(count, n)
+    for sample in network['rows']:
+        s = sample['s']
+        try:
+            inv = _inverse([[complex(i == j) + s[i][j] for j in more] for i in more])
+        except ValueError as exc:
+            raise ValueError('The ground ports cannot be shorted at {:g} Hz: {}'.format(sample['frequency_hz'], exc)) from exc
+        size = range(n - count)
+        rows.append(dict(sample, s=[[s[i][j] - sum(s[i][count + a] * inv[a][b] * s[count + b][j] for a in size for b in size)
+                                     for j in range(count)] for i in range(count)]))
+    return dict(network, port_count=count, rows=rows)
 
 
 def _launch_solver(job, runtime, cancel_event):
@@ -1972,7 +2071,7 @@ def run_job(job, runtime, cancel_event=None):
             job['command_line'] = em_solver.shell_line(job['emx_argv'])
         with _phase(job, 'solve', job.get('command_line')):
             _launch_solver(job, runtime, cancel_event)
-        count = _port_count(job)
+        count = touchstone_ports(job['ports'])
         with _phase(job, 'import', job['outputs']['touchstone']):
             if solver != 'emx':
                 network = _import_profile(job, count)

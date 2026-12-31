@@ -29,7 +29,6 @@ DEFAULT_PARAMETERS = {
     "ring_gap": 20.0,
     "ring_width": 5.0,
 }
-DEFAULTS = DEFAULT_PARAMETERS
 DEFAULT_PARAMETERS.update({"pgs_enabled": True, "ring_enabled": True, "ring_extent": 103.0, "ring_shape": "square", "pgs_connect_ring": False, "ground_route_width": 1.0})
 
 # Native OA readback expands every cut into actual shapes.  Reject excessive
@@ -48,17 +47,92 @@ PARAMETER_SCHEMA = [
     {"name": "pair_leg_gap", "label": "Same-side terminal edge spacing", "part": "legs", "default": 15, "min": 0.1, "max": 200, "step": 0.1, "unit": "um"},
     {"name": "pgs_enabled", "label": "Include PGS", "part": "pgs", "default": True, "type": "boolean", "import_default": True},
     {"name": "ring_enabled", "label": "Include GND ring", "part": "ring", "default": True, "type": "boolean", "import_default": True},
-    {"name": "pgs_extent", "label": "PGS physical extent", "part": "pgs", "default": 95, "min": 5, "max": 1000, "step": 0.1, "unit": "um"},
+    {"name": "pgs_extent", "label": "PGS physical extent", "part": "pgs", "default": None, "optional": True, "auto": {"measure": "winding_extent", "margin": 10}, "import_default": 95, "min": 5, "max": 1000, "step": 0.1, "unit": "um"},
     {"name": "pgs_width", "label": "PGS arm width", "part": "pgs", "default": 0.4, "min": 0.1, "max": 2, "step": 0.1, "unit": "um"},
     {"name": "pgs_spine_width", "label": "PGS spine width (blank follows arm width)", "part": "pgs", "default": None, "optional": True, "min": 0.1, "max": 2, "step": 0.1, "unit": "um"},
     {"name": "pgs_spacing", "label": "PGS arm edge spacing", "part": "pgs", "default": 4, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
     {"name": "pgs_shape", "label": "PGS outline", "part": "pgs", "default": "octagon", "options": ["octagon", "square", "circle"]},
-    {"name": "ring_extent", "label": "Ring inner extent", "part": "ring", "default": 103, "min": 5, "max": 2000, "step": 0.1, "unit": "um"},
+    {"name": "ring_extent", "label": "Ring inner extent", "part": "ring", "default": None, "optional": True, "auto": {"measure": "winding_extent", "margin": 30}, "import_default": 103, "min": 5, "max": 2000, "step": 0.1, "unit": "um"},
     {"name": "ring_shape", "label": "Ground ring outline", "part": "ring", "default": "square", "options": ["square", "octagon"]},
     {"name": "pgs_connect_ring", "label": "Connect PGS to ring", "part": "pgs", "default": False, "type": "boolean"},
     {"name": "ground_route_width", "label": "Ground routing width", "part": "ground_route", "default": 1, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
     {"name": "ring_width", "label": "Ground ring width", "part": "ring", "default": 5, "min": 0.1, "max": 100, "step": 0.1, "unit": "um"},
 ]
+
+# Shield sizes that follow the coil when a design leaves them blank (None): {name: distance beyond the outer edge of
+# the outermost turn (outer_turn_extent), um}.  A number in the design is always used as it is.  A design file from before
+# this (the key is missing) keeps the fixed default it had then (``import_default``).
+AUTO_EXTENT_MARGIN = {f["name"]: float(f["auto"]["margin"]) for f in PARAMETER_SCHEMA if f.get("auto")}
+FORMER_EXTENTS = {f["name"]: float(f["import_default"]) for f in PARAMETER_SCHEMA if f.get("auto")}
+# Values of a new design.  DEFAULT_PARAMETERS is what the builders read for a key a design does not have: for these
+# sizes the fixed value it was drawn with, as in a stored file.
+DEFAULTS = dict(DEFAULT_PARAMETERS, **dict.fromkeys(AUTO_EXTENT_MARGIN))
+
+
+def winding_bounds(geometry, extent=None):
+    """Outline of the winding (coil frame): the square / octagon the turns are drawn in, around the coil centre.
+
+    ``metrics.body_extent`` (outer half width) may also cover side returns and leads crossing below the turns; then the
+    generator states the turns' own half width (``metrics.winding_extent``) or tags the turns (winding_turn).  Legs,
+    lead crossovers, via landings outside the turns, TAP leads and shields are not part of it.  ``extent``: another half
+    width to start from (Passive_TOP's coil_bounds start from body_extent)."""
+    metrics = geometry.get('metrics') or {}
+    if extent is None:
+        extent = metrics.get('winding_extent', metrics.get('body_extent'))
+    if not isinstance(extent, (int, float)) or extent <= 0:
+        return None
+    cx, cy = (metrics.get('octagonal_center') or [0.0, 0.0])[:2]
+    box = [[cx - extent, cy - extent], [cx + extent, cy + extent]]
+    points = [xy for poly in geometry.get('polygons', []) if poly.get('feature') == 'winding_turn' for xy in poly['points']]
+    if points:
+        turns = _bbox(points)
+        box = [[max(box[0][0], turns[0]), max(box[0][1], turns[1])], [min(box[1][0], turns[2]), min(box[1][1], turns[3])]]
+    return box
+
+
+def outer_turn_extent(geometry):
+    """Outer half width of the outermost turn (winding_bounds), None when the body was not drawn."""
+    box = winding_bounds(geometry)
+    if box is None:
+        return None
+    cx, cy = ((geometry.get('metrics') or {}).get('octagonal_center') or [0.0, 0.0])[:2]
+    return round(max(cx - box[0][0], cy - box[0][1], box[1][0] - cx, box[1][1] - cy), 9)
+
+
+def auto_extent(name, extent, grid=None):
+    """The size ``name`` (pgs_extent / ring_extent) takes when left blank: ``extent`` (the outer half width of the
+    outermost turn) plus its margin, rounded up to the drawing grid."""
+    value = float(extent) + AUTO_EXTENT_MARGIN[name]
+    if grid:
+        value = math.ceil(value / grid - GRID_TOLERANCE) * grid
+    return round(value, 9)
+
+
+def fill_former_extents(parameters):
+    """Give a stored design that has no pgs_extent / ring_extent key the size it was drawn with (in place).  None is
+    not missing: it asks for the automatic size.  A legacy ``ring_gap`` keeps setting the ring."""
+    for name, value in FORMER_EXTENTS.items():
+        if name not in parameters and not (name == 'ring_extent' and 'ring_gap' in parameters):
+            parameters[name] = value
+    return parameters
+
+
+def shield_extents(parameters, metrics=None, extent=None, grid=None):
+    """{'pgs_extent', 'ring_extent'}: the sizes of a design as numbers (None: that shield is off, or the size is
+    automatic and neither the drawn ``metrics`` nor ``extent``, the half width of the outermost turn, says how large
+    the coil is)."""
+    p, metrics = parameters or {}, metrics or {}
+    pgs, ring, unused = shielding_state(p)
+    out = {}
+    for name, on in (('pgs_extent', pgs), ('ring_extent', ring)):
+        value = p.get(name) if on else None
+        if on and value in (None, ''):
+            value = (metrics.get('auto_extents') or {}).get(name)
+            edge = metrics.get('winding_extent', metrics.get('body_extent')) if extent is None else extent
+            if value is None and edge is not None:
+                value = auto_extent(name, edge, metrics.get('grid') or grid)
+        out[name] = value
+    return out
 
 
 def shielding_state(parameters):
@@ -687,9 +761,21 @@ class GeometryBuilder(object):
         return out
 
     def _ring_extent(self):
+        """Ring inner half size for the TAP leads, which are drawn before the ring.
+
+        An automatic ring follows the outer edge of the coil, which the body reports only at the end: here it is
+        read from the turns drawn so far and noted, and settle_auto_ring draws again when that was not the final size.
+        """
+        value = self.parameters.get('ring_extent')
+        if value in (None, ''):
+            coil = max([abs(x) for poly in self.geometry['polygons'] if poly.get('net') != 'GND' and poly.get('part') != 'tap'
+                        for x, y in poly.get('points') or []] or [0.0])
+            value = auto_extent('ring_extent', coil, self.grid)
+            self.result.setdefault('_ring_probes', set()).add(value)
+            return value
         # Invalid values are reported by the parameter check; geometry probes must not raise on them.
         try:
-            return float(self.parameters.get('ring_extent', 100))
+            return float(value)
         except (TypeError, ValueError):
             return 100.0
 
@@ -764,7 +850,9 @@ class GeometryBuilder(object):
         self.geometry["polygons"].append(poly)
         return poly
 
-    def add_path(self, points, width, layer, part, net, **extra):
+    def add_path(self, points, width, layer, part, net, whole=False, **extra):
+        """Stroke a centreline.  ``whole``: one polygon whenever its outline is simple, also with a short end
+        segment (crossover.py keeps every end clear of the mitres); otherwise such a path is split into strips."""
         rule = self.rules.get(layer, {})
         diagonal = any(abs(a[0] - b[0]) > 1e-8 and abs(a[1] - b[1]) > 1e-8 for a, b in zip(points, points[1:]))
         margin = self.grid * (math.sqrt(2) if diagonal else 1)
@@ -786,7 +874,7 @@ class GeometryBuilder(object):
         extra.update({"centerline": physical(integer_points), "width": width})
         short_jog = len(integer_points) > 2 and any(a[0] == c[0] and 0 < abs(a[1] - c[1]) * self.grid < width
                                                    for a, c in zip(integer_points, integer_points[1:]))
-        if _simple_polygon(polygon) and not short_jog:
+        if _simple_polygon(polygon) and (whole or not short_jog):
             return self.add_polygon(physical(polygon), layer, part, net, extra)
         # Short automatic jogs can make a miter outline fold over itself. Emit
         # its exact straight strips plus filled joins rather than a notch or a
@@ -957,7 +1045,7 @@ class GeometryBuilder(object):
                 self.errors.append(_error(part, "array_too_large", "A native via array exceeds the 10,000-cut limit; reduce width or shorten the via chain.", ["inner_width", "outer_width", "ground_route_width"]))
             # Two stacks through the same metals at one point must not place the same native via twice
             # (an identical same-net array is shared), nor overlap a same-net array with misaligned cuts
-            # (Calibre VIA*.W/S): the overlapping landings already join the metals, so the nearest such array
+            # (cut width and spacing rules): the overlapping landings already join the metals, so the nearest such array
             # is shared -- within ``share_limit`` of the origin when given (TAP contacts), else the clash is
             # an error of this stack.  Other nets stay separate: validate_geometry reports the short.
             same, clash, unused = self.choose_array(via, net, share_limit)
@@ -1091,7 +1179,7 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
                                  "Native via {} is placed twice at {}.".format(key[0], list(key[4])), []))
         placed.add(key)
     # Cut-level check of arrays on one cut layer (a TAP stack array half a pitch off a crossover
-    # array gave VIA8.W.1/S.1/S.2 in Calibre while every metal shape was clean).
+    # array broke cut width and spacing rules while every metal shape was clean).
     for i, a in enumerate(vias):
         for b in vias[i + 1:]:
             if via_array_key(a) == via_array_key(b):
@@ -1130,7 +1218,8 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
         check_coordinates([via["origin"]], None, via["part"], "Via origin")
     for port in geometry.get("ports", []):
         check_coordinates(port["bbox"], None, port.get("part", "legs"), "Port bounding box")
-    # Coordinate snapping can reduce a diagonal separation by up to sqrt(2)*grid.
+    # Coordinate snapping can reduce a diagonal separation of one net by up to sqrt(2)*grid.  Different nets get no
+    # such allowance: the coordinates are exact, and so is the spacing they are held against.
     tolerance = grid * 1.5 + 1e-8
     boxes = [_bbox(p["points"]) for p in polys]
     uf = _UnionFind(len(polys))
@@ -1179,7 +1268,7 @@ def validate_geometry(geometry, technology, expected_windings=None, rule_policy=
                 # Which shapes collide (tap_lead auto falls back only when a TAP lead is one of them).
                 errors[-1]["sources"] = sorted({str("tap_contact" if (poly.get("feature") == "via_landing" and (poly.get("tap_terminal") or poly.get("section") == "tap_mid")) else poly.get("feature") or poly["part"]) + "/" + str(poly["part"]),
                                                 str("tap_contact" if (other.get("feature") == "via_landing" and (other.get("tap_terminal") or other.get("section") == "tap_mid")) else other.get("feature") or other["part"]) + "/" + str(other["part"])})
-            elif distance + tolerance < clearance:
+            elif distance + 1e-6 < clearance:
                 numeric_issues.append(_error(poly["part"], "metal_spacing", "On {}, nets {} and {} are {:.3f} um apart; the required clearance is {:.3f} um.".format(poly["layer"], poly["net"], other["net"], distance, clearance)))
                 numeric_issues[-1]["sources"] = sorted({str("tap_contact" if (poly.get("feature") == "via_landing" and (poly.get("tap_terminal") or poly.get("section") == "tap_mid")) else poly.get("feature") or poly["part"]) + "/" + str(poly["part"]),
                                                         str("tap_contact" if (other.get("feature") == "via_landing" and (other.get("tap_terminal") or other.get("section") == "tap_mid")) else other.get("feature") or other["part"]) + "/" + str(other["part"])})
@@ -1299,12 +1388,15 @@ def validate_shielding(p):
     return errors
 
 
-def postprocess_geometry(result, layers, technology, body_extent=None, expected_windings=("P", "S")):
+def postprocess_geometry(result, layers, technology, body_extent=None, expected_windings=("P", "S"), winding_extent=None):
     """Add independent shield/ring/ground routing and validate any body model.
 
     Input is a body-only result with the usual polygons/vias/ports contract.
-    ``body_extent`` is the coil's outer apothem/half-width, excluding terminals.
+    ``body_extent`` is the coil's outer apothem/half-width, excluding terminals.  A generator whose body_extent also
+    covers leads (a crossing below the turns) passes the outer half width of its outermost turn as ``winding_extent``.
     Legacy ring_gap is imported once; saved physical ring_extent stays fixed.
+    A blank pgs_extent / ring_extent follows the outermost turn (automatic_extents): the size drawn is in
+    ``metrics.auto_extents``, the parameter stays blank.
     """
     b = GeometryBuilder(result.get("parameters", {}), layers, technology, result)
     p, geometry, errors = b.parameters, b.geometry, b.errors
@@ -1334,6 +1426,19 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
             return result
         p["ring_extent"] = extent + p["ring_gap"]
         b.warnings.append(_error("ring", "legacy_ring_import", "Legacy ring clearance was imported as a fixed physical ring extent.", ["ring_extent"]))
+    if winding_extent is not None and winding_extent < extent - 1e-9:
+        geometry["metrics"]["winding_extent"] = float(winding_extent)
+    turns = outer_turn_extent(geometry) or extent
+    if turns < extent - 1e-9:
+        geometry["metrics"]["winding_extent"] = turns
+    auto, raised = automatic_extents(geometry, p, layers, technology)
+    if raised:
+        b.warnings.append(raised)
+    if auto:
+        p = dict(p, **auto)
+        geometry["metrics"]["auto_extents"] = auto
+    else:       # sizes given as numbers: the metrics, which are part of the geometry hash, stay as they always were
+        geometry["metrics"].pop("winding_extent", None)
     used_body_metals = {poly["layer"] for poly in geometry["polygons"] if poly.get("net") != "GND"}
     if not used_body_metals or any(metal not in b.rules for metal in used_body_metals):
         errors.append(_error("body", "unknown_body_metal", "The body uses an unknown or empty metal stack."))
@@ -1368,7 +1473,7 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
         clearance = _spacing(pgs_rule, max(p["pgs_width"], spine_width), 2 * p["pgs_extent"], True) + fillet_rise * b.grid
         if p["pgs_spacing"] < clearance + 2 * b.grid:
             b.rule_issue("pgs", "pgs_spacing", "PGS arm spacing must be at least {:.4f} um.".format(clearance + 2 * b.grid), ["pgs_spacing"])
-    if ring_enabled and p["ring_extent"] <= extent + b.grid:
+    if ring_enabled and p["ring_extent"] <= turns + b.grid:
         errors.append(_error("ring", "ring_enclosure", "The ring inner extent must exceed the body outline; change the ring explicitly.", ["ring_extent"]))
     if pgs_enabled and p["pgs_extent"] / (p["pgs_width"] + p["pgs_spacing"]) > 250:
         errors.append(_error("pgs", "pgs_arm_limit", "PGS is too dense: at most 250 arm pairs per quadrant are supported.", ["pgs_extent", "pgs_spacing"]))
@@ -1426,24 +1531,13 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
                 ["pgs_width", "pgs_spine_width", "pgs_spacing", "pgs_extent"]))
     if ring_enabled:
         ri, ro = p["ring_extent"], p["ring_extent"] + p["ring_width"]
-        if p["ring_shape"] == "square":
-            for box in ([-ro, ri, ro, ro], [-ro, -ro, ro, -ri], [-ro, -ri, -ri, ri], [ri, -ri, ro, ri]):
-                b.add_polygon(_rect(box), layers["ring"], "ring", "GND", group="GND_RING", width=p["ring_width"])
-        else:
-            ai, ao = (math.sqrt(2) - 1) * ri, (math.sqrt(2) - 1) * ro
-            quadrant = [[0, ri], [ai, ri], [ri, ai], [ri, 0], [ro, 0], [ro, ao], [ao, ro], [0, ro]]
-            for quarter in range(4):
-                def rotate(point):
-                    x, y = point
-                    for unused in range(quarter):
-                        x, y = -y, x
-                    return [x, y]
-                b.add_polygon([rotate(point) for point in quadrant], layers["ring"], "ring", "GND", group="GND_RING", width=p["ring_width"])
+        for points in _ring_outlines(ri, ro, p["ring_shape"]):
+            b.add_polygon(points, layers["ring"], "ring", "GND", group="GND_RING", width=p["ring_width"])
         geometry["ports"].append({"name": "GND_RING", "layer": layers["ring"], "bbox": [[b.snap(-p["ring_width"] / 2), b.snap(ri)], [b.snap(p["ring_width"] / 2), b.snap(ro)]], "net": "GND", "part": "ring"})
     geometry["metrics"].update({"expected_windings": list(expected_windings), "body_extent": extent,
         "body_metals": sorted(used_body_metals), "pgs_enabled": pgs_enabled, "ring_enabled": ring_enabled,
         "ring_inner_radius": ri if ring_enabled else None, "ring_outer_radius": ro if ring_enabled else None,
-        "actual_ring_body_gap": ri - extent if ring_enabled else None,
+        "actual_ring_body_gap": ri - (turns if "ring_extent" in auto else extent) if ring_enabled else None,
         "ring_shape": p["ring_shape"] if ring_enabled else None, "pgs_arm_count": count,
         "pgs_arms_omitted": omitted if pgs_enabled else None,
         "pgs_fillet_leg": round(fillet_rise * b.grid * math.sqrt(2), 6) if pgs_enabled else None,
@@ -1476,13 +1570,14 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
             if ring_size and ring_size[across] > p["ring_width"] + 1e-8:
                 errors.append(_error("ring", "ring_via_fit", "Ring width must be at least {:.3f} um to contain the endpoint via stack.".format(ring_size[across]), ["ring_width", "ground_route", "ring"]))
             if not errors:
-                end = b.snap(ri + p["ring_width"] / 2)
-                target = [end, 0] if side == "right" else [0, end]
+                side, vertical, problem = _ground_link_place(b, p, side, route, layers["ring"], ri)
+                target = _ground_link_target(b, side, ri + p["ring_width"] / 2)
                 b.add_path([[0, 0], target], p["ground_route_width"], route, "pgs", "GND", feature="ground_route")
                 b.add_via_stack([0, 0], layers["pgs"], route, 2.0, "pgs", "GND", 2.0)
-                b.add_via_stack(target, route, layers["ring"], p["ground_route_width"], "pgs", "GND",
-                                vertical=side == "right")
+                b.add_via_stack(target, route, layers["ring"], p["ground_route_width"], "pgs", "GND", vertical=vertical)
                 geometry["metrics"]["ground_route_side"] = side
+                if problem:
+                    errors.append(problem)
     elif pgs_enabled and ring_enabled:
         b.warnings.append(_error("pgs", "pgs_ground_connection", "PGS and ring are separate physical conductors; connect the two ground pins in the parent layout if required."))
     if pgs_enabled:
@@ -1517,6 +1612,178 @@ def postprocess_geometry(result, layers, technology, body_extent=None, expected_
     geometry["metrics"]["winding_components"] = components
     b.warnings.append(_error("body", "signoff_required", "Generated geometry and native-via coverage were checked; foundry DRC and RF verification are still required."))
     result["ok"] = not errors
+    return result
+
+
+def _ring_outlines(ri, ro, shape):
+    """The four pieces of a ground ring between the half sizes ``ri`` and ``ro``."""
+    if shape == "square":
+        return [_rect(box) for box in ([-ro, ri, ro, ro], [-ro, -ro, ro, -ri], [-ro, -ri, -ri, ri], [ri, -ri, ro, ri])]
+    ai, ao = (math.sqrt(2) - 1) * ri, (math.sqrt(2) - 1) * ro
+    piece = [[0, ri], [ai, ri], [ri, ai], [ri, 0], [ro, 0], [ro, ao], [ao, ro], [0, ro]]
+    out = []
+    for unused in range(4):
+        out.append(piece)
+        piece = [[-y, x] for x, y in piece]
+    return out
+
+
+def automatic_extents(geometry, parameters, layers, technology):
+    """({name: size} of the active shield sizes left blank, warning or None).
+
+    The outermost turn plus the margin.  Leads that turn, cross or change metal below the turns may lie there on the
+    ring metal: the ring then takes the smallest size that keeps the PDK spacing to them, and the warning says so.
+    Legs and TAP leads run on past any ring and do not count."""
+    p = parameters
+    edge, grid = outer_turn_extent(geometry), drawing_grid(technology)
+    if edge is None:
+        return {}, None
+    sizes = {name: auto_extent(name, edge, grid) for name in AUTO_EXTENT_MARGIN
+             if p.get(name) is None and shielding_parameter_active(name, p)}
+    if "ring_extent" not in sizes:
+        return sizes, None
+    metal, width = layers.get("ring"), float(p["ring_width"])
+    rule = next((layer for layer in technology.get("layers", []) if layer.get("name") == metal), {})
+    diagonal = p.get("ring_shape") == "octagon"
+
+    def reach(points):
+        return max(max(abs(x), abs(y), (abs(x) + abs(y)) / math.sqrt(2) if diagonal else 0) for x, y in points)
+    pins = min([reach(port["bbox"]) for port in geometry.get("ports", [])
+                if port.get("net") != "GND" and "tap" not in (port.get("part"), port.get("kind"))] or [float("inf")])
+    leads = [poly for poly in geometry.get("polygons", []) if poly["layer"] == metal and poly.get("net") != "GND"
+             and poly.get("part") not in ("legs", "tap") and poly.get("points") and reach(poly["points"]) < pins - grid]
+    ring, cause = sizes["ring_extent"], None
+    for unused in range(len(leads) + 1):
+        pieces = _ring_outlines(ring, ring + width, p.get("ring_shape"))
+        clash = None
+        for poly in leads:
+            space = _spacing(rule, max(width, float(poly.get("width", 0))), 2 * (ring + width))
+            if any(polygon_distance(piece, poly["points"], limit=space) < space - 1e-6 for piece in pieces):
+                clash = max(clash or 0, reach(poly["points"]) + space)
+                cause = poly
+        if clash is None:
+            break
+        ring = round(math.ceil(clash / grid - GRID_TOLERANCE) * grid + (grid if diagonal else 0), 9)
+    if cause is None:
+        return sizes, None
+    sizes["ring_extent"] = ring
+    return sizes, _error("ring", "auto_ring_raised", "The automatic ring is {:g} um from the outermost turn, not {:g}: a lead of net {} "
+        "lies there on the ring metal {}.  Another ring metal keeps {:g} um.".format(
+            round(ring - edge, 3), AUTO_EXTENT_MARGIN["ring_extent"], cause.get("net"), metal, AUTO_EXTENT_MARGIN["ring_extent"]),
+        ["ring_extent", "ring"])
+
+
+_LINK_SIDES = {"top": (0, 1), "right": (1, 0), "left": (-1, 0), "bottom": (0, -1)}
+
+
+def _ground_link_target(builder, side, radius):
+    radius = builder.snap(radius)
+    return [direction * radius for direction in _LINK_SIDES[side]]
+
+
+def _ground_link_blockers(builder, p, side, vertical, route, ring, radius):
+    """[(missing distance, polygon)] of other nets closer than the PDK spacing to the PGS-to-ring link on ``side``
+    (its route and the via stack on the ring); None: the stack has no native vias.  The missing distance is how far
+    a shape beside the link has to move away, also when it overlaps."""
+    x, y = _ground_link_target(builder, side, radius)
+    width = p["ground_route_width"]
+    size = builder.landing_size(route, ring, width, vertical=vertical)
+    if size is None:
+        return None
+    pad = [builder.snap(x - size[0] / 2), builder.snap(y - size[1] / 2), builder.snap(x + size[0] / 2), builder.snap(y + size[1] / 2)]
+    metals = {metal for via in _chain(builder.technology, route, ring) or [] for metal in (via["lower"], via["upper"])}
+    shapes = [(metal, pad, min(size)) for metal in metals]
+    shapes.append((route, [min(0, x) - width / 2, min(0, y) - width / 2, max(0, x) + width / 2, max(0, y) + width / 2], width))
+    found = []
+    for poly in builder.geometry["polygons"]:
+        if poly.get("net") == "GND":
+            continue
+        box = _bbox(poly["points"])
+        for metal, rect, wide in shapes:
+            if poly["layer"] != metal:
+                continue
+            length = max(box[2] - box[0], box[3] - box[1], rect[2] - rect[0], rect[3] - rect[1])
+            need = _spacing(builder.rules.get(metal, {}), max(float(poly.get("width", 0)), wide), length)
+            if _bbox_distance(box, rect) >= need - 1e-6:
+                continue
+            distance = polygon_distance(poly["points"], _rect(rect), limit=need)
+            if distance < need - 1e-6:
+                along = 0 if side in ("top", "bottom") else 1
+                found.append((need - max(box[along] - rect[along + 2], rect[along] - box[along + 2])
+                              if distance <= 1e-8 else need - distance, poly))
+    return found
+
+
+def linked_ring_width(parameters, layers, technology):
+    """The ring width (um, on the drawing grid) the PGS-to-ring link needs with these metals; None without a link or
+    when the metals cannot give one."""
+    route, ring = (layers or {}).get("ground_route"), (layers or {}).get("ring")
+    if not shielding_state(parameters)[2] or not route or not ring or route == ring:
+        return None
+    builder = GeometryBuilder({k: v for k, v in (parameters or {}).items() if v is not None}, layers, technology)
+    if route not in builder.rules or ring not in builder.rules:
+        return None
+    size = builder.landing_size(route, ring, float(builder.parameters["ground_route_width"]))
+    return builder.grid_ceil(max(size)) if size and not builder.errors else None
+
+
+def _ground_link_place(builder, p, side, route, ring, inner):
+    """(side, vertical, error or None): where the PGS-to-ring link lands on the ring.
+
+    Its usual place when that is clear of the legs, else the two vias turned (a narrower landing, when the ring is
+    wide enough for it), else another flank of the ring.  A TAP lead in the way is left to the TAP rules."""
+    centre = inner + p["ring_width"] / 2
+    usual = side == "right"
+    blockers = _ground_link_blockers(builder, p, side, usual, route, ring, centre)
+    if not blockers or any(poly.get("part") == "tap" for unused, poly in blockers):
+        return side, usual, None
+    others = [(side, not usual)] + [(name, name in ("right", "left")) for name in _LINK_SIDES if name != side]
+    for name, vertical in others:
+        size = builder.landing_size(route, ring, p["ground_route_width"], vertical=vertical)
+        if size and size[1 if name in ("top", "bottom") else 0] <= p["ring_width"] + 1e-8 and \
+                _ground_link_blockers(builder, p, name, vertical, route, ring, centre) == []:
+            return name, vertical, None
+    ways, fields = [], ["pgs_connect_ring", "ground_route"]
+    turned = builder.landing_size(route, ring, p["ground_route_width"], vertical=not usual)
+    depth = turned[0 if usual else 1] if turned else 0
+    if depth > p["ring_width"] and _ground_link_blockers(builder, p, side, not usual, route, ring, inner + depth / 2) == []:
+        ways.append("ring_width at least {:g} um".format(builder.grid_ceil(depth)))
+        fields.append("ring_width")
+    missing, blocker = max(blockers, key=lambda item: item[0])
+    if all(poly.get("part") == "legs" for unused, poly in blockers) and p.get("terminal_gap") is not None:
+        ways.append("terminal_gap at least {:g} um".format(builder.grid_ceil(p["terminal_gap"] + 2 * missing)))
+        fields.append("terminal_gap")
+    ways.append("another ground routing or ring metal, or pgs_connect_ring off")
+    return side, usual, _error("ground_route", "ground_link_room",
+        "The PGS-to-ring link is {:.3f} um too close to net {} on {}, and no other place on the ring is free.  Needed: "
+        "{}.".format(missing, blocker["net"], blocker["layer"], "; or ".join(ways)), fields)
+
+
+def settle_auto_ring(draw, parameters, layers, technology):
+    """``draw(parameters)``, drawn once more when an automatic ring was not where the TAP leads were planned.
+
+    The TAP leads are placed before the outer edge of the coil is known (GeometryBuilder._ring_extent); when their
+    guess of the ring differs from the ring drawn, the body is drawn again with that ring size given."""
+    result = draw(parameters)
+    probes = result.pop('_ring_probes', None) if isinstance(result, dict) else None
+    if not probes or not shielding_parameter_active('ring_extent', parameters):
+        return result
+
+    def automatic(drawn):
+        return automatic_extents(drawn.get('geometry') or {}, parameters, layers, technology)
+    sizes, raised = automatic(result)
+    if not sizes:
+        # stopped at the TAP leads: the coil alone, without shields, gives its edge
+        sizes, raised = automatic(draw(dict(parameters, pgs_enabled=False, ring_enabled=False)))
+    ring = sizes.get('ring_extent')
+    if ring is None or all(abs(value - ring) < 1e-9 for value in probes):
+        return result
+    result = draw(dict(parameters, ring_extent=ring))
+    result.pop('_ring_probes', None)
+    result['parameters']['ring_extent'] = None
+    result['geometry']['metrics'].setdefault('auto_extents', {})['ring_extent'] = ring
+    if raised:
+        result['warnings'].append(raised)
     return result
 
 

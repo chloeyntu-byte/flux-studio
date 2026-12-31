@@ -48,14 +48,14 @@ TEXT_ZH = {
     'rule_policy': ('工艺规则冲突处理', 'warn 只告警继续出图；strict 遇到规则冲突即报错'),
     'leg_quantization': ('腿位置取整（旧设计）', '旧文件的取整方式，界面不提供；新设计保持 exact'),
     'pgs_enabled': ('PGS 开关', '是否在线圈下方画图形化地屏蔽（降低衬底损耗，提高 Q）'),
-    'pgs_extent': ('PGS 范围', 'PGS 外形的物理尺寸（µm）'),
+    'pgs_extent': ('PGS 范围', '线圈中心到 PGS 边缘的距离（µm）；留空 = 线圈最外圈外沿 + 10 µm，随线圈变化'),
     'pgs_width': ('PGS 条宽', 'PGS 梳状条的线宽（µm）'),
     'pgs_spine_width': ('PGS 主干宽度', 'PGS 中心主干线宽（µm）；留空 = 与条宽相同'),
     'pgs_spacing': ('PGS 条间距', '相邻 PGS 条边到边距离（µm）'),
     'pgs_shape': ('PGS 外形', '八边形 / 方形 / 圆形'),
     'pgs_connect_ring': ('PGS 接 GND 环', '用接地走线把 PGS 连到 GND 环（需同时打开 PGS 与 GND 环）'),
     'ring_enabled': ('GND 环开关', '是否在线圈外围画接地保护环'),
-    'ring_extent': ('GND 环内尺寸', 'GND 环内边的尺寸（µm）'),
+    'ring_extent': ('GND 环内尺寸', '线圈中心到 GND 环内边的距离（µm）；留空 = 线圈最外圈外沿 + 30 µm，随线圈变化'),
     'ring_width': ('GND 环线宽', 'GND 环金属线宽（µm）'),
     'ring_shape': ('GND 环外形', '方形 / 八边形'),
     'ground_route_width': ('接地走线宽度', 'PGS 接 GND 环的走线宽度（µm），仅在 PGS 接环时使用'),
@@ -252,6 +252,8 @@ def _any(*items):
 def _applies_expr(field, names, style_defaults):
     """The schema ``applies`` rule as an expression (structures.field_applies)."""
     rule = field.get('applies') or {}
+    if isinstance(rule, list):
+        return _any(*[_applies_expr({'applies': item}, names, style_defaults) for item in rule])
     parts = []
     for key, allowed in rule.items():
         if key not in names:

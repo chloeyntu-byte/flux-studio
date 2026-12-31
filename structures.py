@@ -65,10 +65,14 @@ def style_defaults():
 
 
 def field_applies(field, parameters):
-    """Whether a schema field is used by the design's selected style/placement."""
+    """Whether a schema field is used by the design's selected style/placement.
+
+    ``applies``: {parameter: [values]}, all of them; or a list of such dicts, any one of them."""
     rule = field.get('applies') if isinstance(field, dict) else None
     if not rule:
         return True
+    if isinstance(rule, list):
+        return any(field_applies({'applies': item}, parameters) for item in rule)
     p = parameters or {}
     for key, allowed in rule.items():
         value = p.get(key, _STYLE_DEFAULTS.get(key))
@@ -158,17 +162,17 @@ class PackRequired(ValueError):
     def __init__(self, model):
         self.model = model
         self.structure = LEGACY_MODELS.get(model, model) if isinstance(model, str) else model
-        pack = '%s structure pack (%s)' % (self.structure, str(self.structure).replace('_', ' '))
-        if self.structure != model:
-            text = ('Structure pack required: former %s designs are drawn by the %s, which is not loaded. Install '
-                    'it (FLUX_PACKS or the packs/ folder) and restart Flux.' % (model, pack))
-        else:
-            text = ('Unsupported body model %r: it needs the %s, which is not loaded. If it comes from a structure '
-                    'pack, load that pack first (FLUX_PACKS or the packs/ folder) and restart Flux.' % (model, pack))
-        ValueError.__init__(self, text)
+        former = '' if self.structure == model else ' (it draws the former %s designs)' % model
+        ValueError.__init__(self, 'Structure %s%s is not available. %s' % (self.structure, former, missing_pack(self.structure)))
 
     def issue(self):
         return dict(part='design', code=self.code, message=str(self), fields=['model'])
+
+
+def missing_pack(structure):
+    """Which pack a structure needs that is not there, and how to get it (pack_store.structure_hint)."""
+    import pack_store
+    return pack_store.structure_hint(structure)
 
 
 def pack_required(model):
@@ -191,7 +195,12 @@ def migrate_design(design, strict=False):
     model = design.get('model', LEGACY_MODEL)
     target = LEGACY_MODELS.get(model) if isinstance(model, str) else None
     rule = structure_rules.hook(target, 'migrate_design') if target else None
-    return rule(design, strict) if rule else design
+    if not rule:
+        return design
+    design = rule(design, strict)
+    if isinstance(design, dict) and design.get('model') == target and isinstance(design.get('parameters'), dict):
+        common.fill_former_extents(design['parameters'])       # such a design is always an old one
+    return design
 
 
 # Metal roles a design uses only when its rules say so ('tap': any centre TAP, see tap_layer_required).
@@ -243,6 +252,8 @@ def apply_import_defaults(design):
         if value is None or isinstance(value, bool) or field['name'] in design['parameters']:
             continue
         design['parameters'][field['name']] = import_default_value(model, field, design['parameters'])
+    # PGS / ring size: fixed before the automatic size existed (a missing key is not a blank one)
+    common.fill_former_extents(design['parameters'])
     return design
 
 
@@ -315,7 +326,7 @@ def validate_parameters(model, p):
                 errors.append(_error('body', 'parameter_type', '%s must be true or false.' % name, [name]))
             continue
         if field.get('options'):
-            if p[name] not in field['options']:
+            if p.get(name, field.get('default')) not in field['options']:
                 errors.append(_error('body', 'invalid_option', 'Unsupported %s option.' % name, [name]))
             continue
         try:
@@ -542,6 +553,10 @@ def _generate_model(parameters, layers, technology, model='differential_inductor
 
 
 def _generate_resolved(p, layers, technology, model, definition):
+    return common.settle_auto_ring(lambda q: _draw(q, layers, technology, model, definition), p, layers, technology)
+
+
+def _draw(p, layers, technology, model, definition):
     geometry = {'polygons': [], 'vias': [], 'ports': [], 'bounds': [[0, 0], [0, 0]], 'metrics': {}}
     result = {'ok': False, 'errors': [], 'warnings': [], 'geometry': geometry, 'parameters': p}
     if definition is None:
@@ -713,7 +728,7 @@ def screen_parameters(definition, parameters):
                 result['errors'].append(_error('body', 'parameter_type', '%s must be true or false.' % name, [name]))
             continue
         if field.get('options'):
-            if p[name] not in field['options']:
+            if p.get(name, field.get('default')) not in field['options']:
                 result['errors'].append(_error('body', 'invalid_option', 'Unsupported %s option.' % name, [name]))
             continue
         try:

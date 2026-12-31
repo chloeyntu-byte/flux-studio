@@ -10,9 +10,10 @@ import os
 from pathlib import Path
 import queue
 import re
-import subprocess
 import sys
+import tempfile
 import threading
+import time
 import traceback
 
 # Optional 3D preview (Layout 3D Viewer).  Off unless FLUX_VL3D_ROOT names a VL3D
@@ -47,16 +48,18 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
-from geometry import shielding_parameter_active, shielding_role_active, shielding_state
+from geometry import (AUTO_EXTENT_MARGIN, FORMER_EXTENTS, fill_former_extents, shield_extents, shielding_parameter_active,
+                      shielding_role_active, shielding_state)
 from structures import (TAP_SWITCHES, tap_enabled, tap_layer_required, role_required, field_applies, option_issue,
-                        inferred_values, import_default_value, migrate_design, LEGACY_MODEL, LEGACY_MODELS,
+                        inferred_values, import_default_value, migrate_design, missing_pack, LEGACY_MODEL, LEGACY_MODELS,
                         pack_required)
 import structure_rules
+import flux_version
 import leg_pins
 import runtime_config
 import site_detect
 import workspace_library
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 import ui_kit
 
 ROOT = Path(__file__).resolve().parent
@@ -80,8 +83,8 @@ DEFAULTS = dict(primary_width=8, secondary_width=8, primary_turns=2, secondary_t
                 terminal_gap=16, leg_pair_gap=30,
                 inner_diameter=110, inner_width=10, outer_width=10, gap=8,
                 leg_length=45, center_leg_gap=20, pair_leg_gap=15,
-                pgs_extent=95, pgs_width=.4, pgs_spacing=4,
-                pgs_spine_width=None, pgs_shape='octagon', ring_extent=103, ring_width=5,
+                pgs_extent=None, pgs_width=.4, pgs_spacing=4,
+                pgs_spine_width=None, pgs_shape='octagon', ring_extent=None, ring_width=5,
                 ring_shape='square', pgs_connect_ring=False, ground_route_width=1, pgs_enabled=True, ring_enabled=True)
 from backend import SHARED_KEYS, SHARED_ROLES
 PREFERRED_MODEL = 'coplanar_transformer'          # shown first when its pack is loaded, else the first structure
@@ -136,7 +139,11 @@ FIELD_HELP = dict(
     primary_turns='Turns of the primary winding.', secondary_turns='Turns of the secondary winding.',
     spacing='Edge-to-edge distance of neighbouring turns of one winding.',
     coupling_gap='Edge-to-edge distance of a primary turn and its secondary neighbour.  Smaller: stronger coupling.',
-    winding_style='How the turns are interleaved.  The legacy styles only keep older designs readable.',
+    secondary_inner_diameter='Opening of the secondary on its own metal: smaller or larger than the primary.  Blank: primary opening plus the radial offset.',
+    secondary_spacing='Turn spacing of the secondary.  Blank: the same as the primary.',
+    winding_style='Symmetric interwoven: the turns of the two windings alternate.  Concentric: one winding entirely inside '
+                  'the other.  The legacy styles only keep older designs readable.',
+    outer_winding='The winding whose turns are outside.',
     leg_placement='Where the terminals leave the coil: on opposite sides or both on one side.',
     crossing_style='How the inner leads pass the outer turns: crossing over each other or straight out.',
     leg_length='How far the terminals reach beyond the coil.', terminal_gap='Edge-to-edge distance of the two leads of one winding.',
@@ -161,6 +168,74 @@ LEG_SELECTED_COLOR = '#ffe27a'
 LEG_CLICK_COLOR = '#7dfcff'
 RESERVED_PIN_NAMES = ('GND_PGS', 'GND_RING')
 LEG_PIN_MIN_PIXELS = 7
+
+
+class AutoMetal(object):
+    """The metal of one role (underpass, TAP) on the Layout page: automatic -- the library default, another metal where that
+    finds no room -- until the user picks one or a design names it."""
+
+    def __init__(self, app, role):
+        self.app, self.role, self.value = app, role, app.vars[role]
+        self.auto = tk.BooleanVar(master=app.root, value=True)
+        self.shown = tk.StringVar(master=app.root)              # what the box displays
+        self.start = ''                                         # the default the check starts from
+        self.box = None
+        self.taking = False
+        self.value.trace_add('write', self._written)
+
+    def supported(self):
+        import backend
+        return self.role in backend.automatic_roles(self.app.current_model)
+
+    def active(self):
+        return bool(self.auto.get()) and self.supported()
+
+    def line(self, form, tab, title, help=''):
+        widget = ttk.Combobox(form, textvariable=self.shown, state='readonly', width=12)
+        widget.bind('<<ComboboxSelected>>', lambda _e: self.value.set(self.shown.get()))
+        self.app._form_line(form, self.role, tab, title, widget, help=help)
+        self.box = ttk.Checkbutton(form, text='Automatic: a metal that fits', variable=self.auto, command=self._toggled)
+        self.box.grid(row=form.next_row, column=0, columnspan=3, sticky='w', pady=3)
+        form.next_row += 1
+        self.app.field_rows[self.role].append(self.box)
+        ui_kit.Tooltip(self.box, 'On: the library default; where its vias or wires find no room, the highest metal that '
+                       'fits (a warning says so).  Off, or after picking a metal: that metal, whatever fits.')
+        self.show()
+        return widget
+
+    def show(self):
+        value = self.value.get()
+        self.shown.set('auto · ' + value if value and self.active() else value)
+
+    def set_auto(self, value):
+        self.auto.set(value)
+        self.show()
+
+    def _written(self, *_args):
+        if not self.app.suspended:
+            self.auto.set(False)                                # picked by the user
+        elif not self.taking:
+            self.start = self.value.get()
+        self.show()
+
+    def _toggled(self):
+        if self.auto.get():
+            self.start = self.app._preferred_layer(self.role, prefer_defaults=True)
+        self.show()
+        self.app.invalidate()
+
+    def take(self, metal):
+        """The metal the check drew with."""
+        was_suspended, self.app.suspended, self.taking = self.app.suspended, True, True
+        try:
+            self.value.set(metal)
+        finally:
+            self.app.suspended, self.taking = was_suspended, False
+
+
+def automatic_metals(controller):
+    """{role: AutoMetal} of the metals the draft leaves to the check (none for a controller without the switches)."""
+    return {role: metal for role, metal in getattr(controller, 'auto_metals', {}).items() if metal.active()}
 
 
 def import_fallback(entry, default):
@@ -257,15 +332,29 @@ def editor_pin(leg, pin, grid):
     """Ratio form of an absolute pin for the editor; ``_source`` keeps the stored pin for saving it unchanged."""
     shown = leg_pins.as_ratio(leg, pin, grid) or dict(name=pin['name'], ratio=0.0, length=pin['length'])
     shown['_source'] = copy.deepcopy(pin)
-    shown['_shown'] = dict(name=shown['name'], ratio=shown['ratio'], length=shown['length'])
+    shown['_shown'] = dict(name=shown['name'], ratio=shown['ratio'], length=shown['length'], contact=shown.get('contact'))
     return shown
+
+
+PORT_KINDS = {None: 'Leg end', 'edge': 'Leg end', 'bottom': 'From below'}
+PORT_CHOICES = ('Leg end', 'From below')
+
+
+def settle_contact(pin, distance, before=0.0):
+    """The EMX port of an added or moved pin (``distance``, ``before``: um from the free end): inside the leg it is
+    fed from below; one that comes to the free end goes through the end again."""
+    if distance > 1e-9:
+        pin['contact'] = 'bottom'
+    elif before > 1e-9:
+        pin.pop('contact', None)
 
 
 def stored_pin(pin):
     """The pin to save: the original absolute pin when the editor did not change it, else the edited ratio pin."""
     source, shown = pin.get('_source'), pin.get('_shown')
     if source is not None and shown is not None and pin['name'] == shown['name'] and \
-            abs(pin['ratio'] - shown['ratio']) <= 1e-12 and abs(pin['length'] - shown['length']) <= 1e-12:
+            abs(pin['ratio'] - shown['ratio']) <= 1e-12 and abs(pin['length'] - shown['length']) <= 1e-12 and \
+            pin.get('contact') == shown.get('contact'):
         return copy.deepcopy(source)
     return {key: copy.deepcopy(value) for key, value in pin.items() if not key.startswith('_')}
 
@@ -468,6 +557,7 @@ class TransformerApp:
         self.preview_ok = False
         self.suspended = True
         self.context_busy = False
+        self.library_error, self.library_request, self._queue_shown = '', None, ''     # the last read of a library
         self.preview_busy = False
         self.generating = False
         self.close_pending = False
@@ -515,8 +605,10 @@ class TransformerApp:
         self.vars = {name: (tk.BooleanVar(value=value) if isinstance(value, bool) else
                            tk.StringVar(value='' if value is None else str(value))) for name, value in DEFAULTS.items()}
         self.spine_follow = tk.BooleanVar(value=True)
+        self.extent_lines = {}                         # {size that can follow the coil: its switch and hint}
         self.vars.update({role: tk.StringVar(value=value) for role, value in
                           dict(body='M9', secondary='AP', crossing='AP', tap='', secondary_tap='', pgs='M1', ring='AP', ground_route='M2').items()})
+        self.auto_metals = {role: AutoMetal(self, role) for role in ('crossing', 'tap')}
         self.vars.update(library=tk.StringVar(), cell=tk.StringVar(value=start_cell_name(self.current_model)),
                          structure=tk.StringVar(value='layout'), preset=tk.StringVar(),
                          preset_name=tk.StringVar(), model=tk.StringVar(value=self.current_model))
@@ -669,7 +761,14 @@ class TransformerApp:
         self.redraw()
         from emx_page import EMXPage
         self.emx_page = EMXPage(self.workspace_tabs, self.emx_source)
+        self.emx_page.get_workspace = lambda: (self.library or {}).get('workspace')      # its history of runs
+        self.emx_page.open_export = self.open_export
         self.workspace_tabs.add(self.emx_page, text='EM simulation')
+        from passive_top_page import PassiveTopPage
+        self.passive_page = PassiveTopPage(self.workspace_tabs, lambda: self.library, self.emx_page.shared_files, self.open_export,
+                                           self.bind_workspace_library)
+        self.workspace_tabs.add(self.passive_page, text='Passive_TOP')
+        self.emx_page.use_candidate = self.use_candidate
         self.workspace_tabs.bind('<<NotebookTabChanged>>', self._workspace_selected)
 
     def check_environment(self):
@@ -738,6 +837,9 @@ class TransformerApp:
         self.export_button = ttk.Button(parent, text='Save as…', style='Bar.TButton', command=self.export_design)
         self.export_button.pack(side='left')
         ui_kit.Tooltip(self.export_button, 'Save the current parameters as a design file (JSON).')
+        self.hand_on_button = ttk.Button(parent, text='Export…', style='Bar.TButton', command=self.open_export)
+        self.hand_on_button.pack(side='left')
+        ui_kit.Tooltip(self.hand_on_button, 'Files for the next tool: design, S-parameters with their ports, updated interface, GDS.')
         more = ttk.Menubutton(parent, text='More', style='Bar.TMenubutton')
         more.pack(side='left')
         menu = tk.Menu(more, tearoff=False)
@@ -747,14 +849,73 @@ class TransformerApp:
         menu.add_command(label='Open example technology', command=self.open_example)
         menu.add_command(label='Check the layout again', command=self.recheck_applied)
         menu.add_separator()
+        menu.add_command(label='Packs…', command=self.open_packs)
         menu.add_command(label='Environment check', command=self.check_environment)
-        if (ROOT / 'snpfit_launcher' / 'launch.py').is_file():     # an edition that bundles SNPFit
-            menu.add_command(label='Open SNPFit Studio', command=self.open_snpfit_studio)
+        menu.add_command(label='Open SNPFit Studio', command=self.open_snpfit_studio)
         more.configure(menu=menu)
         self.more_menu = menu
 
+    def open_passive_top(self, interface=None, profile=None):
+        self.workspace_tabs.select(self.passive_page)
+        return self.passive_page.open_profile(profile) if profile else self.passive_page.open_interface(interface)
+
+    def use_candidate(self, row):
+        """A result of the EM page as the coil of a Passive_TOP magnet."""
+        self.workspace_tabs.select(self.passive_page)
+        return self.passive_page.use_candidate(row)
+
+    def open_packs(self):
+        from tool_windows import PacksWindow
+        self.packs_window = PacksWindow(self.root, status=self.status.set)
+        return self.packs_window
+
+    def export_rows(self):
+        """What can be handed on now: the design, the selected EM result, the files of the last Passive_TOP run."""
+        import flux_export
+        from backend import public_source_context
+        try:
+            design = self.collect_design()
+            errors = self.local_errors(design)
+            problem = errors[0]['message'] if errors else None
+        except (TypeError, ValueError) as exc:
+            design, problem = None, str(exc)
+        page = self.emx_page
+        selected = page.results.selection()
+        row = page.rows.get(selected[0]) if selected else None
+        return [flux_export.design_row(design, problem, public_source_context(self.source_context)),
+                flux_export.candidate_row(row, getattr(page.campaign, 'output_dir', None))] + flux_export.passive_rows(self.passive_page.run_dir)
+
+    def open_export(self):
+        from tool_windows import ExportWindow
+
+        def done(folder, files):
+            self.export_folder = folder
+            self.status.set('%d files exported to %s' % (len(files), folder))
+        self.export_window = ExportWindow(self.root, self.export_rows(), getattr(self, 'export_folder', ''), done)
+        return self.export_window
+
     def open_snpfit_studio(self):
-        subprocess.Popen([sys.executable, '-B', str(ROOT / 'snpfit_launcher' / 'launch.py'), 'gui'])
+        """Start the SNPFit that flux_results finds; say why when it cannot be found or does not stay up."""
+        import flux_results
+        output = tempfile.TemporaryFile()                  # anonymous: nothing is left behind
+        try:
+            process = flux_results.start_snpfit_studio(output)
+        except (OSError, ValueError) as error:
+            output.close()
+            messagebox.showerror('SNPFit Studio', str(error), parent=self.root)
+            return
+        def watch(remaining):
+            code = process.poll()
+            if code is None and remaining:
+                self.root.after(500, watch, remaining - 1)
+                return
+            if code:
+                output.seek(0)
+                text = output.read().decode('utf-8', 'replace').strip()
+                messagebox.showerror('SNPFit Studio', 'SNPFit Studio did not start (exit %s).\n\n%s'
+                                     % (code, text[-1500:]), parent=self.root)
+            output.close()
+        watch(120)                  # finding an interpreter for it can take several seconds
 
     def _build_target(self, parent):
         """Library panel (folded): the target library, its technology and the Cadence runtime in use."""
@@ -935,6 +1096,81 @@ class TransformerApp:
             ui_kit.Placeholder(widget, self.vars[key], '= ' + blank)
         return widget
 
+    def _start_metals(self, design):
+        """The draft for the check: an automatic TAP metal is left out, an automatic underpass is the default it starts
+        from (``automatic_layers``)."""
+        design = copy.deepcopy(design)
+        for role, metal in automatic_metals(self).items():
+            if role == 'tap' or not metal.start:
+                design['layers'].pop(role, None)
+            elif role in design['layers']:
+                design['layers'][role] = metal.start
+                design['automatic_layers'] = [role]
+        return design
+
+    def _with_named_metals(self, design):
+        """The draft to save: automatic metals by the name of those it is drawn on, also before the check."""
+        import backend
+        roles = [role for role in automatic_metals(self) if role in design['layers']]
+        entry = backend.LIBRARIES.get(design.get('library')) if self.dirty and roles else None
+        if not entry or not entry.get('_tech'):
+            return design
+        started = self._start_metals(design)
+        started.pop('automatic_layers', None)
+        return dict(design, layers=dict(design['layers'], **backend.derive_tap_layer(started, entry, roles)['layers']))
+
+    def _take_default_layers(self, payload):
+        """The metals the check drew automatic ones with: the applied design (what is saved, generated and simulated)
+        names them."""
+        applied = self.applied_design or {}
+        automatic = automatic_metals(self) if applied.get('model') == self.current_model else {}
+        for role, metal in (payload.get('default_layers') or {}).items():
+            if role in applied.get('layers', {}):
+                applied['layers'][role] = metal
+                if role in automatic:
+                    automatic[role].take(metal)
+
+    def _extent_line(self, form, key, tab, label, help):
+        """A PGS / ring size: blank follows the coil (the entry shows the size drawn), a number is used as it is."""
+        margin = 'coil edge + %g µm' % AUTO_EXTENT_MARGIN[key]
+        widget = self._entry_line(form, key, tab, label, help='%s  Blank = automatic: the outer edge of the outermost '
+                                  'turn + %g µm, whatever the coil becomes.  Type a number to set it yourself.'
+                                  % (help, AUTO_EXTENT_MARGIN[key]))
+        value = tk.BooleanVar(master=self.root, value=not str(self.vars[key].get()).strip())
+        box = ttk.Checkbutton(form, text='Automatic: ' + margin, variable=value, command=lambda: self._extent_toggled(key))
+        box.grid(row=form.next_row, column=0, columnspan=3, sticky='w', pady=3)
+        form.next_row += 1
+        ui_kit.Tooltip(box, 'On: the size follows the coil.  Off: the size stays at the number you give.')
+        hint = ui_kit.Placeholder(widget, self.vars[key], lambda: self._extent_text(key))
+        self.vars[key].trace_add('write', lambda *_: value.set(not str(self.vars[key].get()).strip()))
+        self.extent_lines[key] = dict(box=box, value=value, hint=hint)
+        return widget
+
+    def _drawn_extent(self, key):
+        """The automatic size of the coil in the preview, None when there is none for this draft."""
+        design = getattr(self, 'geometry_design', None) or {}
+        metrics = (self.geometry or {}).get('metrics') or {}
+        if not metrics or design.get('model') != self.current_model or not self.preview_ok:
+            return None
+        return shield_extents({key: None}, metrics)[key]
+
+    def _extent_text(self, key):
+        value = self._drawn_extent(key)
+        return 'auto' if value is None else 'auto · ' + ui_kit.pretty(value)
+
+    def _extent_toggled(self, key):
+        """The switch under a PGS / ring size: off starts from the size drawn now."""
+        if self.extent_lines[key]['value'].get():
+            self.vars[key].set('')
+        else:
+            value = self._drawn_extent(key)
+            self.vars[key].set(ui_kit.pretty(FORMER_EXTENTS[key] if value is None else value))
+            self.field_widgets[key].focus_set()
+
+    def _refresh_extent_lines(self):
+        for line in getattr(self, 'extent_lines', {}).values():
+            line['hint'].refresh()
+
     def _show_field(self, key, visible):
         """Show or hide one form line (inputs that have no effect now are not shown)."""
         for cell in getattr(self, 'field_rows', {}).get(key, ()):
@@ -1063,6 +1299,8 @@ class TransformerApp:
     def _workspace_selected(self, _event=None):
         if hasattr(self, 'emx_page') and self.workspace_tabs.select() == str(self.emx_page) and not self.emx_page.is_running:
             self.emx_page.refresh_source()
+        if hasattr(self, 'passive_page') and self.workspace_tabs.select() == str(self.passive_page):
+            self.passive_page.shown()
 
     def _responsive(self, event):
         if event.widget != self.root:
@@ -1079,6 +1317,9 @@ class TransformerApp:
         ttk.Label(self.pages[tab].content, text=text, style='Note.TLabel', wraplength=320, justify='left').pack(anchor='w', fill='x', pady=(8, 4))
 
     def _metal(self, form, role, tab, title, help=''):
+        automatic = self.auto_metals.get(role)
+        if automatic is not None and automatic.supported():
+            return automatic.line(form, tab, title, help)
         return self._form_line(form, role, tab, title, ttk.Combobox(form, textvariable=self.vars[role], state='readonly', width=12), help=help)
 
     def _body_fields(self):
@@ -1125,7 +1366,7 @@ class TransformerApp:
                 entry.update(type='enum', options=['square', 'octagon', 'circle'] if key == 'pgs_shape' else ['square', 'octagon'])
             if key in ('pgs_connect_ring', 'pgs_enabled', 'ring_enabled'):
                 entry.update(type='bool')
-            if key == 'pgs_spine_width':
+            if key == 'pgs_spine_width' or key in AUTO_EXTENT_MARGIN:
                 entry.update(optional=True)
             schema[key] = entry
         for name, entry in schema.items():
@@ -1170,6 +1411,8 @@ class TransformerApp:
                 self.field_tabs.pop(key, None)
                 self.field_widgets.pop(key, None)
                 getattr(self, 'field_rows', {}).pop(key, None)
+        for metal in getattr(self, 'auto_metals', {}).values():
+            metal.box = None
         for child in self.body_content.winfo_children():
             child.destroy()
         definition = self.models[self.current_model]
@@ -1368,7 +1611,8 @@ class TransformerApp:
             parameters={key: self.vars[key].get() for key in self.schema_for() if key not in SHARED_KEYS and key in self.vars},
             layers={role: self.vars[role].get() for role in self.model_roles() if role not in SHARED_ROLES},
             library=self.vars['library'].get(), provenance=library_provenance(self.library),
-            structure=self.vars['structure'].get(), leg_pins=copy.deepcopy(getattr(self, 'leg_pins_draft', None)))
+            structure=self.vars['structure'].get(), leg_pins=copy.deepcopy(getattr(self, 'leg_pins_draft', None)),
+            automatic={role: metal.start for role, metal in automatic_metals(self).items()})
 
     def _model_selected(self, _event=None):
         selected = next((key for key, definition in self.models.items() if definition.get('title') == self.model_selection.get()), None)
@@ -1413,6 +1657,11 @@ class TransformerApp:
                     continue
                 desired = saved.get('layers', {}).get(role) if same_library else None
                 self.vars[role].set(self._preferred_layer(role, desired, prefer_defaults=True))
+            for role, metal in getattr(self, 'auto_metals', {}).items():
+                kept = (saved.get('automatic') or {}) if same_library else None
+                metal.set_auto(kept is None or role in kept)
+                if kept and kept.get(role):
+                    metal.start = kept[role]
             self._configure_layer_choices()
             self.requested_style, self.fallback_values = {}, {}
         finally:
@@ -1429,7 +1678,7 @@ class TransformerApp:
         self._heading(form, 'Shape')
         shapes = ui_kit.ChoiceBox(form, self.vars['pgs_shape'], values=('octagon', 'square', 'circle'), width=12)
         self._form_line(form, 'pgs_shape', 'pgs', 'Outline', shapes)
-        self._entry_line(form, 'pgs_extent', 'pgs', 'Radius / half-size', help='Distance from the coil centre to the shield edge.')
+        self._extent_line(form, 'pgs_extent', 'pgs', 'Radius / half-size', 'Distance from the coil centre to the shield edge.')
         self._entry_line(form, 'pgs_width', 'pgs', 'Finger width', help='Finger ends are drawn on a 0.1 µm grid.')
         self._entry_line(form, 'pgs_spacing', 'pgs', 'Finger gap', help='Edge-to-edge distance of neighbouring fingers.')
         self.spine_checkbox = ttk.Checkbutton(form, text='Spines as wide as the fingers', variable=self.spine_follow, command=self._spine_changed)
@@ -1457,7 +1706,7 @@ class TransformerApp:
         self._heading(form, 'Shape')
         shapes = ui_kit.ChoiceBox(form, self.vars['ring_shape'], values=('square', 'octagon'), width=12)
         self._form_line(form, 'ring_shape', 'ring', 'Outline', shapes)
-        self._entry_line(form, 'ring_extent', 'ring', 'Inner half-size', help='Distance from the coil centre to the inner ring edge.')
+        self._extent_line(form, 'ring_extent', 'ring', 'Inner half-size', 'Distance from the coil centre to the inner ring edge.')
         self._entry_line(form, 'ring_width', 'ring', 'Ring width')
         self._heading(form, 'Metal')
         self._metal(form, 'ring', 'ring', 'Ring metal')
@@ -1493,6 +1742,8 @@ class TransformerApp:
 
     def submit(self, kind, *args):
         self.task_id += 1
+        if kind in ('context', 'library', 'technology'):
+            self.library_request, self.library_error = (kind, args), ''
         self.tasks.put((self.task_id, kind, self.revision, args))
         return self.task_id
 
@@ -1504,6 +1755,10 @@ class TransformerApp:
         if campaign_running != getattr(self, '_last_campaign_running', False):
             self._last_campaign_running = campaign_running
             self.update_controls()
+        held = self._library_queue() if self.context_busy else ''
+        if held != self._queue_shown:
+            self._queue_shown = held
+            self.schedule_redraw()
         try:
             for _ in range(20):
                 try:
@@ -1562,9 +1817,11 @@ class TransformerApp:
             kind = 'library'
         if kind in ('context', 'library'):
             self.context_busy = False
+            self.library_error = '' if ok else str(payload)
             if not ok and kind == 'context' and not self.library and str(payload).startswith(
                     (runtime_config.NO_WORKSPACE, runtime_config.NO_LIBRARIES.split('{')[0])):
                 # started outside a workspace, or in one without a design library: nothing is wrong, one has to be chosen
+                self.library_error = ''
                 self._ensure_models()
                 self.connection.set('No library yet')
                 self.status.set('Choose a library to start.')
@@ -1656,6 +1913,7 @@ class TransformerApp:
                 errors = normalize_messages(payload.get('errors'))
                 warnings = normalize_messages(payload.get('warnings'))
                 geometry = payload.get('geometry')
+                TransformerApp._take_default_layers(self, payload)
                 self.preview_ok = payload.get('ok') is True and not errors
                 self.preview_revision = revision
                 if geometry and geometry.get('polygons') and self._bounds_valid(geometry.get('bounds')):
@@ -1672,6 +1930,7 @@ class TransformerApp:
                     self.preview_ok = False
                     errors.append(dict(part='system', message='The generator returned no displayable geometry.', fields=[]))
                 self.preview_errors = errors
+                self._refresh_extent_lines()
                 self._install_leg_info(payload)
                 self.preview_state.set('Validated applied design' if self.preview_ok else 'Applied validation failed')
                 self.render_messages(errors, warnings)
@@ -1738,7 +1997,7 @@ class TransformerApp:
     def startup_library(self):
         """First load: ``TFGEN_LIBRARY`` (with TFGEN_CDS_LIB / TFGEN_WORKSPACE) binds that library without a dialog;
         an unknown name or unreadable mapping is reported and the library dialog opens.  A Virtuoso menu launch
-        (source context) and a plain start keep the automatic context load."""
+        (source context) loads the library of that layout, a plain start goes to ``offer_libraries``."""
         if not self.source_context and os.environ.get(workspace_library.ENV_LIBRARY, '').strip():
             try:
                 found = workspace_library.environment_binding(
@@ -1754,6 +2013,45 @@ class TransformerApp:
             self.bind_workspace_library(found['library'], found['workspace'], found['cds_lib'])
             return
         self.load_context()
+
+    def offer_libraries(self):
+        """Plain start: list the libraries of the workspace cds.lib from its text and load one of them (the last used or
+        the only writable one), else ask.  Only the chosen library is opened in Virtuoso, so the others may be many,
+        missing, locked or of other PDKs."""
+        self._ensure_models()
+        named = os.environ.get('TFGEN_CDS_LIB', '').strip()
+        folder = (runtime_config._workspace(os.environ.get('TFGEN_WORKSPACE')) or
+                  runtime_config._workspace(os.environ.get('TFGEN_LAUNCH_CWD') or os.getcwd()) or
+                  runtime_config._workspace(ROOT.parent))
+        if named:
+            mapping = runtime_config.resolve_mapping(folder or os.getcwd(), named)
+            folder = folder or mapping.parent
+        elif not folder:
+            running = [path for path, source in site_detect.workspaces() if source == 'open in Virtuoso']
+            folder = Path(running[0]).parent if running else None
+        if not folder:
+            # started outside a workspace: nothing is wrong, one has to be chosen
+            self.connection.set('No library yet')
+            self.status.set('Choose a library to start.')
+            self.runtime_info.set(runtime_config.NO_WORKSPACE + ' Choose Load library, or start Flux in the workspace folder.')
+            self.schedule_redraw()
+            return
+        if not named:
+            mapping = folder / 'cds.lib'
+        self.connection.set('Select a workspace library')
+        self.status.set('Choose the library the layouts are written to.')
+        try:
+            choices, _warnings = workspace_library.library_choices(mapping)
+        except (OSError, ValueError):
+            self.custom_library(preselect=str(mapping))      # the dialog says what is wrong with the file
+            return
+        self.offered_libraries = (str(folder), str(mapping))
+        self.library_combo.configure(values=[row['name'] for row in choices if row['readable']], state='readonly')
+        name = workspace_library.start_library(mapping, choices, site_detect.recent())
+        if name:
+            self.bind_workspace_library(name, *self.offered_libraries)
+        else:
+            self.custom_library(preselect=str(mapping))
 
     def bind_workspace_library(self, name, workspace, cds_lib):
         """Load one existing library of a workspace and lock the session to it (``backend.register_library``)."""
@@ -1811,13 +2109,13 @@ class TransformerApp:
         if self.bound_library and self.bound_request:
             self.bind_workspace_library(*self.bound_request)       # reload the bound library, not the whole mapping
             return
+        if not self.source_context:
+            self.offer_libraries()
+            return
         self.context_busy = True
         self.connection.set('Identifying libraries and PDKs...')
         self.status.set('Reading actual workspace, metals and native via rules. Typically about 20 seconds.')
-        if self.source_context:
-            self.submit('context', self.source_context)
-        else:
-            self.submit('context')
+        self.submit('context', self.source_context)
         self.update_controls()
 
     def _show_runtime(self, snapshot):
@@ -1874,6 +2172,8 @@ class TransformerApp:
         self.suspended = True
         try:
             self.vars['library'].set(name)
+            for metal in getattr(self, 'auto_metals', {}).values() if apply_defaults else ():
+                metal.auto.set(True)
             local = self.library.get('defaults', {})
             defaults = dict(self.context.get('defaults', {}))
             defaults.update(local.get('parameters', local))
@@ -1907,6 +2207,8 @@ class TransformerApp:
             self.suspended = was_suspended
         TransformerApp._update_library_button(self)
         self._show_library_warnings()
+        if getattr(self, 'passive_page', None) is not None:
+            self.passive_page.shown()
 
     def _emx_notice(self):
         """A warning line when EMX cannot run for the bound runtime (root design user, workspace not writable by the
@@ -1924,7 +2226,12 @@ class TransformerApp:
     def _library_changed(self, _event=None):
         name = self.vars['library'].get()
         entry = next((lib for lib in self.context['libraries'] if lib['name'] == name), None) if self.context else None
+        if entry is None and getattr(self, 'offered_libraries', None):
+            self.bind_workspace_library(name, *self.offered_libraries)      # listed from the cds.lib text, not read yet
+            return
         choices = (entry or {}).get('model_default_layers', {}).get(self.current_model) or (entry or {}).get('default_layers')
+        for metal in self.auto_metals.values():
+            metal.auto.set(True)                        # the metals become the new library's defaults
         self.configure_library(name, desired_layers=choices)
         self.invalidate()
 
@@ -2052,14 +2359,16 @@ class TransformerApp:
         state['choices'] = {item['name']: item for item in choices}
         state['combo'].configure(values=[item['name'] for item in choices])
         state['choice'].set('')
-        note = '{} libraries in {}.'.format(len(choices), mapping)
+        closed = sum(not item['readable'] for item in choices)
+        note = '{} libraries in {}{}.'.format(len(choices), mapping, ', {} of them missing or not readable'.format(closed) if closed else '')
         if warnings:
             note += ' {} line(s) skipped: {}'.format(len(warnings), warnings[0])
         state['detail'].set(note)
         state['load'].configure(state='disabled')
         wanted = os.environ.get(workspace_library.ENV_LIBRARY, '').strip()
         if wanted not in state['choices']:                 # else the library last used from this workspace
-            wanted = next((row['library'] for row in site_detect.recent() if row['cds_lib'] == str(mapping)), wanted)
+            wanted = next((row['library'] for row in site_detect.recent()
+                           if os.path.realpath(row['cds_lib']) == os.path.realpath(str(mapping))), wanted)
         if len(choices) == 1 or (wanted and wanted in state['choices']):
             state['choice'].set(wanted if wanted in state['choices'] else choices[0]['name'])
             self._dialog_library_selected()
@@ -2070,8 +2379,9 @@ class TransformerApp:
         item = (state.get('choices') or {}).get(state['choice'].get()) if state else None
         if not item:
             return
-        usable = item['exists'] and os.access(item['path'], os.R_OK | os.X_OK)
-        state['detail'].set('{}  ·  {}{}'.format(item['name'], item['path'], '' if usable else '  (folder missing or not readable by this user)'))
+        usable = item['readable']
+        state['detail'].set('{}  ·  {}{}'.format(item['name'], item['path'], '  (folder missing or not readable by this user)' if not usable else
+                                             '' if item['writable'] else '  (read only: no layout can be written here)'))
         state['load'].configure(state='normal' if usable else 'disabled')
 
     def _dialog_load(self):
@@ -2101,7 +2411,8 @@ class TransformerApp:
                     numeric = float(raw)
                     parameters[key] = int(numeric) if kind == 'int' and math.isfinite(numeric) and numeric.is_integer() else numeric
                 except ValueError:
-                    parameters[key] = None
+                    # no number: refused by local_errors (None would mean "blank" for an optional input)
+                    parameters[key] = raw if entry.get('optional') else None
         design = dict(model=self.current_model, library=self.vars['library'].get(), cell=self.vars['cell'].get().strip(),
                       structure=self._structure_value(saved=self.vars['structure'].get()),
                       parameters=parameters, layers={role: self.vars[role].get() for role in self.model_roles()
@@ -2128,7 +2439,7 @@ class TransformerApp:
         for key, entry in self.schema_for(model).items():
             if not shielding_parameter_active(key, design['parameters']):
                 continue
-            value = design['parameters'].get(key)
+            value = design['parameters'].get(key, None if entry.get('optional') else entry.get('default'))
             kind = entry.get('type', 'float')
             part = entry.get('part', 'parameters')
             if entry.get('optional') and value is None:
@@ -2208,7 +2519,7 @@ class TransformerApp:
         self.preview_busy = True
         self.preview_state.set('Checking')
         self.status.set(getattr(self, 'kept_status', '') or 'Checking the layout...')
-        self.preview_task = self.submit('preview', copy.deepcopy(self.applied_design))
+        self.preview_task = self.submit('preview', TransformerApp._start_metals(self, self.applied_design))
         self.update_controls()
 
     def generate(self):
@@ -2270,6 +2581,12 @@ class TransformerApp:
                     key in SHARED_KEYS and not shielding_parameter_active(key, draft)):
                 widget.configure(state='disabled')
         self.spine_checkbox.configure(state='disabled' if frozen or not pgs else 'normal')
+        self._refresh_extent_lines()
+        for key, line in getattr(self, 'extent_lines', {}).items():
+            line['box'].configure(state='disabled' if frozen or not shielding_parameter_active(key, draft) else 'normal')
+        boxes = [metal.box for metal in getattr(self, 'auto_metals', {}).values() if metal.box is not None]
+        for box in boxes:
+            box.configure(state='disabled' if frozen or not self.library else 'normal')
         self.ground_checkbox.configure(state='disabled' if frozen or not (pgs and ring) else 'normal')
         self.field_widgets['pgs_spine_width'].configure(state='disabled' if frozen or not pgs or self.spine_follow.get() else 'normal')
         self.field_widgets['ground_route_width'].configure(state='disabled' if frozen or not linked else 'normal')
@@ -2285,7 +2602,8 @@ class TransformerApp:
             for button in ([self.apply_button, self.import_button, self.context_button, self.custom_button,
                             self.spine_checkbox, self.ground_checkbox] + list(self.structure_buttons) +
                            list(self.pgs_shape_buttons) + list(self.ring_shape_buttons) +
-                           [getattr(self, name) for name in ('pgs_checkbox', 'ring_checkbox') if getattr(self, name, None) is not None]):
+                           [getattr(self, name) for name in ('pgs_checkbox', 'ring_checkbox') if getattr(self, name, None) is not None] + boxes +
+                           [line['box'] for line in getattr(self, 'extent_lines', {}).values()]):
                 button.configure(state='disabled')
             self._update_leg_buttons()
         leg_button = getattr(self, 'leg_button', None)
@@ -2574,6 +2892,7 @@ class TransformerApp:
             self.schedule_redraw()
             self._refresh_leg_panel()
             return False
+        settle_contact(pin, drag['distance'], drag['original']['ratio'] * self._leg(leg_id)['length'])
         self._select_pin_object(leg_id, pin)
         self._commit_leg_layout('Pin {} moved to {:.3f} μm from the free end of {}.'.format(pin['name'], drag['distance'], leg_id))
         return True
@@ -2632,7 +2951,13 @@ class TransformerApp:
     def _empty_canvas_text(self):
         """(headline, detail, button text or '', command) of the empty preview."""
         if self.context_busy:
+            held = self._library_queue()
+            if held:
+                return 'Waiting to read the library', held, '', None
             return 'Reading the library…', 'Metals and via rules come from its technology.  About 20 seconds.', '', None
+        if self.library_error and not (self.library or {}).get('available'):
+            return ('The library was not read: no turn from the lock or queue' if self.library_error.startswith('The command wrapper') else
+                    'The library could not be read'), self.library_error, 'Try again', self.retry_library
         if not (self.library or {}).get('available'):
             return 'Choose a library to start', 'Flux reads the metals and via rules from the library’s technology.', 'Load library…', self.custom_library
         if self.preview_busy or self.live_on() and not getattr(self, 'draft_invalid', False):
@@ -2641,15 +2966,33 @@ class TransformerApp:
             return 'Some inputs need attention', 'They are marked in the form and listed below.', '', None
         return 'No layout yet', 'Press Apply to draw the parameters.', '', None
 
+    def _library_queue(self):
+        """What the library read waits for, with the time so far ('' when it runs)."""
+        import command_hook
+        words, since = command_hook.WAITING.get('virtuoso', ('', 0))
+        return 'Another job may hold Virtuoso.  Waiting for %s for %d s.' % (words, time.monotonic() - since) if words else ''
+
+    def retry_library(self):
+        """The read that failed, once more."""
+        if not self.context_busy and self.library_request:
+            kind, args = self.library_request
+            self.context_busy = True
+            self.status.set('Reading the library again...')
+            self.submit(kind, *args)
+            self.update_controls()
+            self.schedule_redraw()
+
     def _draw_empty(self, canvas, width, height):
         headline, detail, action, command = self._empty_canvas_text()
         canvas.create_text(width / 2, height / 2 - 16, text=headline, fill=COLORS['text'], font=(self.canvas_font[0], 14, 'bold'))
-        canvas.create_text(width / 2, height / 2 + 12, text=detail, fill=COLORS['muted'], font=(self.canvas_font[0], 10))
+        canvas.create_text(width / 2, height / 2 + 12, text=detail, fill=COLORS['muted'], font=(self.canvas_font[0], 10), width=max(200, width - 80), justify='center', anchor='n' if len(detail) > 120 else 'center')
         if action:
             if getattr(self, 'empty_button', None) is None:
                 self.empty_button = ttk.Button(canvas, text=action, command=command)
-            canvas.create_window(width / 2, height / 2 + 50, window=self.empty_button)
-            self._draw_start_links(canvas, width / 2, height / 2 + 90)
+            self.empty_button.configure(text=action, command=command)
+            drop = 40 if len(detail) > 120 else 0
+            canvas.create_window(width / 2, height / 2 + 50 + drop, window=self.empty_button)
+            self._draw_start_links(canvas, width / 2, height / 2 + 90 + drop)
 
     def _draw_start_links(self, canvas, x, y):
         """Below the start button: the libraries used before, and the example that needs no Cadence."""
@@ -2785,19 +3128,21 @@ class TransformerApp:
         panel.rowconfigure(2, weight=1)
         ttk.Label(panel, text='Leg pins', style='H2.TLabel').grid(row=0, column=0, sticky='w')
         ttk.Label(panel, text='Click a lead to mark where a new pin goes; drag a pin along its lead; double-click to rename; '
-                  'Delete removes it.  Distances count from the free end.',
+                  'Delete removes it.  Distances count from the free end, in µm.',
                   style='Muted.TLabel', wraplength=320, justify='left').grid(row=1, column=0, sticky='ew', pady=(3, 6))
         holder = ttk.Frame(panel)
         holder.grid(row=2, column=0, sticky='nsew')
         holder.columnconfigure(0, weight=1)
         holder.rowconfigure(0, weight=1)
-        tree = ttk.Treeview(holder, columns=('distance', 'length'), show='tree headings', height=8, selectmode='browse')
+        tree = ttk.Treeview(holder, columns=('distance', 'length', 'port'), show='tree headings', height=8, selectmode='browse')
         tree.heading('#0', text='Leg / pin')
-        tree.heading('distance', text='From end (µm)')
-        tree.heading('length', text='Length (µm)')
-        tree.column('#0', width=132, minwidth=100)
-        tree.column('distance', width=82, minwidth=70, anchor='e')
-        tree.column('length', width=72, minwidth=60, anchor='e')
+        tree.heading('distance', text='From end')
+        tree.heading('length', text='Length')
+        tree.heading('port', text='EMX port')
+        tree.column('#0', width=118, minwidth=90)
+        tree.column('distance', width=66, minwidth=60, anchor='e')
+        tree.column('length', width=56, minwidth=50, anchor='e')
+        tree.column('port', width=72, minwidth=64)
         tree.tag_configure('leg', foreground=COLORS['gold'])
         tree.tag_configure('missing', foreground=COLORS['red'])
         tree.tag_configure('problem', foreground=COLORS['red'])
@@ -2830,6 +3175,13 @@ class TransformerApp:
         self.leg_rename_button.grid(row=0, column=4, padx=(6, 0), pady=(0, 5), sticky='ew')
         self.leg_move_button = ttk.Button(editor, text='Set', command=self._geometry_from_entries, width=7)
         self.leg_move_button.grid(row=1, column=4, padx=(6, 0), pady=(0, 5), sticky='ew')
+        ttk.Label(editor, text='EMX port', style='Muted.TLabel').grid(row=2, column=0, sticky='w', padx=(0, 5), pady=(0, 5))
+        self.leg_port_var = tk.StringVar(value='')
+        self.leg_port_box = ttk.Combobox(editor, textvariable=self.leg_port_var, values=PORT_CHOICES, state='disabled', width=12)
+        self.leg_port_box.grid(row=2, column=1, columnspan=3, sticky='ew', pady=(0, 5))
+        self.leg_port_box.bind('<<ComboboxSelected>>', lambda _e: self.set_leg_pin_port(self.leg_port_var.get()))
+        ui_kit.Tooltip(self.leg_port_box, 'Where the current enters.  A pin inside the leg is fed from below; at the free end, '
+                       'choose the leg end or from below.')
         actions = ttk.Frame(panel)
         actions.grid(row=4, column=0, sticky='ew', pady=(3, 0))
         for column in range(2):
@@ -2842,8 +3194,12 @@ class TransformerApp:
         self.leg_restore_leg_button.grid(row=1, column=0, sticky='ew', padx=(0, 4), pady=(6, 0))
         self.leg_restore_all_button = ttk.Button(actions, text='Default for all', command=self.restore_all_leg_defaults)
         self.leg_restore_all_button.grid(row=1, column=1, sticky='ew', padx=(4, 0), pady=(6, 0))
-        ttk.Label(panel, textvariable=self.leg_info, style='Muted.TLabel', wraplength=320,
-                  justify='left', foreground=COLORS['gold']).grid(row=5, column=0, sticky='ew', pady=(7, 0))
+        # room for the longest hint (five lines), kept when it is shorter: the buttons above must not move between clicks
+        hint = ttk.Frame(panel, height=5 * tkfont.Font(font=ttk.Style().lookup('Muted.TLabel', 'font') or 'TkDefaultFont').metrics('linespace') + 4)
+        hint.grid(row=5, column=0, sticky='ew', pady=(7, 0))
+        hint.pack_propagate(False)
+        ttk.Label(hint, textvariable=self.leg_info, style='Muted.TLabel', wraplength=320,
+                  justify='left', foreground=COLORS['gold']).pack(anchor='nw', fill='x')
         self.leg_exit_button = ttk.Button(panel, text='Done', style='Primary.TButton', command=self.exit_leg_mode)
         self.leg_exit_button.grid(row=6, column=0, sticky='ew', pady=(8, 0))
         return panel
@@ -3209,6 +3565,7 @@ class TransformerApp:
         if problems:
             messagebox.showerror('Cannot add pin', problems[0] + '\nClick a free straight part of the leg and try again.', parent=self.root)
             return False
+        settle_contact(pin, start)
         pins.append(pin)
         self._select_pin_object(leg_id, pin)
         self._commit_leg_layout('Added {} on leg {} at {:.3f} μm from the free end.'.format(pin['name'], leg_id, start))
@@ -3297,7 +3654,9 @@ class TransformerApp:
             messagebox.showerror('Pin position not applied', problem, parent=self.root)
             self.status.set(problem)
             return False
+        before = pin['ratio'] * total
         pin.update(ratio=candidate['ratio'], length=length)
+        settle_contact(pin, distance, before)
         self._select_pin_object(leg_id, pin)
         self._commit_leg_layout('Pin {} now starts {:.3f} μm from the free end of {} ({:.3f} μm long, ratio {:.4f}).'.format(
             pin['name'], distance, leg_id, length, pin['ratio']))
@@ -3476,7 +3835,8 @@ class TransformerApp:
                     tags = ('missing',)
                 tree.insert('', 'end', iid='leg:' + leg_id, text=text, open=True, tags=tags,
                             values=('L {:.2f}'.format(leg['length']) if leg else '',
-                                    '{} pin{}'.format(len(pins), '' if len(pins) == 1 else 's')))
+                                    '{} pin{}'.format(len(pins), '' if len(pins) == 1 else 's'), ''))
+                shown = self._port_kinds(leg_id)
                 for index, pin in enumerate(pins):
                     port, problem = self._place(leg, pin) if leg else (None, True)
                     distance = port['leg_distance'] if port else pin['ratio'] * (leg or {}).get('length', 0)
@@ -3484,7 +3844,11 @@ class TransformerApp:
                     tag = 'problem' if problem else 'shared' if shared else 'pin'
                     tree.insert('leg:' + leg_id, 'end', iid='pin:{}:{}'.format(leg_id, index),
                                 text=pin['name'] + (' (shared)' if shared else ''), tags=(tag,),
-                                values=('{:.3f}'.format(distance), '{:.3f}'.format(pin['length'])))
+                                values=('{:.3f}'.format(distance), '{:.3f}'.format(pin['length']), shown.get(index, '')))
+            font = tkfont.Font(root=tree, font=ttk.Style(tree).lookup('Treeview', 'font') or 'TkDefaultFont')
+            longest = max([font.measure(pin['name'] + (' (shared)' if names.count(pin['name']) > 1 else ''))
+                           for pins in self.leg_layout.values() for pin in pins] or [0])
+            tree.column('#0', width=max(118, min(240, longest + 48)))              # the names are read, not cut
             target = ('pin:{}:{}'.format(*self.leg_pin_selected) if self.leg_pin_selected else
                       'leg:' + self.leg_selected if self.leg_selected else None)
             if target and tree.exists(target):
@@ -3503,7 +3867,7 @@ class TransformerApp:
     def _fill_leg_editor(self):
         leg_id, _index, pin = self._selected_pin()
         if pin is None:
-            for variable in (self.leg_name_var, self.leg_distance_var, self.leg_length_var):
+            for variable in (self.leg_name_var, self.leg_distance_var, self.leg_length_var, self.leg_port_var):
                 variable.set('')
             return
         leg = self._leg(leg_id)
@@ -3512,6 +3876,37 @@ class TransformerApp:
         self.leg_name_var.set(pin['name'])
         self.leg_distance_var.set('{:.4g}'.format(round(distance, 6)))
         self.leg_length_var.set('{:.4g}'.format(round(pin['length'], 6)))
+        self.leg_port_var.set(self._port_kinds(leg_id).get(_index, ''))
+
+    def _port_kinds(self, leg_id):
+        """{pin index: the EMX port it gets}, with the rule the layout applies (leg_pins.settle_contacts)."""
+        rows = []
+        for leg, pins in self.leg_layout.items():
+            line = self._leg(leg)
+            for index, pin in enumerate(pins):
+                port = self._place(line, pin)[0] if line else None
+                if port:
+                    rows.append((leg, index, port))
+        leg_pins.settle_contacts([port for _leg, _i, port in rows])
+        return {index: PORT_KINDS['bottom'] if port.get('contact') == 'bottom' else
+                PORT_KINDS[None] if port['leg_distance'] <= 1e-9 else 'Leg side' for leg, index, port in rows if leg == leg_id}
+
+    def set_leg_pin_port(self, kind):
+        """Leg end or from below, for the selected pin at the free end of its leg."""
+        leg_id, _index, pin = self._selected_pin()
+        if pin is None or not self._leg_edit_ready():
+            return False
+        port = self._place(self._leg(leg_id), pin)[0] if self._leg(leg_id) else None
+        if not port or port['leg_distance'] > 1e-9 or kind not in PORT_CHOICES:
+            self._fill_leg_editor()
+            return False
+        if kind == PORT_KINDS['bottom']:
+            pin['contact'] = 'bottom'
+        else:
+            pin.pop('contact', None)
+        self._select_pin_object(leg_id, pin)
+        self._commit_leg_layout('Pin {}: EMX port {}.'.format(pin['name'], kind.lower()))
+        return True
 
     def _update_leg_buttons(self):
         if not hasattr(self, 'leg_add_button'):
@@ -3526,6 +3921,10 @@ class TransformerApp:
             button.configure(state='normal' if enabled and not busy else 'disabled')
         for entry in self.leg_entries:
             entry.configure(state='normal' if pin and not busy else 'disabled')
+        if hasattr(self, 'leg_port_box'):
+            leg_id, _index, chosen = self._selected_pin()
+            port = self._place(self._leg(leg_id), chosen)[0] if chosen is not None and self._leg(leg_id) else None
+            self.leg_port_box.configure(state='readonly' if port and port['leg_distance'] <= 1e-9 and not busy else 'disabled')
 
     def _leg_tree_selected(self, _event=None):
         if self.leg_tree_syncing:
@@ -3702,9 +4101,9 @@ class TransformerApp:
         design = copy.deepcopy(design)
         migrated = model in LEGACY_MODELS
         if migrated:
-            missing_pack = pack_required(model)
-            if missing_pack is not None:
-                raise missing_pack
+            required = pack_required(model)
+            if required is not None:
+                raise required
             # A former model id: the structure that draws it now migrates it (its pack's migrate_design).
             # Completeness is checked against the former schema first.
             for name in ('pgs_enabled', 'ring_enabled'):
@@ -3714,7 +4113,7 @@ class TransformerApp:
                 required = list(legacy_required(design['parameters']))
             else:
                 import geometry
-                required = [field['name'] for field in geometry.PARAMETER_SCHEMA if not field.get('optional')]
+                required = [field['name'] for field in geometry.PARAMETER_SCHEMA if not field.get('optional') or field.get('auto')]
             required = [name for name in required if shielding_parameter_active(name, design['parameters'])]
             missing = [name for name in required if name not in design['parameters']]
             if missing:
@@ -3726,10 +4125,10 @@ class TransformerApp:
             notice = structure_rules.hook(model, 'migration_notice')
             self.import_notice = notice(design) if notice else ''
         if model not in self.models:
-            raise ValueError('The design model %r is not available. Load the structure pack that provides it '
-                             '(FLUX_PACKS or the packs/ folder) and restart Flux.' % model)
+            raise ValueError('Structure %s is not available. %s' % (model, missing_pack(model)))
         for name in ('pgs_enabled', 'ring_enabled'):
             design['parameters'].setdefault(name, True)
+        fill_former_extents(design['parameters'])
         defaults = self.models[model].get('defaults', {})
         for name, entry in self.schema_for(model).items():
             if name in SHARED_KEYS or not (entry.get('import_default') or name in TAP_SWITCHES + ('rule_policy',)):
@@ -3770,7 +4169,7 @@ class TransformerApp:
             source = migrate_design(copy.deepcopy(source), strict=True)
             model = source['model']
         if model not in self.models:
-            raise ValueError('The design model is not available in this generator: ' + model)
+            raise ValueError('Structure %s is not available. %s' % (model, missing_pack(model)))
         parameters = source.get('parameters')
         layers = source.get('layers', {})
         if not isinstance(parameters, dict) or not isinstance(layers, dict):
@@ -3826,10 +4225,10 @@ class TransformerApp:
         design, handoff = ds_handoff.unwrap(source)
         model = design['model']
         if model not in self.models:
-            raise ValueError('The design model is not available in this generator: ' + model)
+            raise ValueError('Structure %s is not available. %s' % (model, missing_pack(model)))
         schema = self.schema_for(model)
         roles = set(self.model_roles(model))
-        self.handoff_sizes_from = None
+        self.handoff_sizes_from = self.handoff_ring = None
         if ds_handoff.geometry_free(design, handoff, schema):
             # DS sends no geometry: the sizes are the user's own draft of this structure, else its defaults
             own = None
@@ -3874,6 +4273,7 @@ class TransformerApp:
         what the draft did not take as given (dropped / coerced / filled) and the digest of the loaded design."""
         if self.generating:
             raise ValueError('Wait for generation to finish before loading a design.')
+        import backend
         import ds_handoff
         handoff = None
         if ds_handoff.is_handoff(source):
@@ -3882,12 +4282,22 @@ class TransformerApp:
             original = source.get('design', source) if isinstance(source, dict) else {}
             original = original if isinstance(original, dict) else {}
         design = self.validate_imported(source)
+        if handoff is not None and self.handoff_sizes_from:
+            design['parameters'], self.handoff_ring = backend.fit_linked_ring(self.library, design['parameters'], design['layers'])
         was_suspended = self.suspended
         self.suspended = True
         try:
             self.switch_model(design['model'], mark_dirty=False)
             self.configure_library(design['library'], desired_layers=design['layers'])
-            for key, value in design['parameters'].items():
+            for role, metal in getattr(self, 'auto_metals', {}).items():
+                # a metal the file names stays as it is; else the check starts from the library default
+                metal.set_auto(role not in ((source.get('design', source) or {}).get('layers') or {}))
+                if metal.active() and self.library:
+                    metal.start = backend.model_layer_defaults(self.library, design['model'], design['parameters']).get(role) or ''
+            # a normalized design leaves out some fields at their default: they do not keep the former draft's value
+            absent = {key: None if entry.get('optional') else entry.get('default') for key, entry in self.schema_for().items()
+                      if key not in design['parameters'] and key not in SHARED_KEYS and key in self.vars}
+            for key, value in list(absent.items()) + list(design['parameters'].items()):
                 if key in self.schema_for():
                     self.vars[key].set('' if value is None else value)
             self.spine_follow.set(design['parameters'].get('pgs_spine_width') is None)
@@ -3923,6 +4333,8 @@ class TransformerApp:
                                                     realized_design_sha256=handoff.get('realized_design_sha256'))
             if getattr(self, 'handoff_sizes_from', None):
                 self.import_report['sizes_from'] = self.handoff_sizes_from
+                if self.handoff_ring:
+                    self.import_report['ring_width'] = self.handoff_ring       # widened for the PGS-to-ring link
         self._workspace_lock_warnings(original, applied, model, handoff is not None)
         return self.import_report
 
@@ -3954,6 +4366,7 @@ class TransformerApp:
         if self.local_errors(design):
             self.status.set('Correct invalid draft parameters before exporting.')
             return
+        design = self._with_named_metals(design)
         filename = filedialog.asksaveasfilename(parent=self.root, title='Export RF layout parameters', initialdir=str(ROOT),
                                               initialfile=design['cell'] + '.json', defaultextension='.json',
                                               filetypes=[('JSON design files', '*.json')])
@@ -3965,7 +4378,8 @@ class TransformerApp:
                 backup = destination.with_name(destination.name + '.bak-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
                 backup.write_bytes(destination.read_bytes())
             from backend import public_source_context
-            destination.write_text(json.dumps({'schema': 'tfgen.design.v2', 'design': design, 'source_context': public_source_context(self.source_context)}, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+            from flux_export import design_file
+            destination.write_bytes(design_file(design, public_source_context(self.source_context)))
             self.status.set('Design file saved: ' + filename)
         except Exception as exc:
             self.status.set('Export failed: ' + str(exc))
@@ -4082,6 +4496,7 @@ class TransformerApp:
             self.render_messages(errors)
             self.status.set('Correct invalid parameters before saving the preset.')
             return
+        design = self._with_named_metals(design)
         self.preset_busy = True
         self.submit('save_preset', name, design)
         self.update_controls()
@@ -4107,6 +4522,13 @@ class TransformerApp:
                 self.status.set('Closing: waiting for this campaign and any native write to finish.')
                 emx_page.request_close(self.close)
             return
+        passive_page = getattr(self, 'passive_page', None)
+        if passive_page is not None and passive_page.is_running:
+            if self.close_pending or messagebox.askyesno('Passive_TOP run in progress', 'Stop this run and close? Finished files are kept.', parent=self.root):
+                self.close_pending = True
+                self.status.set('Closing: waiting for the Passive_TOP run to stop.')
+                passive_page.request_close(self.close)
+            return
         if self.generating or self.context_busy:
             title = 'Generation in progress' if self.generating else 'Technology read in progress'
             prompt = 'Layout writing is still in progress. Close after this write and verification finish?' if self.generating else 'Technology reading is still in progress. Close after this read finishes?'
@@ -4123,6 +4545,9 @@ class TransformerApp:
                 self.close()
                 return
             emx_page.destroy()
+        passive_page = getattr(self, 'passive_page', None)
+        if passive_page is not None:
+            passive_page.destroy()
         self._cancel_3d_callbacks()
         self.cancel_pending_callbacks()
         self.closed = True
@@ -4159,14 +4584,17 @@ def restore_font_environment(environ=os.environ):
             environ[key] = value
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description='Flux Studio v2.4.0 native RF layout generator')
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description='Flux Studio: RF passive layouts and EM simulation')
     parser.add_argument('--context', metavar='JSON', help='Bind the source library and cell from a Virtuoso layout context file.')
     parser.add_argument('--design', metavar='FILE', help='Load a design file (tfgen.design.v1/v2, minimal JSON or a DS '
                         'hand-off ds.flux_handoff.v1) into the draft, as Load JSON does; applied once a library is bound.')
     parser.add_argument('--technology', metavar='FILE', help='Work without Cadence: take the metals and rules from a '
                         'technology file (flux.technology.v1, docs/TECHNOLOGY.md); "example" is the bundled one.')
     parser.add_argument('--example', action='store_true', help='The same as --technology example (no EDA tools needed).')
+    parser.add_argument('--interface', metavar='FILE', help='Open an interface file (vco.interface.v1) on the Passive_TOP page.')
+    parser.add_argument('--profile', metavar='FILE', help='Open a run profile (flux.flow.profile.v1) on the Passive_TOP page: interface, '
+                        'library or technology, EMX settings and results folder.  Nothing starts by itself.')
     parser.add_argument('--command-wrapper', metavar='CMD', help='Prefix for external native commands (EMX, strmout, EM solver, '
                         'job submission, Virtuoso, Spectre): shell string or JSON array, placeholder {resource}, prefix used verbatim; also VCO_COMMAND_WRAPPER.')
     args = parser.parse_args(argv)
@@ -4179,11 +4607,14 @@ def main(argv=None):
             context = read_launch_context(args.context)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+    flux_version.producer()         # the version this window runs, before its folder can change
     root = tk.Tk()
     restore_font_environment()
     application = TransformerApp(root, launch_context=context, technology=args.technology or ('example' if args.example else None))
     if args.design:
         root.after(0, application.load_design_file, args.design, True)      # at_start: a hand-off is applied
+    if args.profile or args.interface:
+        root.after(0, application.open_passive_top, args.interface, args.profile)
     root.mainloop()
 
 

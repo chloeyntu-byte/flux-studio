@@ -160,13 +160,26 @@ class CampaignMetadataTests(unittest.TestCase):
         self.assertEqual(by_width[8.0]['status'], 'failed')
         self.assertEqual(by_width[8.0]['failure'], dict(stage='solver', code='timeout'))
         candidate = json.loads((self.dir / (ok['id'] + '-candidate.json')).read_text())
+        self.assertEqual(candidate.pop('schema'), 'flux.emx.candidate.v1')
+        self.assertEqual(candidate, ok)
         self.assertEqual(candidate['options'], ok['options'])
         self.assertEqual(candidate['network']['snp_port_order'], ['L1', 'L2', 'CTAP'])
         self.assertIn('options', (self.dir / 'index.csv').read_text().splitlines()[0])
 
+    def test_campaign_names_the_flux_that_ran_it(self):
+        import flux_version
+        meta = json.loads((self.dir / 'campaign.json').read_text())
+        self.assertEqual(sorted(meta['producer']), ['commit', 'dirty', 'tool', 'version'])
+        self.assertEqual(meta['producer'], flux_version.producer())
+        # a folder updated under a running process does not rename what that process runs
+        with patch.object(flux_version, 'identity', return_value=dict(commit='f' * 40, dirty=False, source='git')):
+            self.assertEqual(flux_version.producer(), meta['producer'])
+            with patch.object(flux_version, '_PRODUCER', None):
+                self.assertEqual(flux_version.producer(), dict(tool='flux', version='f' * 40, commit='f' * 40, dirty=False))
+
     def test_rows_record_the_coil_body_extent(self):
         by_width = {row['design']['parameters']['width']: row for row in self.index}
-        self.assertEqual(by_width[5.0]['geometry'], {'metrics': {'body_extent': 45.0}})
+        self.assertEqual(by_width[5.0]['geometry'], {'metrics': {'body_extent': 45.0, 'pgs_extent': 55.0, 'ring_extent': 75.0}})
         self.assertNotIn('geometry', by_width[7.0])          # rejected at preview: no geometry
         self.assertIn('geometry', (self.dir / 'index.csv').read_text().splitlines()[0])
 
@@ -181,7 +194,9 @@ class CampaignMetadataTests(unittest.TestCase):
             self.assertTrue((self.dir / 'results' / record['file']).is_file())
             self.assertEqual(record['id'], row['id'])
             self.assertEqual((record['model'], record['structure']), ('differential_inductor', 'layout'))
-            for name, value in row['design']['parameters'].items():
+            sizes = row['geometry']['metrics']                  # blank ones as the numbers drawn
+            drawn = dict(row['design']['parameters'], pgs_extent=sizes['pgs_extent'], ring_extent=sizes['ring_extent'])
+            for name, value in drawn.items():
                 self.assertEqual(record[name], value)
             self.assertEqual(record['ports'], ['L1', 'L2', 'CTAP'])
             self.assertEqual((record['technology'], record['library']), ('faba180', 'LIB'))

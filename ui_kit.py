@@ -1,4 +1,4 @@
-"""Flux widgets and styles on top of the shared RF-FIELDWORK theme (fieldwork_tk.py, vendored unchanged).
+"""Flux widgets and styles on top of the shared RF-FIELDWORK theme (uikit.fieldwork_tk, unchanged).
 
 One look for every window: ``apply_theme`` on the root, ``window`` for each dialog.  Everything inside a window sits on
 one panel colour, so labels and frames need no style names; the few areas on the window colour use the ``Bg.`` styles.
@@ -10,7 +10,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 import zlib
 
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 
 PRODUCT = 'flux'
 ACCENT = fw.accent(PRODUCT)
@@ -147,6 +147,10 @@ def apply_theme(root):
     style.map('Link.TButton', background=[('active', panel), ('disabled', panel)], foreground=[('disabled', fw.MUTED), ('active', fw.TEXT)], bordercolor=[('focus', fw.LINE)])
     style.configure('ModeActive.TButton', background=TINT, foreground=ACCENT, bordercolor=ACCENT)
     style.map('ModeActive.TButton', background=[('active', TINT)], foreground=[('active', fw.TEXT)])
+    # a bar button whose panel is open
+    style.configure('Open.TButton', width=0, background=TINT, foreground=ACCENT, bordercolor=ACCENT, lightcolor=TINT, darkcolor=TINT, padding=(8, 4))
+    style.map('Open.TButton', background=[('active', TINT)], foreground=[('active', fw.TEXT)], bordercolor=[('active', ACCENT)],
+              lightcolor=[('active', TINT)], darkcolor=[('active', TINT)])
     style.configure('TMenubutton', width=0, background=raised, foreground=fw.TEXT, bordercolor=fw.LINE, lightcolor=raised, darkcolor=raised,
                     arrowcolor=fw.DIM, padding=(10, 5), font=body)
     style.map('TMenubutton', background=[('disabled', panel), ('active', HOVER)], foreground=[('disabled', fw.MUTED)])
@@ -258,8 +262,33 @@ def show(top, parent, size=None):
     x = max(0, min(x, top.winfo_screenwidth() - width))
     y = max(0, min(y, top.winfo_screenheight() - height - 40))
     top.geometry('%dx%d+%d+%d' % (width, height, x, y))
+    if not size:
+        _grow_with_content(top)
     top.deiconify()
     top.lift()
+
+
+def _grow_with_content(top):
+    """Make the shown window taller when its content needs it later (a longer note, more rows): the buttons at the
+    bottom stay in sight.  A size the user drags is kept until the content changes."""
+    state = dict(needs=top.winfo_reqheight(), job=None)
+
+    def check():
+        state['job'] = None
+        needs = top.winfo_reqheight()
+        if needs == state['needs']:
+            return
+        state['needs'] = needs
+        height = min(needs, top.winfo_screenheight() - 80)
+        if height > top.winfo_height():
+            top.geometry('%dx%d' % (top.winfo_width(), height))              # the place stays: title bars would shift it
+            if top.winfo_rooty() + height > top.winfo_screenheight() - 40:
+                top.geometry('+%d+%d' % (top.winfo_x(), max(0, top.winfo_screenheight() - height - 40)))
+
+    def changed(_event):                             # also sent for every widget inside
+        if state['job'] is None:
+            state['job'] = top.after_idle(check)
+    top.bind('<Configure>', changed, add='+')
 
 
 # --- widgets -------------------------------------------------------------------------------------------------------------

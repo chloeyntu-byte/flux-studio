@@ -2,7 +2,7 @@
 
 # Flux Studio
 
-在同一桌面工作区完成参数化射频电感/变压器版图、EMX 扫参与等效电路拟合。结构可插拔：内置差分电感，其他结构以**结构包**加载。
+在同一桌面工作区完成参数化射频电感版图、EMX 扫参与等效电路拟合。结构可插拔：内置差分电感，其他结构以**结构包**加载。
 
 ![Flux Studio：内置差分电感，带中心抽头、PGS 和地环](docs/screenshots/flux-example.png)
 
@@ -15,22 +15,16 @@
 - 用 **Leg Pin 管理器**在引出线（leg）上放置自定义 pin，并为每个 EMX 目标或约束指定在哪两个 pin 之间计算。
 - 在 2D 编辑器旁边用 **3D** 查看已应用的版图（可选，依赖 [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)）。
 - 自动识别环境：工作区 `cds.lib`、设计库附着的工艺、Virtuoso/Spectre/EMX 安装位置、许可文件和 EMX 工艺文件。没有 Cadence 时，用[工艺文件](docs/TECHNOLOGY.md)提供金属和规则，离线生成几何。
-- 在同一个 **EM simulation** 页做单次仿真、扫参或多目标优化；可用 EMX 或自己的命令行求解器，在本机或经由自己的调度系统运行；查看结果表、热图、曲面和保留的 SNP 文件。
+- 在同一个 **EM simulation** 页做单次仿真、扫参或多目标优化；用 EMX 在本机或经由自己的调度系统运行；查看结果表、热图、曲面和保留的 SNP 文件。以前的运行保留在页面的 **History** 里。
+- 在 **Passive_TOP** 页把多个磁性器件放进一个单元：打开接口文件，换入 EM 结果里的线圈，检查、画版图，并做一次整体多端口 EMX。
 - 不开界面也能用：`flux_api` / `flux_cli.py` 提供结构目录、检查、生成、引脚间距范围、离线草图和外部界面用的表单规则；Passive_TOP 把多个磁性器件装配进一个单元并做一次多端口 EMX；真实金属连通性检查（`magconn`）和 N 端口结果的无源性/因果性检查（`nport_checks`）。
 - 接收其他工具的设计：`app.py --design FILE` 载入设计文件或 `ds.flux_handoff.v1` 交接包；`flux_api.design_digest` 让双方对同一几何算出同一摘要，每个 EMX 候选都记录交接信息和实际生成设计的摘要。迁移到其他机器或以 root 运行，见 [docs/PORTABILITY.md](docs/PORTABILITY.md)。
+- 用保存的工艺快照，不开 Virtuoso 批量做可行性检查（`flux_feasibility.py`）；每个 EMX 任务保留资源观测记录。
 - 从选中结果打开内置 **SNPFit Studio**，也可单独启动，用明确的 RLC(K) 电路拟合 Touchstone 数据，导出数值结果与 SPICE 模型。
 
 ## 内置结构与结构包
 
-开源版只内置**一种**结构：对称**差分电感**（可选中心抽头）。Flux 用过的其他电感/变压器结构，即单端**八边形电感**、**共面变压器**（含原隐式 1:1 直连与交叉引线）、**叠层变压器**，每一种都是**独立的结构包**，不随本仓库提供。如需使用，请通过 [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues) 联系维护者。也可以自己编写结构包，见下文[结构包](#结构包)。
-
-![结构一览：内置差分电感与五种结构包版图](docs/screenshots/flux-structures.png)
-
-*左上为内置差分电感。其余均为**结构包**（不随仓库提供）：共面 1:1 直连/交叉引线与共面变压器（共面变压器包）、带抽头八边形电感（八边形电感包）、叠层变压器（叠层变压器包）。*
-
-![同一组结构的 3D 预览](docs/screenshots/flux-structures-3d.png)
-
-*同样六种版图的 3D Studio 视图。除左上角外均为**结构包**（不随仓库提供）。*
+Flux 只内置**一种**结构：对称**差分电感**，可选中心抽头、图形化接地屏蔽和地环。其他结构以**结构包**提供，本仓库不包含。可以自己编写结构包（见下文[结构包](#结构包)），也可以通过 [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues) 联系维护者。
 
 ## 功能导览
 
@@ -119,39 +113,29 @@ python3 -B app.py --example
 
 ### 扫参与热图
 
-扫参会用 EMX 求解所选参数取值的每一种组合。热图把两个扫描参数放在横纵轴上，每个格子的颜色表示某个频点下的一个指标（下图是 1 GHz 的 Qp），趋势和可用区域一眼就能看出来。点击格子会在结果表中选中对应的候选。
+扫参会用 EMX 求解所选参数取值的每一种组合。热图把两个扫描参数放在横纵轴上，每个格子的颜色表示某个频点下的一个指标（下图是 1 GHz 的 Q），趋势和可用区域一眼就能看出来。点击格子会在结果表中选中对应的候选。
 
-![扫参结果：合成理想电路回放的 Qp 热图](docs/screenshots/flux-results.png)
+![扫参结果：合成理想电路回放的 Q 热图](docs/screenshots/flux-results.png)
 
-*九个理想耦合电感 SNP 的合成回放（见快速开始），不是 EM 预测。*
+*九个理想电感 SNP 的合成回放（见快速开始），不是 EM 预测。*
 
 ### 多目标优化与 Pareto 前沿
 
-优化模式用 NSGA-II 在同一组参数上同时处理多个目标和约束，例如 Qp 越高越好、Lp 尽量接近目标值、耦合 k 越强越好。这种情况下很少有唯一的最优解。如果没有其他可行设计在所有目标上都不差、且至少一项更好，这个设计就在 **Pareto 前沿**上；前沿之外的设计至少在一个目标上更差，又没有在别处补回来。两个目标时前沿是一条曲线，三个目标时是一张可以旋转查看的曲面，沿着前沿移动，就能看到改善一个目标要在另一个目标上付出多少。
-
-![旋转的三目标 Pareto 曲面：Lp、Qp 和有符号 k](docs/screenshots/flux-pareto-surface.gif)
-
-![同一结构的两目标与三目标优化](docs/screenshots/flux-pareto-2d.png)
-
-*真实的 EMX 优化：20 GHz 共面 1:1 变压器（隐式共面、交叉引线，属于**结构包**，不随仓库提供），同一结构分别做了两目标和三目标优化，曲面是三目标前沿。每个点都是一个实际求解的候选；曲面只连接已求解的 Pareto 设计，不做插值；有限预算得到的前沿不能证明是全局最优。*
+优化模式用 NSGA-II 在同一组参数上同时处理多个目标和约束，例如两个频点的 Q 都越高越好，同时 L 尽量接近目标值。这种情况下很少有唯一的最优解。如果没有其他可行设计在所有目标上都不差、且至少一项更好，这个设计就在 **Pareto 前沿**上；前沿之外的设计至少在一个目标上更差，又没有在别处补回来。两个目标时前沿是一条曲线，三个目标时是一张可以旋转查看的曲面，沿着前沿移动，就能看到改善一个目标要在另一个目标上付出多少。
 
 ### SNPFit：从 S 参数到等效电路
 
-选中一个结果交给内置的 **SNPFit Studio**。它用明确的 RLC(K) 电路拟合 Touchstone 数据，逐点对比拟合模型与 EMX 样本（每个绕组的 L、Q 以及 k），并可以为电路生成原生原理图、符号和版图示意。SNPFit 也可以单独处理任意 Touchstone 文件（见快速开始）。
-
-![拟合模型与 EMX 样本对比：1–30 GHz 的 Lp、Qp、Ls、Qs 和 k](docs/screenshots/snpfit-pack-comparison.png)
-
-![SNPFit 生成的原生原理图：每段绕组标出拟合的 L、R 和 Q](docs/screenshots/snpfit-pack-schematic.png)
+选中一个结果交给内置的 **SNPFit Studio**。它用明确的 RLC(K) 电路拟合 Touchstone 数据，逐点对比拟合模型与原始样本（L、Q，以及耦合绕组之间的 k），并可以为电路生成原生原理图、符号和版图示意。SNPFit 也可以单独处理任意 Touchstone 文件（见快速开始）。
 
 ![SNPFit 处理合成 RLC 示例：原始与拟合的 L、Q、R](docs/screenshots/snpfit-results.png)
 
-*前两张图来自一个独立生成、提取并拟合的共面变压器（属于**结构包**，不随仓库提供）；EMX 是仿真，不是实测。最后一张使用仓库自带的合成 RLC 示例。*
+*仓库自带的合成 RLC 示例，不是实测。*
 
 ## 环境要求
 
-使用已有的 **Python 3.11+**、Tk、NumPy 和 Matplotlib。共享主题模块本身兼容 Python 3.6+ 与 Tk 8.5/8.6。本次在 Linux、Python 3.11、NumPy 2.4、Matplotlib 3.10 上验证；启动器不安装环境或系统组件。Flux 几何 CLI 只依赖标准库。
+Flux 本体只需已有的 **Python 3.7+** 和 Tk；几何和 CLI 只用标准库；跑 EMX 和检查其结果还需要 NumPy。内置 **SNPFit Studio** 需要 **Python 3.11+**、NumPy 和 Matplotlib。共享主题模块兼容 Python 3.6+ 与 Tk 8.5/8.6。已在 Linux、Python 3.11、NumPy 2.4、Matplotlib 3.10 上验证；启动器不安装环境或系统组件。
 
-对应原生操作还需用户自己的 Cadence Virtuoso/Ocean、EMX、流片格式导出工具、Spectre、有效许可环境和技术数据，仓库均不附带。离线预览、合成示例与 SNPFit 数值计算无需 EDA 软件。本次未验证真实原生执行。
+对应原生操作还需用户自己的 Cadence Virtuoso/Ocean、EMX、流片格式导出工具、Spectre、有效许可环境和技术数据，仓库均不附带。离线预览、合成示例与 SNPFit 数值计算无需 EDA 软件。随附测试对原生工具使用 mock。
 
 ## 快速开始
 
@@ -191,21 +175,27 @@ SNPFIT_PYTHON=python3 ./snpfit_launcher/launch gui --runtime ./local-runtime
 python3 -B examples/generate_synthetic.py
 ```
 
-查看合成 campaign（理想耦合电感回放，其设计标签指向一个未内置的变压器模型）：打开 **EM simulation**，选 **More → Open earlier results…**，再选 `examples/campaign`。两个扫描参数的热图会自动出现；点 **Edit…** 可换指标（Vertical = `Qp`）或频点。数值由保留的理想电路 SNP 重建；几何标签仅作演示，不代表 EM 预测，此回放禁用原生候选操作。
+查看合成 campaign（理想电感电路的回放）：打开 **EM simulation**，选 **More → Open earlier results…**，再选 `examples/campaign`。两个扫描参数的热图会自动出现；点 **Edit…** 可换指标（Vertical = `Q`）或频点。数值由保留的理想电路 SNP 重建；几何标签仅作演示，不代表 EM 预测，此回放禁用原生候选操作。
 
 ## 结构包
 
-开源版只内置一种结构：**差分电感**。其他结构都以结构包接入：一个 Python 文件（或包目录），定义 `register(flux)`，在其中调用 `flux.register_model(definition, builder)`。
+内置结构只有一种：**差分电感**。其他结构都以结构包接入：一个 Python 文件（或包目录），定义 `register(flux)`，在其中调用 `flux.register_model(definition, builder)`。
 
 ```sh
 # 从文件夹加载结构包（也可直接列出结构包文件），然后启动 Flux
 FLUX_PACKS=/path/to/packs python3 -B app.py --example
 
 # 或长期安装：packs/ 中除 README 外的内容均被 git 忽略
-cp my_transformer_pack.py packs/
+cp my_structure_pack.py packs/
 
 # 查看已加载的结构包、新增的模型和加载错误
 python3 -B flux_cli.py packs
+
+# 一条命令安装、校验、卸载；把结构包目录打成 ZIP
+python3 -B flux_cli.py packs install my_pack.zip --trust-code
+python3 -B flux_cli.py packs verify [ID]
+python3 -B flux_cli.py packs remove ID
+python3 -B flux_cli.py packs pack path/to/pack_dir
 ```
 
 结构包模型自动获得：
@@ -251,7 +241,7 @@ DISPLAY=:88 python3 -B -m unittest discover -s tests
 DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 ```
 
-复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。当前数量：Flux 979 项通过、14 项跳过（多数需要第二个原生账户）；SNPFit 163 项通过、1 项跳过。
+复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。
 
 ## 限制
 
@@ -260,7 +250,14 @@ DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 - Touchstone 只支持正实数参考阻抗，须明确映射端口；拒绝混合模式及压缩矩阵。
 - 数值资格针对原始采样点及选定测量夹具；稀疏数据不能证明未分辨的谐振或连续宽带精度。
 - SNPFit 绕组图是原理示意，S 数据本身不能识别物理金属层。
-- 原生工具、许可、技术关联及其他机器的 ABI 需用户自行验证。本次只验证示例和 mock。
+- 原生工具、许可、技术关联及其他机器的 ABI 需用户自行验证。随附测试只使用示例和 mock。
+
+## 文档
+
+- [迁移到其他工作区或机器](docs/PORTABILITY.md)：自动识别、Virtuoso 版图菜单、`flux_config.sh`、启动诊断。
+- [EM 仿真与优化](docs/EMX_STUDIO.md)：运行类型、采样、设置、目标、结果、资源观测。
+- [无源模型](docs/PASSIVE_MODELS.md)：模型与尺寸、屏蔽、原生 OA 写入、参数文件、离线可行性检查。
+- [Flux API 与 CLI](docs/FLUX_API.md)、[接口文件草案](docs/INTERFACE_V1_DRAFT.md)、[结构包](docs/STRUCTURE_PACKS.md)、[工艺文件](docs/TECHNOLOGY.md)。
 
 ## RF-FIELDWORK
 

@@ -10,7 +10,7 @@ import subprocess
 import tkinter as tk
 from tkinter import ttk
 
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 import ui_kit
 
 MAX_BYTES = 4 * 1024 * 1024      # a larger file shows its last 4 MB (the end is what a running job adds to)

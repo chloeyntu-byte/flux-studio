@@ -4,6 +4,7 @@ The preview geometry is the write contract; native standard vias are created
 from the attached technology, never by drawing cut-looking rectangles.
 """
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -14,10 +15,12 @@ import signal
 import stat
 import shutil
 import subprocess
+import time
 import uuid
 
 import jobfiles
 import runtime_config
+from _vendor.vco_shared.edautil import nograph_display
 
 ROOT = Path(__file__).resolve().parent
 VIRTUOSO = None
@@ -61,13 +64,60 @@ def failure_detail(output, returncode, errors):
     The *Error* lines when there are any; otherwise (e.g. the batch crashed while exiting, X IO error)
     the exit status and the last non-empty lines of its stdout/stderr.
     """
-    detail = '; '.join(errors[-6:])
+    # the first error is the cause; what follows is mostly its consequence
+    detail = '; '.join(errors if len(errors) <= 6 else errors[:1] + errors[-5:])
     if not detail:
         tail = [line.strip() for line in (output or '').splitlines() if line.strip()][-6:]
         detail = 'exit status %s; last output: %s' % (returncode, ' | '.join(tail) or '(none)')
     detail = detail[:1200]
-    hint = runtime_config.license_hint(detail + ' ' + (output or '')[-4000:])
+    hint = runtime_config.license_hint(detail + '\n' + (output or '')[-4000:])
     return detail + ' ' + hint if hint else detail
+
+
+KNOWN_STARTUP_ERROR = '*Error* The default SKILL generic function has not been defined for the function "asiEnvGetVar". Ensure that this function is called with the correct argument(s) (tool partition name).'
+
+
+def _error_lines(output):
+    """(error lines, those without the known simulator-registration one) of a batch log."""
+    lines = [line for line in output.splitlines() if '*Error*' in line or 'SYNTAX ERROR' in line]
+    return lines, [line for line in lines if line.strip() != KNOWN_STARTUP_ERROR]
+
+
+def timeout_detail(output, timeout):
+    """Message of a batch stopped at its time limit: the first error in its log, if any, and the last lines."""
+    errors = _error_lines(output)[1]
+    return 'Cadence batch timed out after %g s. %sLast output: %s' % (
+        timeout, 'First error: %s ' % errors[0].strip()[:600] if errors else '', last_lines(output))
+
+
+def last_lines(output, count=5):
+    lines = [line.strip() for line in output.splitlines() if line.strip()][-count:]
+    return (' | '.join(lines) or '(none)')[-1000:]
+
+
+def _group_alive(group):
+    try:
+        os.killpg(group, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _stop_group(proc, grace=5):
+    """End the batch and everything in its own session.  The leader (runuser, a command wrapper) can end at SIGTERM
+    while Virtuoso, or the process it leaves behind while handling the signal, stays: the group decides, not the leader."""
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            if proc.poll() is not None and not _group_alive(proc.pid):
+                return
+            time.sleep(.05)
 
 
 def skill(value):
@@ -109,8 +159,8 @@ def _require_native_traversal(path, account):
 
 
 def workspace_runtime_root(workspace):
-    """``<workspace>/<application folder>_runtime``: where Flux keeps run products (never the installation)."""
-    return Path(workspace) / (ROOT.name + '_runtime')
+    """``<workspace>/flux_runtime``: where every Flux version keeps run products (never the installation)."""
+    return Path(workspace) / runtime_config.RUNTIME_FOLDER
 
 
 def _cross_privilege(account):
@@ -124,7 +174,7 @@ STATE_ROOT = Path('/var/lib')           # root's state directory: <STATE_ROOT>/f
 def _job_candidates(runtime, account):
     """[(label, start directory, [(name, mode, owner), ...], trusted_start)] in the order they are tried.
 
-    Flux running as the design user itself: ``<workspace>/<app>_runtime/jobs``, both levels the user's.
+    Flux running as the design user itself: ``<workspace>/flux_runtime/jobs``, both levels the user's.
     root running the tools as another account (cross privilege): never inside the workspace, which that account can
     rewrite.  In this order: the installation's own ``runtime``; ``$TFGEN_JOB_ROOT/<h>``; ``/var/lib/flux/jobs/<h>``
     (``<h>`` = sha256(workspace)[:16]).  Every level is root's, exactly 0755, and the start directory must be root's
@@ -144,7 +194,7 @@ def _job_candidates(runtime, account):
         return found
     if not workspace:
         return [('installation runtime', ROOT, [('runtime', 0o700, 'account')], False)]
-    return [('workspace', Path(workspace), [(ROOT.name + '_runtime', 0o755, 'account'), ('jobs', 0o700, 'account')], False)]
+    return [('workspace', Path(workspace), [(runtime_config.RUNTIME_FOLDER, 0o755, 'account'), ('jobs', 0o700, 'account')], False)]
 
 
 def _open_level(parent_fd, name, mode, owner, account, flags, shown):
@@ -160,7 +210,11 @@ def _open_level(parent_fd, name, mode, owner, account, flags, shown):
     try:
         fd = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
-        raise ValueError('Runtime directory must be a real directory, not a symlink: {}.'.format(shown)) from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise ValueError('No permission to enter the runtime directory {} as {}.'.format(shown, account.pw_name)) from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError('Runtime directory must be a real directory, not a symlink or file: {}.'.format(shown)) from exc
+        raise ValueError('Cannot open the runtime directory {}: {}.'.format(shown, exc.strerror)) from exc
     try:
         info = os.fstat(fd)
         if created:
@@ -315,6 +369,9 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
         source = 'ddSetForcedLib(%s)\nddUpdateLibList()\n' % skill(str(mapping)) + source
     source_path = directory / 'job.il'
     jobfiles.write_new(directory, 'job.il', source, 0o644)          # exclusive, never through a planted link
+    # An error outside the job's own errset would leave Virtuoso waiting at its prompt until the time limit.
+    driver_path = directory / 'run.il'
+    jobfiles.write_new(directory, 'run.il', 'if(errset(load(%s) t) then exit(0) else exit(1))\n' % skill(str(source_path)), 0o644)
     # No inherited MPS session and no global environment modifications.
     child_env = runtime_config.native_environment(dict(os.environ), native_env)
     for key in tuple(child_env):
@@ -324,7 +381,9 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
     child_env['LC_ALL'] = 'en_US.UTF-8'
     import command_hook
     command_hook.mark_environment(child_env, 'virtuoso')
-    wrapper = (command_hook.MARK_SHELL +
+    # Started by this process, before the account change: an own display, not the one all -nograph runs of the account share.
+    child_env = nograph_display.environment(child_env)
+    wrapper = (command_hook.CHILD_SHELL +
                'TFGEN_CDS_SET="${CDS_LIC_FILE+x}"; TFGEN_CDS_LICENSE="${CDS_LIC_FILE-}"; '
                'TFGEN_LM_SET="${LM_LICENSE_FILE+x}"; TFGEN_LM_LICENSE="${LM_LICENSE_FILE-}"; '
                'if [ -n "$1" ]; then source "$1" || exit $?; fi; '
@@ -336,35 +395,45 @@ def run_skill(source, workspace, directory, timeout=120, cds_lib=None, runtime=N
                'umask 022; '
                'cd "$2" || exit 1; exec "$3" -ocean -nograph -nocdsinit -restore "$4" -log "$5"')
     args = ['/bin/bash', '-c', wrapper,
-            'transformer-generator', env_file or '', str(snapshot['workspace']), executable, str(source_path), str(directory / 'ocean.log'), ':'.join(snapshot['helper_dirs'])]
+            'transformer-generator', env_file or '', str(snapshot['workspace']), executable, str(driver_path), str(directory / 'ocean.log'), ':'.join(snapshot['helper_dirs'])]
     if os.geteuid() == 0:
         runuser = shutil.which('runuser')
         if not runuser:
             raise RuntimeError('Root automation requires the existing runuser system utility. Launch Flux as the design user.')
         args = [runuser, '-u', owner, '--'] + args
     args = command_hook.wrap_argv(args, 'virtuoso')    # command wrapper (no-op when none is set)
+    child_env = command_hook.wrap_environment(child_env, 'virtuoso')
     # The log is opened (exclusively, no symlink) before the process starts and the same descriptor is the child's
     # stdout/stderr and our reader afterwards: nothing is written to this file by path.
     log_fd = jobfiles.create(directory, 'stdout.log', 0o644, read=True)
     try:
         proc = subprocess.Popen(args, env=child_env, stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True)
+        clock = command_hook.StartClock('virtuoso', log_fd)
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-            raise RuntimeError('Cadence batch timed out. See this task\'s logs.') from exc
+            while True:
+                try:
+                    proc.wait(timeout=.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    stopped = clock.expired(timeout)
+                    command_hook.holding('virtuoso', clock)
+                    if stopped:
+                        output = _read_fd(log_fd)               # before the kill adds its own lines
+                        break
+        except BaseException:                   # cancelled (Ctrl-C, SIGTERM of a flow), also while a lock is awaited
+            _stop_group(proc)
+            raise
+        if proc.returncode is None:
+            _stop_group(proc)
+            if stopped == 'wrapper_timed_out':
+                raise clock.queue_error()
+            raise RuntimeError('%s. See %s.' % (timeout_detail(output, timeout), directory / 'stdout.log'))
         output = _read_fd(log_fd)
     finally:
+        command_hook.WAITING.pop('virtuoso', None)
         os.close(log_fd)
     command_hook.check_started('virtuoso', proc.returncode, output)
-    known_startup_error = '*Error* The default SKILL generic function has not been defined for the function "asiEnvGetVar". Ensure that this function is called with the correct argument(s) (tool partition name).'
-    error_lines = [line for line in output.splitlines() if '*Error*' in line or 'SYNTAX ERROR' in line]
-    unexpected_errors = [line for line in error_lines if line.strip() != known_startup_error]
+    error_lines, unexpected_errors = _error_lines(output)
     # A legacy PDK libInit emits this single known simulator-registration
     # error before any job script. A completed job must still prove its own marker.
     completed = 'TFGEN_SUCCESS' in output or 'TFGEN_PDK_SUCCESS' in output

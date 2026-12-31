@@ -84,10 +84,10 @@ def run_modes():
 
 
 def _offered(items, name, current, environment):
-    """Names worth showing: a tool-specific entry always, the generic one (``name``) only when nothing specific is there,
-    when its command is configured, or when it is in use."""
+    """Names worth showing: a tool-specific entry always, the generic one (``name``) only when its command is configured or
+    it is in use; the generic server submission also when nothing specific is there."""
     generic = {'external': 'external_command', 'server': 'submit_command'}[name]
-    return tuple(item for item in items if item != name or len(items) == 1 or item == current or user_default(generic, environment))
+    return tuple(item for item in items if item != name or name == 'server' and len(items) == 1 or item == current or user_default(generic, environment))
 
 
 def offered_solvers(current=None, environment=None):

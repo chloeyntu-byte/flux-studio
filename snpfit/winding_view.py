@@ -1,7 +1,7 @@
 """Layout-inspired previews of the unchanged fitted circuit and its local Q."""
 from __future__ import annotations
 
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 fw.apply_matplotlib()
 import csv
 import math

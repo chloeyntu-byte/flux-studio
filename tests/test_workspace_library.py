@@ -372,6 +372,42 @@ class LibraryDialog(Base):
         self.assertIsNone(ui.library_dialog)
         self.assertFalse(error.called)
 
+    def _plain_start(self, recent=()):
+        """startup_library in the workspace folder: (submitted jobs, dialog state)."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith('TFGEN_')}
+        env['TFGEN_LAUNCH_CWD'] = str(self.base / 'ws')
+        with patch.dict(os.environ, env, clear=True), patch.object(self.app.site_detect, 'recent', return_value=list(recent)), \
+                patch.object(self.ui, 'submit') as submit, \
+                patch.object(self.backend, 'load_context', side_effect=AssertionError('opened every library')):
+            self.ui.startup_library()
+            self.pump(5)
+        return [call[0] for call in submit.call_args_list if call[0][0] in ('context', 'library')], self.ui.library_dialog
+
+    def test_plain_start_lists_the_libraries_and_opens_none(self):
+        jobs, state = self._plain_start()
+        self.assertEqual(jobs, [])
+        self.assertEqual(list(state['combo'].cget('values')), ['DesignA', 'DesignB', 'Gone'])
+        self.assertIn('1 of them missing', state['detail'].get())
+        self.assertEqual(list(self.ui.library_combo.cget('values')), ['DesignA', 'DesignB'])       # the page offers them too
+        state['dialog'].destroy()
+        self.ui.vars['library'].set('DesignB')
+        with patch.object(self.ui, 'submit') as submit:
+            self.ui._library_changed()
+        self.assertEqual(submit.call_args[0], ('library', 'DesignB', str(self.base / 'ws'), str(self.cds)))
+
+    def test_plain_start_loads_only_the_library_used_last(self):
+        jobs, state = self._plain_start([dict(workspace=str(self.base / 'ws'), cds_lib=str(self.cds), library='DesignB')])
+        self.assertEqual(jobs, [('library', 'DesignB', str(self.base / 'ws'), str(self.cds))])
+        self.assertIsNone(state)
+
+    def test_a_folder_that_does_not_answer_counts_as_missing(self):
+        real = wl._is_dir
+        with patch.object(wl, '_is_dir', side_effect=lambda path: time.sleep(1.5) if 'dead' in path else real(path)):
+            start = time.monotonic()
+            found = wl.folder_access([str(self.base), '/dead/mount'], limit=.2)
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(found, {str(self.base): (True, True, True), '/dead/mount': (False, False, False)})
+
     def test_env_library_not_in_cds_lib_reports_and_falls_back_to_the_dialog(self):
         ui = self.ui
         env = {'TFGEN_LIBRARY': 'NoSuchLib', 'TFGEN_CDS_LIB': str(self.cds), 'TFGEN_WORKSPACE': str(self.base / 'ws')}

@@ -1,8 +1,47 @@
 """Read campaign display metrics from the retained Touchstone artifact."""
 import copy
 import json
+import math
 from _vendor.vco_shared import edautil
 from pathlib import Path
+
+
+# winding inductance metric -> the table column of its self-resonance
+SRF_KEYS = {'L': 'SRF', 'Lp': 'SRFp', 'Ls': 'SRFs'}
+
+
+def self_resonance(metrics):
+    """{'SRF' | 'SRFp' | 'SRFs': (kind, frequency_hz)} of every winding with a measured inductance.
+
+    The self-resonance is the first frequency at which the reactance of the winding's differential input impedance
+    (2 pi f L) goes from positive to negative, interpolated between the solved points.  kind 'at': found there;
+    'above': no crossing up to the highest solved frequency; 'below': already capacitive at the lowest one."""
+    result = {}
+    for key, name in SRF_KEYS.items():
+        points = []
+        for sample in metrics or []:
+            frequency = sample.get('reported_frequency_hz', sample.get('frequency_hz'))
+            value = sample.get(key)
+            if all(isinstance(v, (int, float)) and math.isfinite(v) for v in (frequency, value)) and frequency > 0:
+                points.append((float(frequency), float(frequency) * value))
+        if not points:
+            continue
+        points.sort()
+        for (f0, x0), (f1, x1) in zip(points, points[1:]):
+            if x0 > 0 >= x1:
+                result[name] = ('at', f0 + (f1 - f0) * x0 / (x0 - x1))
+                break
+        else:
+            result[name] = ('below', points[0][0]) if points[-1][1] <= 0 else ('above', points[-1][0])
+    return result
+
+
+def srf_text(entry):
+    """A self_resonance() entry in GHz: '12.35', '> 65' or '< 1'."""
+    if not entry:
+        return '—'
+    kind, hz = entry
+    return {'at': '', 'above': '> ', 'below': '< '}[kind] + '%.4g' % (hz / 1e9)
 
 
 def hydrate_row(row, metric_specs=None):
@@ -24,10 +63,18 @@ def hydrate_row(row, metric_specs=None):
         expected = network.get('snp_sha256')
         if expected and digest.lower() != str(expected).lower():
             raise ValueError('SNP SHA-256 differs from the campaign record')
-        from emx_adapter import read_touchstone, summarize_network
+        from emx_adapter import read_touchstone, summarize_network, touchstone_ports
         from emx_campaign import _metrics
         ports = network['ports']
-        parsed = read_touchstone(path, len(ports['signals']), network['frequencies_hz'])
+        if path.suffix.lower() != '.s%dp' % touchstone_ports(ports):
+            # copied under a wrong port count by an earlier version: the solver's own file, same content (digest below)
+            with (Path(result['job_dir']) / 'job.json').open(encoding='utf-8') as stream:
+                path = Path(json.load(stream)['outputs']['touchstone'])
+            if edautil.sha256_file(path) != digest:
+                raise ValueError('the port count in the file name is wrong and the solver file differs')
+            result['snp_path'] = str(path)
+            before = path.stat()
+        parsed = read_touchstone(path, touchstone_ports(ports), network['frequencies_hz'])
         summary = summarize_network(parsed, ports, metric_specs)
         result['metrics'] = _metrics(summary)
         if summary.get('pin_metric_errors'):
@@ -72,6 +119,24 @@ def _migrate_structure_axis(design, config, fields, rows, axis_rule):
     return renamed
 
 
+def attach_current(source, current_source):
+    """Give stored results the runtime and port definition of the open layout when it is the same library and model."""
+    from structures import apply_import_defaults
+    current_source = current_source if isinstance(current_source, dict) else {}
+    identity = source.get('identity') or {}
+    current_id = current_source.get('identity') or {}
+    keys = ('workspace', 'cds_lib', 'library', 'technology', 'library_path')
+    matches = all(identity.get(k) and identity.get(k) == current_id.get(k) for k in keys)
+    # Compare the migrated model ids: the current source never names
+    # transformer_implicit any more.
+    current_design = apply_import_defaults(copy.deepcopy(current_source.get('design') or {}))
+    matches = matches and (source.get('design') or {}).get('model') == current_design.get('model')
+    if matches:
+        source['runtime'] = copy.deepcopy(current_source.get('runtime') or {})
+        source['definition'] = copy.deepcopy(current_source.get('definition') or source.get('definition') or {})
+    return source
+
+
 def load_campaign(directory, current_source=None):
     """Read public campaign metadata and row index; never read OA or cached metrics."""
     directory = Path(directory)
@@ -106,17 +171,7 @@ def load_campaign(directory, current_source=None):
     renamed = _migrate_structure_axis(design, config, fields, rows, axis_rule)
     source = dict(identity=copy.deepcopy(identity), design=migrated, fields=fields,
                   offline=bool(meta.get('synthetic_example')))   # no library behind these results
-    current_source = current_source if isinstance(current_source, dict) else {}
-    current_id = current_source.get('identity') or {}
-    keys = ('workspace', 'cds_lib', 'library', 'technology', 'library_path')
-    matches = all(identity.get(k) and identity.get(k) == current_id.get(k) for k in keys)
-    # Compare the migrated model ids: the current source never names
-    # transformer_implicit any more.
-    current_design = apply_import_defaults(copy.deepcopy(current_source.get('design') or {}))
-    matches = matches and migrated.get('model') == current_design.get('model')
-    if matches:
-        source['runtime'] = copy.deepcopy(current_source.get('runtime') or {})
-        source['definition'] = copy.deepcopy(current_source.get('definition') or {})
+    attach_current(source, current_source)
     result = copy.deepcopy(rows)
     for row in result:
         # a campaign that ships with its SNP files names them relative to its own folder

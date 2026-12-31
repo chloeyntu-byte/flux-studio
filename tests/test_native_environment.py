@@ -323,7 +323,7 @@ class NativeChildIntegrationTests(unittest.TestCase):
                 run_dir.mkdir()
                 captured = dict((key, value) for key in KEYS)
                 gui = dict((key, 'gui-only-fixture') for key in KEYS)
-                with self.subTest(value=value), patch.dict(os.environ, gui), \
+                with self.subTest(value=value), patch.dict(os.environ, gui, VCO_NOGRAPH_DISPLAY='shared'), \
                         patch.object(cadence, 'ensure_runtime', return_value={
                             'helper_dirs': [], 'environment': captured, 'virtuoso': '/inert/virtuoso', 'env_file': None,
                             'user': 'designer', 'workspace': str(directory)}), \

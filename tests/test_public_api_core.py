@@ -1,4 +1,4 @@
-"""The headless API of the core alone: one built-in structure, no structure pack, no interface-file module.
+"""The headless API of the core alone: one built-in structure, no structure pack.
 
 Covers catalog / version / check / generate / sketch / form rules / passive registry / compat / extent and the
 structured refusal of a structure whose pack is not loaded.  Only the fictional example technology is used.
@@ -6,12 +6,16 @@ structured refusal of a structure whose pack is not loaded.  Only the fictional 
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import edition_data
 import flux_api
+import interface_v1
 from pack_support import isolate_packs
 
 TECH = json.loads((ROOT / 'examples' / 'generic_technology.json').read_text())
@@ -32,7 +36,7 @@ class PublicApiCoreTests(unittest.TestCase):
         self.assertTrue(entry['parameters'])
         self.assertTrue(entry['combinations'][0]['allowed'])
         self.assertIn('catalog_sha256', catalog['version'])
-        self.assertIsNone(catalog['version']['em_dep_version'])
+        self.assertEqual(catalog['version']['em_dep_version'], interface_v1.EM_DEP_VERSION)
         self.assertEqual(flux_api.version()['catalog_sha256'], catalog['version']['catalog_sha256'])
 
     def test_check_generate_and_pins_on_the_example_technology(self):
@@ -67,11 +71,29 @@ class PublicApiCoreTests(unittest.TestCase):
         registry = flux_api.passive_registry()
         self.assertTrue(registry)
         compat = flux_api.compat()
-        self.assertIsNone(compat['em_dep_version'])
+        self.assertEqual(compat['em_dep_version'], interface_v1.EM_DEP_VERSION)
 
     def test_extent(self):
         out = flux_api.extent(DESIGN, TECH)
         self.assertTrue(out)
+
+
+class NominalStackChoiceTests(unittest.TestCase):
+    def choose(self, value):
+        get = edition_data.get
+        return mock.patch('edition_data.get', lambda key: value if key == 'nominal_technology' else get(key))
+
+    def test_personal_nominal_stack_replaces_the_shared_one_only_when_its_file_exists(self):
+        shared = flux_api.NOMINAL_TECHNOLOGY_FILE
+        for value in (None, 'no_such_stack.json'):
+            with self.choose(value):
+                self.assertEqual(flux_api.nominal_technology_file(), shared)
+        with tempfile.TemporaryDirectory() as tmp:
+            own = Path(tmp) / 'own.json'
+            own.write_text(json.dumps(dict(json.loads(shared.read_text()), grid=0.02)))
+            with self.choose(str(own)):
+                self.assertEqual(flux_api._nominal_technology()['grid'], 0.02)
+                self.assertEqual(flux_api.sketch(DESIGN)['grid'], 0.02)
 
 
 if __name__ == '__main__':

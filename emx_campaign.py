@@ -26,10 +26,12 @@ import geometry
 from structures import structure_options
 import emx_search
 import edition_data
+import flux_version
 import run_log
 
 _NATIVE_LOCK = threading.Lock()
 _SOLVER_SLOTS = threading.BoundedSemaphore(2)
+CANDIDATE_SCHEMA = 'flux.emx.candidate.v1'
 
 
 def _atomic(path, value):
@@ -240,7 +242,7 @@ def port_role(label):
 
 
 def snp_port_order(ports):
-    """File-order labels of the Touchstone: driven definitions in included order (TAP included)."""
+    """File-order labels of the Touchstone: the definitions in included order (TAP and ground pins included)."""
     ports = ports or {}
     definitions = ports.get('definitions')
     if isinstance(definitions, list) and definitions:
@@ -271,8 +273,12 @@ def classify_failure(stage, message='', errors=None):
         for error in errors:
             if isinstance(error, dict) and isinstance(error.get('code'), str) and error['code']:
                 return dict(stage=stage, code=error['code'])
-    text = str(message or '').lower()
-    for needle, code in (('cancel', 'cancelled'), ('timed out', 'timeout'), ('timeout', 'timeout'),
+    whole = str(message or '').lower()
+    text = whole.split(' last output: ', 1)[0]           # what the solver printed does not name the kind of failure ...
+    if 'license' in whole and 'license' not in text:     # ... except a refused license
+        text += ' license'
+    # a batch that timed out quotes its last log lines: decide before their words do
+    for needle, code in (('batch timed out', 'timeout'), (' timed_out; exit', 'timeout'), ('cancel', 'cancelled'), ('timed out', 'timeout'), ('timeout', 'timeout'),
                          ('touchstone', 'snp_invalid'), ('permission', 'permission'), ('not writable', 'permission'),
                          ('already exists', 'cell_exists'), ('license', 'license')):
         if needle in text:
@@ -280,6 +286,21 @@ def classify_failure(stage, message='', errors=None):
     default = {'preview': 'layout_invalid', 'generate': 'generation_failed', 'export': 'export_failed',
                'solver': 'solver_failed'}.get(stage, 'failed')
     return dict(stage=stage, code=default)
+
+
+def failure_text(row):
+    """Why a candidate failed, in one short line for a table or a status bar; '' when it did not.  The solver's own last
+    words come first: the full text (exit code, log path) is ``row['error']``."""
+    if row.get('status') not in ('failed', 'rejected'):
+        return ''
+    text = ' '.join(str(row.get('error') or '').split())
+    held = 'its last output line: '
+    if held in text:
+        return 'never started: ' + text.split(held, 1)[1]
+    if 'time limit' not in text and ' Last output: ' in text:
+        text = text.split(' Last output: ', 1)[1].rsplit(' See /', 1)[0].split(' | ')[-1].rstrip('.')
+        return re.sub(r'^/\S*/(\w+: )', r'\1', text)
+    return text
 
 
 def _manifest(rows, meta=None):
@@ -294,8 +315,11 @@ def _manifest(rows, meta=None):
         network = row.get('network') or {}
         record = dict(file=Path(row['snp_path']).name, id=row.get('id'), model=design.get('model'),
                       structure=design.get('structure'))
+        drawn = ((row.get('geometry') or {}).get('metrics') or {}) if isinstance(row.get('geometry'), dict) else {}
         for name, value in (design.get('parameters') or {}).items():
             if name not in reserved:
+                if value is None and name in geometry.AUTO_EXTENT_MARGIN:
+                    value = drawn.get(name)             # a fitter needs the size drawn, not "automatic"
                 record[name] = copy.deepcopy(value)
         record.update(ports=list(network.get('snp_port_order') or snp_port_order(network.get('ports'))),
                       port_roles=list(network.get('snp_port_roles') or []),
@@ -413,6 +437,15 @@ class Campaign:
     @property
     def is_running(self):
         return self._active or bool(self._thread and self._thread.is_alive())
+
+    def _waiting(self, run_dir, stage, state, wrapper):
+        """A command of one of this run's jobs waits for its command wrapper, or has got its turn."""
+        path = Path(run_dir)
+        if not self.output_dir or path.parent != Path(self.output_dir):
+            return
+        message = '{}: {}'.format(path.name, 'queued, waiting for {}'.format(wrapper) if state == 'queued' else '{} running'.format(stage))
+        self.runlog.info(message, stage=stage, candidate=path.name)
+        self._event('state', stage=stage, waiting=state == 'queued', message=message)
 
     def _event(self, kind, **values):
         self.events.put(dict(type=kind, run_id=self.run_id, **values))
@@ -550,7 +583,7 @@ class Campaign:
                 axes.append(dict(name=name, values=copy.deepcopy(values), dimension=dimension, count=len(values)))
         space = dict(mode=self.config.get('mode', 'sweep'), axes=axes, dimensions=self.space.dimensions,
                      size=self.space.size)
-        return dict(schema='flux.emx.campaign.v1', metadata_version=2, run_id=self.run_id,
+        return dict(schema='flux.emx.campaign.v1', metadata_version=2, run_id=self.run_id, producer=flux_version.producer(),
                     identity=identity, design=self.source['design'], config=public_config,
                     structure_options=structure_options((self.source.get('design') or {}).get('model'),
                                                         (self.source.get('design') or {}).get('parameters')),
@@ -564,12 +597,17 @@ class Campaign:
         if meta and self.output_dir:
             _atomic(Path(self.output_dir) / 'campaign.json', meta)
 
+    def _write_candidate(self, row):
+        _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), dict(schema=CANDIDATE_SCHEMA, **row))
+
     def _note_process(self, job):
         meta = getattr(self, '_campaign_meta', None)
         proc = ((job or {}).get('inputs') or {}).get('process_file') or {}
         if not meta or not proc.get('path') or meta['process'].get('proc_sha256'):
             return
-        meta['process'].update(emx_proc=proc['path'], proc_sha256=proc.get('sha256'))
+        found = (job or {}).get('process') or {}
+        meta['process'].update(emx_proc=proc['path'], proc_sha256=proc.get('sha256'),
+                               **{key: found.get(key) for key in ('source', 'found_by', 'status') if key in found})
         try:
             self._write_campaign()
         except OSError:
@@ -692,8 +730,14 @@ class Campaign:
             row['warnings'] = _merge_warnings(row['warnings'], preview.get('warnings'))
             extent = ((preview.get('geometry') or {}).get('metrics') or {}).get('body_extent')
             if isinstance(extent, (int, float)) and not isinstance(extent, bool) and math.isfinite(extent):
-                # Coil outer half-width (um); lets fitters express PGS/ring sizes as gaps.
+                # Coil outer half-width (um); lets fitters express PGS/ring sizes as gaps.  The PGS / ring sizes drawn:
+                # the design keeps a blank (automatic) one blank.
+                drawn = preview['geometry']['metrics']
                 row['geometry'] = {'metrics': {'body_extent': float(extent)}}
+                if drawn.get('winding_extent') is not None:                      # leads reach beyond the outermost turn
+                    row['geometry']['metrics']['winding_extent'] = drawn['winding_extent']
+                row['geometry']['metrics'].update({name: value for name, value in geometry.shield_extents(
+                    design.get('parameters'), drawn).items() if value is not None})
             measured = (((preview.get('geometry') or {}).get('metrics') or {}).get('symmetry') or {}).get('measured')
             if measured:
                 # Symmetry of the drawn candidate (structure_options.symmetry).
@@ -736,7 +780,7 @@ class Campaign:
             stage = 'export'
             self._event('state', stage='export', message='{}: verifying source and exporting layout'.format(identifier))
             job_dir = Path(self.output_dir) / identifier
-            job = backend.prepare_emx_job(generated, overrides=self.emx, run_dir=job_dir, source_context=self.source)
+            job = backend.prepare_emx_job(generated, overrides=dict(self.emx, ground_outputs=True), run_dir=job_dir, source_context=self.source)
             if handoff is not None:
                 job['inputs']['ds_handoff'] = copy.deepcopy(handoff)
             self._note_process(job)
@@ -785,7 +829,7 @@ class Campaign:
             row['metrics'] = _metrics(job['network_summary'])
             row['warnings'] = _merge_warnings(row['warnings'], job.get('warnings'),
                 ['Pin metric %s unavailable: %s' % item for item in sorted((job['network_summary'].get('pin_metric_errors') or {}).items())])
-            name = _snp_name(self.source, row, len(job['ports']['signals']))
+            name = _snp_name(self.source, row, emx_adapter.touchstone_ports(job['ports']))
             destination = Path(self.output_dir) / 'results' / name
             shutil.copyfile(job['outputs']['touchstone'], str(destination))
             if os.geteuid() == 0:
@@ -897,6 +941,7 @@ class Campaign:
 
     def _run_impl(self):
         status = 'failed'
+        emx_adapter.WAIT_LISTENERS.append(self._waiting)
         try:
             self._open_output()
             self._event('state', stage='running', message='Campaign started')
@@ -942,7 +987,7 @@ class Campaign:
                             row = future.result()
                         self._finalize_row(row)
                         # Persist the SNP contract and retry handle before native deletion.
-                        _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), row)
+                        self._write_candidate(row)
                         retention = row.get('retention', {})
                         if retention.get('state') == 'pending':
                             try:
@@ -962,7 +1007,7 @@ class Campaign:
                         self.runlog.candidate_done(row)
                         self.rows.append(row)
                         batch_rows.append(row)
-                        _atomic(Path(self.output_dir) / (row['id'] + '-candidate.json'), row)
+                        self._write_candidate(row)
                         self._save()
                         if row.get('status') == 'completed':
                             self._save_manifest()
@@ -996,4 +1041,5 @@ class Campaign:
             self._event('complete', status='failed', output_dir=self.output_dir, rows=copy.deepcopy(self.rows), pareto_ids=[], counts=_counts(self.rows))
             return self.rows
         finally:
+            emx_adapter.WAIT_LISTENERS.remove(self._waiting)
             self._active = False

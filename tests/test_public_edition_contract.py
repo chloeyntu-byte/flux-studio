@@ -1,5 +1,5 @@
-"""Public-edition contract: no flux_api entry point raises ImportError for a module this edition does not ship,
-and a structure registered by an API 2 structure pack works through catalog / generate / compat / registry."""
+"""Core-only contract: no flux_api entry point raises ImportError, the interface-file and fitter entries work without
+any structure pack (no fitter: ``fmp_unavailable``), and a structure registered by an API 2 structure pack works through catalog / generate / compat / registry."""
 import copy
 import inspect
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 import flux_api
 from core_only import setUpModule  # noqa: F401,E402
@@ -18,6 +19,7 @@ DESIGN = {'model': 'differential_inductor', 'parameters': {'turns': 2, 'width': 
           'layers': {'body': 'M9', 'crossing': 'M8'}}
 MAGNET = {'name': 'L_TANK', 'origin': [0, 0], 'orientation': 'R0', 'design': copy.deepcopy(DESIGN)}
 IFACE = {'passive': {'magnets': [copy.deepcopy(MAGNET)]}}
+FILE_IFACE = dict(copy.deepcopy(IFACE), schema='vco.interface.v1')
 ARGUMENTS = {
     'design': DESIGN, 'technology': TECH, 'snapshot': TECH, 'iface': IFACE, 'magnet': MAGNET, 'assembly': {},
     'structure': 'differential_inductor', 'new_structure': 'differential_inductor', 'structure_id': 'differential_inductor',
@@ -35,7 +37,7 @@ def public_functions():
 
 
 class NoImportErrorTests(unittest.TestCase):
-    def test_every_public_function_answers_without_the_optional_modules(self):
+    def test_no_public_function_raises_import_error(self):
         called = []
         for name in public_functions():
             if name in SKIP:
@@ -57,26 +59,19 @@ class NoImportErrorTests(unittest.TestCase):
         flux_api.tap_capability(offsets=False)
         flux_api.passive_registry(offsets=False)
 
-    def test_assemble_interface_is_unavailable_with_and_without_legs(self):
-        for legs in (True, False):
-            out = flux_api.passive_assemble_interface(copy.deepcopy(IFACE), TECH, legs=legs)
-            self.assertFalse(out['ok'])
-            self.assertEqual(out['status'], 'unavailable')
-            self.assertEqual(out['errors'][0]['code'], 'module_unavailable')
-
-    def test_entries_with_interface_inputs_are_unavailable_not_failed(self):
+    def test_interface_entries_work_without_structure_packs(self):
+        out = flux_api.passive_assemble_interface(copy.deepcopy(FILE_IFACE), TECH, legs=False)
+        self.assertTrue(out['ok'], out.get('errors'))
         out = flux_api.switch_structure(copy.deepcopy(MAGNET), 'differential_inductor', technology=TECH,
-                                        iface=copy.deepcopy(IFACE))
-        self.assertNotIn('No module named', json.dumps(out))
-        if not out.get('ok'):
-            self.assertEqual(out['errors'][0]['code'], 'module_unavailable')
+                                        iface=copy.deepcopy(FILE_IFACE))
+        self.assertTrue(out['ok'], out.get('errors'))
         assembly = {'schema': 'flux.assembly.v1', 'cell': 'PASSIVE_DUT', 'em_dependency_source': {'magnet': 'IND_A'},
                     'instances': [{'name': 'IND_A', 'design': copy.deepcopy(DESIGN), 'origin': [0, 0],
                                    'orientation': 'R0'}]}
         out = flux_api.generate_assembly(assembly, TECH)
-        self.assertNotIn('No module named', json.dumps(out))
-        self.assertEqual(out.get('status'), 'unavailable', out.get('errors'))
-        self.assertEqual(out['errors'][0]['code'], 'module_unavailable')
+        self.assertTrue(out['ok'], out.get('errors'))
+        self.assertTrue(out['em_dep_hash'])
+        self.assertTrue(flux_api.describe()['ok'])
 
     def test_core_has_no_coplanar_tap_planner(self):
         import leg_gaps
@@ -90,6 +85,9 @@ class NoImportErrorTests(unittest.TestCase):
             self.assertFalse(hasattr(leg_gaps, name), name)        # installed only by the coplanar pack
 
     def test_tuning_and_quick_model_report_the_fitter_unavailable(self):
+        no_fitter = mock.patch.dict(os.environ, {'FLUX_FMP_ROOT': ''})      # named but empty: no search
+        no_fitter.start()
+        self.addCleanup(no_fitter.stop)
         self.assertEqual(flux_api.passive_tune(IFACE, 'L_TANK', TECH)['status'], 'fmp_unavailable')
         self.assertEqual(flux_api.quick_model(DESIGN)['status'], 'fmp_unavailable')
         entry = next(s for s in flux_api.passive_registry(offsets=False)['structures'] if s['id'] == 'differential_inductor')

@@ -63,8 +63,9 @@ class Image:
 
 @lru_cache(maxsize=1)
 def _atlas():
-    path = Path(__file__).with_name('video_font_atlas.json.zlib')
-    return json.loads(zlib.decompress(path.read_bytes()).decode('utf-8'))
+    path = Path(__file__).with_name('video_font_atlas.json')
+    packed = ''.join(json.loads(path.read_text(encoding='utf-8'))['lines'])
+    return json.loads(zlib.decompress(base64.b64decode(packed)).decode('utf-8'))
 
 
 class _Font:

@@ -25,9 +25,11 @@ tfgen_load_config() {
     local -A tfgen_config_values=() tfgen_config_present=()
     local -a tfgen_config_keys=(TFGEN_PYTHON TFGEN_VIRTUOSO TFGEN_CADENCE_ENV TFGEN_WORKSPACE TFGEN_DESIGN_ROOT TFGEN_CDS_LIB TFGEN_LIBRARY TFGEN_RUN_USER TFGEN_ALLOW_ROOT TFGEN_EMX_LICENSE_PROBE TFGEN_JOB_ROOT TFGEN_PYTHON_LD_LIBRARY_PATH TFGEN_PYTHONHOME TFGEN_PYTHONPATH TFGEN_TCL_LIBRARY TFGEN_TK_LIBRARY TFGEN_EMX TFGEN_EMX_CONFIG TFGEN_EMX_PROCESS TFGEN_EMX_LAYER_MAP TFGEN_LAYER_MAP TFGEN_STRMOUT TFGEN_SNPFIT_ROOT FLUX_VL3D_ROOT FLUX_VL3D_PYTHONPATH FMP_APP FLUX_EXTERNAL_SOLVER FLUX_EXTERNAL_SOLVER_COMMAND FLUX_EXTERNAL_SOLVER_KEY FLUX_EXTERNAL_SOLVER_LABEL FLUX_EXTERNAL_SOLVER_RESULT FLUX_EXTERNAL_SOLVER_TECH FLUX_SUBMIT_COMMAND FLUX_SUBMIT_ACCOUNT FLUX_SUBMIT_QUEUE FLUX_SUBMIT_CPU FLUX_SUBMIT_MEM FLUX_SITE_SEARCH FLUX_SMOOTH_FONTS FLUX_TK_LIB_DIR)
     local tfgen_site_commands=' ' tfgen_site_literals=' '
-    local tfgen_scripts="${BASH_SOURCE[0]%/*}"
+    local tfgen_scripts="${BASH_SOURCE[0]%/*}" tfgen_pack_keys
     [[ "$tfgen_scripts" == "${BASH_SOURCE[0]}" ]] && tfgen_scripts=.
-    if [[ -f "$tfgen_scripts/site_keys.sh" ]]; then . "$tfgen_scripts/site_keys.sh"; fi
+    for tfgen_pack_keys in "$tfgen_scripts"/../solver_profiles/*/config_keys.sh; do      # keys of installed solver packs
+        if [[ -f "$tfgen_pack_keys" ]]; then . "$tfgen_pack_keys"; fi
+    done
     tfgen_python_override_source=automatic
     for tfgen_key in "${tfgen_config_keys[@]}"; do
         if [[ -v "$tfgen_key" ]]; then
@@ -423,7 +425,17 @@ tfgen_select_python() {
             fi
         done
     done
+    # EM results are read with numpy: interpreters that have it are tried first, the others stay as a fallback
+    # (drawing and native layouts work without it).
+    local -a tfgen_with_numpy=() tfgen_without_numpy=()
     for tfgen_candidate in "${tfgen_candidates[@]}"; do
+        if [[ -f "$tfgen_candidate" && -x "$tfgen_candidate" ]] && timeout 20 "$tfgen_candidate" -B -c 'import numpy' >/dev/null 2>&1 </dev/null; then
+            tfgen_with_numpy+=("$tfgen_candidate")
+        else
+            tfgen_without_numpy+=("$tfgen_candidate")
+        fi
+    done
+    for tfgen_candidate in ${tfgen_with_numpy[@]+"${tfgen_with_numpy[@]}"} ${tfgen_without_numpy[@]+"${tfgen_without_numpy[@]}"}; do
         tfgen_python_probe_source=automatic
         tfgen_candidate="$(tfgen_absolute_python "$tfgen_candidate" 2>/dev/null || true)"
         [[ -n "$tfgen_candidate" ]] || continue
@@ -435,6 +447,6 @@ tfgen_select_python() {
         fi
     done
     printf '%s\n' 'Flux: no candidate passed the recorded Python/Tk runtime checks; see each candidate failure above.' >&2
-    printf '%s\n' "If automatic detection cannot find your installation, copy $tfgen_root/flux_config.sh.example to flux_config.sh and fill only the required paths." >&2
+    printf '%s\n' "If automatic detection cannot find your installation, copy $tfgen_root/examples/flux_config.sh to $tfgen_root/flux_config.sh and fill only the required paths." >&2
     return 1
 }

@@ -2,6 +2,7 @@
 ds.flux_handoff.v1, the --design launch argument and the single-design EMX port contract."""
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -57,8 +58,13 @@ class DesignDigestTests(unittest.TestCase):
         self.assertEqual(design, frozen)
 
 
-class QuickModelStubTests(unittest.TestCase):
-    """The model fitter is not part of this edition: quick_model keeps its result shape and never raises."""
+class QuickModelWithoutFitterTests(unittest.TestCase):
+    """Without a model fitter quick_model keeps its result shape and never raises."""
+
+    def setUp(self):
+        no_fitter = mock.patch.dict(os.environ, {'FLUX_FMP_ROOT': ''})      # named but empty: no search
+        no_fitter.start()
+        self.addCleanup(no_fitter.stop)
 
     def test_unavailable_status_keeps_the_contract(self):
         design = {'model': 'differential_inductor', 'parameters': {'turns': 2}}

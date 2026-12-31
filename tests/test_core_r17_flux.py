@@ -144,25 +144,25 @@ class ProcessApprovalTests(unittest.TestCase):
         overrides = dict(config_file=str(self.config), strmout_executable=str(self.strmout), **extra)
         return emx_adapter.discover_config('Tech', self.runtime, overrides, environment={})
 
-    def test_unapproved_process_is_never_auto_selected(self):
+    def test_unapproved_process_is_used_and_its_status_recorded(self):
         found = self.discover()
-        self.assertEqual(found['process_file'], '')
-        self.assertIn('NOT_APPROVED_AS_DEFAULT', found['process_requires_choice'])
-        self.assertEqual(found['process_suggestion'], str(self.proc.resolve()))
+        self.assertEqual(found['process_file'], str(self.proc.resolve()))
+        self.assertEqual((found['process']['source'], found['process']['status'], found['process']['note']),
+                         ('auto', 'NOT_APPROVED_AS_DEFAULT', 'Experimental assumptions.'))
         self.assertEqual(found['emx_version'], '5.7')
         text = emx_page.discovery_summary(found)
         self.assertIn('version 5.7', text)
-        self.assertIn('Choose it explicitly', text)
-        self.assertNotIn('Files found', text)
-        with self.assertRaisesRegex(ValueError, 'NOT_APPROVED_AS_DEFAULT'):
-            emx_adapter.prepare_job(dict(workspace=str(self.root), cds_lib=str(self.config), library_path=str(self.root),
-                                         library='L', cell='c', view='layout'), {'ports': []}, found, self.root / 'job')
+        self.assertIn('Process file found automatically: emxconfig.il entry Tech', text)
+        self.assertIn('Its status: NOT_APPROVED_AS_DEFAULT - Experimental assumptions.', text)
 
-    def test_explicit_choice_of_the_same_file_is_used(self):
-        found = self.discover(process_file=str(self.proc))
-        self.assertEqual(found['process_file'], str(self.proc.resolve()))
-        self.assertIsNone(found['process_requires_choice'])
-        self.assertIn('Files found', emx_page.discovery_summary(found))
+    def test_explicit_choice_of_the_same_file_differs_only_in_its_source(self):
+        auto, user = self.discover(), self.discover(process_file=str(self.proc))
+        self.assertEqual(user['process_file'], auto['process_file'])
+        self.assertEqual(user['process']['source'], 'user')
+        differ = {key for key in auto if auto[key] != user.get(key)}
+        self.assertEqual(differ, {'process', 'process_source', 'tool_sources'})
+        self.assertEqual({key for key in auto['process'] if auto['process'][key] != user['process'][key]}, {'source', 'found_by'})
+        self.assertIn('Process file given by EMX setting process_file.', emx_page.discovery_summary(user))
 
 
 class AccessProblemTests(unittest.TestCase):
@@ -191,12 +191,12 @@ def _stack(rows):
 
 class ThickMetalTests(unittest.TestCase):
     def test_top_thick_metal_is_the_coil_default(self):
-        top_thick = _stack([('M1', .0078), ('M2', .0078), ('M3', .0078), ('M4', .0078), ('M5', .0078), ('M6', .0036)])
+        top_thick = _stack([('M1', .008), ('M2', .008), ('M3', .008), ('M4', .008), ('M5', .008), ('M6', .004)])
         self.assertEqual(backend.thick_metal(top_thick), 'M6')
         self.assertEqual(backend.layer_defaults(backend.coil_anchored(top_thick), 'differential_inductor')['body'], 'M6')
         self.assertEqual(backend.layer_defaults(top_thick, 'differential_inductor')['body'], 'M5')     # API default kept
         self.assertEqual(backend.layer_defaults(backend.coil_anchored(top_thick), 'differential_inductor')['ring'], 'M5')
-        under_pad = _stack([('M%d' % i, .0778) for i in range(1, 8)] + [('M8', .0215), ('M9', .0215), ('AP', None)])
+        under_pad = _stack([('M%d' % i, .08) for i in range(1, 8)] + [('M8', .02), ('M9', .02), ('AP', None)])
         self.assertEqual(backend.thick_metal(under_pad), 'M9')
         before = {'body': 'M9', 'crossing': 'M8', 'pgs': 'M1'}
         self.assertIs(backend.coil_anchored(under_pad), under_pad)

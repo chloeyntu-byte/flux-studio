@@ -9,7 +9,7 @@
     "technology": "generic"
   },
   "design": {
-    "model": "transformer_implicit"
+    "model": "differential_inductor"
   },
   "config": {
     "mode": "sweep",
@@ -24,7 +24,7 @@
         ]
       },
       {
-        "name": "inner_width",
+        "name": "width",
         "sampling": "choices",
         "values": [
           4,

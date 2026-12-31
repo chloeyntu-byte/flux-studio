@@ -5,7 +5,7 @@ import tempfile
 import tkinter as tk
 import unittest
 from unittest.mock import patch
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 
 @unittest.skipUnless(os.environ.get('DISPLAY'), 'requires a private X display')
 class ThemeSmoke(unittest.TestCase):

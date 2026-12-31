@@ -12,13 +12,13 @@ import sys
 ROOT = Path(__file__).resolve().parent
 _PPM = b'P6\n1 1\n255\n\0\0\0'
 _CORE_MODULES = ('app', 'backend', 'cadence', 'cell_lifecycle', 'emx_adapter',
-                 'emx_campaign', 'emx_charts', 'emx_page', 'emx_search', 'evidence',
+                 'emx_campaign', 'emx_chart_pages', 'emx_history', 'emx_history_panel', 'emx_charts', 'emx_page', 'emx_search', 'evidence',
                  'flux_results', 'geometry', 'passive_symmetric', 'result_data',
                  'runtime_config', 'structures', 'technology')
 _VIDEO_MODULES = ('optimization_video', 'video_animation', 'video_chart',
                   'video_encoder', 'video_images', 'video_layout', 'video_player',
                   'video_raster')
-_VIDEO_RESOURCES = ('video_font_atlas.json.zlib', 'video_font_LICENSE.txt')
+_VIDEO_RESOURCES = ('video_font_atlas.json', 'video_font_LICENSE.txt')
 
 
 def _tk_checks(add, probe_display, tk_patchlevel, tk_photo):

@@ -147,12 +147,28 @@ procedure(snpfitDrawCenterWires(cv)
       wires=snpfitWire(cv points)
       unless(wires error("Cannot create center-path wire %d\n" index))
       snpfitLabel(cv wires car(points) snpfitNetName(car(row)))
+      index=index+1
+    )
+  )
+)
+; Virtuoso joins collinear wires and splits them again where a third wire meets them, when a wire is drawn and when the
+; schematic is checked, so the figures a wire call returns are not the segments that are saved.  Each planned segment is
+; therefore tagged from the checked drawing.
+procedure(snpfitTagCenterWires(cv)
+  let((index segment points fig)
+    index=0
+    foreach(row snpfitVisualWires
+      points=snpfitRoutePoints(cv row)
       segment=0
-      foreach(fig wires
-        dbReplaceProp(fig "snpfitVisualKind" "string" "wire")
-        dbReplaceProp(fig "snpfitVisualIndex" "int" index)
-        dbReplaceProp(fig "snpfitVisualSegment" "int" segment)
-        segment=segment+1
+      while(cdr(points)
+        fig=car(setof(v cv~>shapes v~>objType=="line" && car(v~>lpp)=="wire" &&
+          (equal(v~>points list(car(points) cadr(points))) || equal(reverse(v~>points) list(car(points) cadr(points))))))
+        when(fig
+          dbReplaceProp(fig "snpfitVisualKind" "string" "wire")
+          dbReplaceProp(fig "snpfitVisualIndex" "int" index)
+          dbReplaceProp(fig "snpfitVisualSegment" "int" segment)
+        )
+        points=cdr(points) segment=segment+1
       )
       index=index+1
     )
@@ -458,6 +474,10 @@ procedure(snpfitBuild()
     dbReplaceProp(cv "snpfitCircuitHash" "string" snpfitCircuitHash)
     dbReplaceProp(cv "snpfitVisualPlanHash" "string" snpfitVisualPlanHash)
     schCheck(cv)
+    when(snpfitHasVisual
+      snpfitTagCenterWires(cv)
+      schCheck(cv)
+    )
     unless(integerp(cv~>connectivityLastUpdated) error("Schematic extraction failed; see check diagnostics\n"))
     dbSave(cv)
     dbClose(cv)

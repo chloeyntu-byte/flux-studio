@@ -120,10 +120,44 @@ def resolve_selection(selection):
     raise ValueError('{} does not exist.'.format(path))
 
 
+def folder_access(paths, limit=3.0):
+    """{path: (exists, readable, writable)} for this user.  A folder that does not answer within ``limit`` seconds in all
+    (a dead network mount) counts as missing, so that one bad library never holds up the others."""
+    import threading
+    import time
+    found = {}
+
+    def look(path):
+        exists = _is_dir(path)
+        found[path] = (exists, exists and os.access(path, os.R_OK | os.X_OK), exists and os.access(path, os.W_OK | os.X_OK))
+    threads = [threading.Thread(target=look, args=(path,), daemon=True) for path in dict.fromkeys(str(p) for p in paths)]
+    for thread in threads:
+        thread.start()
+    end = time.monotonic() + limit
+    for thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+    return {str(path): found.get(str(path), (False, False, False)) for path in paths}
+
+
 def library_choices(cds_lib):
-    """The libraries of a cds.lib as [{name, path, exists}], and the parse warnings."""
+    """The libraries of a cds.lib as [{name, path, exists, readable, writable}], those this user can write to first, and
+    the parse warnings.  No library is opened: a missing, locked or foreign one costs nothing."""
     libraries, warnings = parse_cds_lib(cds_lib)
-    return [dict(name=name, path=str(path), exists=_is_dir(path)) for name, path in libraries.items()], warnings
+    access = folder_access(libraries.values())
+    rows = [dict(zip(('exists', 'readable', 'writable'), access[str(path)]), name=name, path=str(path))
+            for name, path in libraries.items()]
+    return sorted(rows, key=lambda row: (not (row['readable'] and row['writable']), not row['readable'])), warnings
+
+
+def start_library(cds_lib, choices, recent=()):
+    """The library to load at the start without asking: the one last used from this cds.lib (``recent``:
+    site_detect.recent), else the only one this user can write to, else None."""
+    usable = [row['name'] for row in choices if row['readable'] and row['writable']]
+    real = os.path.realpath(str(cds_lib))
+    for row in recent:
+        if os.path.realpath(row['cds_lib']) == real and row['library'] in usable:
+            return row['library']
+    return usable[0] if len(usable) == 1 else None
 
 
 def describe_library(entry):

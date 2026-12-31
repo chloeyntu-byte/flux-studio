@@ -25,6 +25,7 @@ from _vendor.vco_shared import edautil
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -184,6 +185,48 @@ def spectre_command():
     return cadence_env(), exe
 
 
+def spectre_environment():
+    """The environment for a Spectre child.  Without a site setup the launcher picks its 32-bit binary, which needs
+    libraries a 64-bit machine rarely has; an explicit choice wins."""
+    environment = dict(os.environ)
+    environment.setdefault('CDS_AUTO_64BIT', 'ALL')
+    return environment
+
+
+def spectre_problem():
+    """Why Spectre does not run here ('' when it does, or when there is none and the check is skipped): one resistor is
+    simulated, so that a missing library or licence shows before a long solve and not after it."""
+    found = spectre_command()
+    if found is None:
+        return ''
+    import tempfile
+    import command_hook
+    env, exe = found
+    with tempfile.TemporaryDirectory(prefix='flux-spectre-') as folder:
+        os.chmod(folder, 0o755)
+        Path(folder, 'tb.scs').write_text('simulator lang=spectre\nV1 (a 0) vsource dc=1\nR1 (a 0) resistor r=1\nop1 dc\n')
+        cmd = '%scd %s && %s tb.scs -format psfascii -raw psf +log spectre.log 2>&1' % (
+            ('source %s >/dev/null 2>&1; ' % shlex.quote(str(env))) if env else '', shlex.quote(folder), shlex.quote(str(exe)))
+
+        def attempt(argv, environment, timeout):
+            try:
+                done = subprocess.run(argv, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return 'no answer within %g s' % timeout
+            lines = [line.strip() for line in done.stdout.decode('utf-8', 'replace').splitlines() if line.strip()]
+            told = [line for line in lines if re.search(r'error|fatal|licen', line, re.I) and 'error found by spectre' not in line] or lines[-1:]
+            return '' if done.returncode == 0 else 'exit %s%s' % (done.returncode, ': ' + told[0][:300] if told else '')
+        problem = attempt(['bash', '-c', cmd], spectre_environment(), 180)
+        if problem and command_hook.prefix('spectre'):          # it may run only where the wrapper takes it
+            problem = attempt(command_hook.wrap_argv(['bash', '-c', command_hook.RESTORE_SHELL + cmd], 'spectre'),
+                              command_hook.wrap_environment(spectre_environment(), 'spectre'), None)
+    if not problem:
+        return ''
+    return 'Spectre does not run (%s; %s).%s' % (exe, problem, '' if env else
+        ' No Cadence environment script was found: set TFGEN_CADENCE_ENV or flux_config.sh.')
+
+
 def cadence_env():
     """The Cadence environment script for Spectre: the same discovery as the EMX / Virtuoso children
     (runtime_config.cadence_env_file: TFGEN_CADENCE_ENV, flux_config.sh) with a cadence_bridge_env.sh beside the Flux folder or on PATH as the
@@ -223,7 +266,10 @@ def spectre_q(snp, names, pair, ground, band_ghz, work, required=None):
         ('source %s >/dev/null 2>&1; ' % env) if env else '', work, exe)
     import command_hook
     words = command_hook.prefix('spectre')
+    if words:
+        cmd = command_hook.RESTORE_SHELL + cmd
     done = subprocess.run(command_hook.wrap_argv(['bash', '-c', cmd], 'spectre'), check=False,
+                          env=command_hook.wrap_environment(spectre_environment(), 'spectre'),
                           stderr=subprocess.PIPE if words else None)
     code = done.returncode
     if words and code and not (work / 'spectre.out').exists():       # the redirect of cmd never ran

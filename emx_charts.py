@@ -9,6 +9,7 @@ import math
 from emx_search import SearchSpace, metric_specs, parse_metric_key
 
 METRICS = ('L', 'Q', 'Lp', 'Ls', 'k', 'Qp', 'Qs')
+FREQUENCY = '@frequency'            # as x: every result is a curve over the simulated frequencies
 
 
 def _rows(rows):
@@ -17,6 +18,11 @@ def _rows(rows):
 
 def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _categorical(field, values):
+    return (str(field.get('type', '')).lower() in ('bool', 'boolean', 'enum', 'choice', 'select', 'string', 'str')
+            or bool(field.get('options') or field.get('choices')) or any(not _finite(v) for v in values))
 
 
 def axis_options(source, config, rows):
@@ -35,9 +41,7 @@ def axis_options(source, config, rows):
             dimensions[groups[group]]['names'].append(name)
             continue
         values = list(sampled[name])
-        field = fields.get(name, {})
-        category = str(field.get('type', '')).lower() in ('bool','boolean','enum','choice','select','string','str') or bool(field.get('options') or field.get('choices')) or any(not _finite(v) for v in values)
-        dim = {'names': [name], 'values': values, 'categorical': category}
+        dim = {'names': [name], 'values': values, 'categorical': _categorical(fields.get(name, {}), values)}
         if group:
             groups[group] = len(dimensions)
         dimensions.append(dim)
@@ -163,6 +167,54 @@ def _triangulate(points):
     return result, ''
 
 
+def _short(value):
+    return 'auto' if value is None else '%.6g' % value if _finite(value) else str(value)
+
+
+def _order(value):
+    return (0, value, '') if _finite(value) else (1, 0, str(value))
+
+
+def _frequency_curves(out, spec, source, options, rows):
+    """One curve per completed result: ``y`` over frequency, named by the values that were varied."""
+    metric = spec.get('y')
+    if metric not in options['metrics']:
+        raise ValueError('choose an available metric')
+    unit = ' (nH)' if parse_metric_key(metric)[0] in ('L', 'Lp', 'Ls') else ''
+    out.update(type='line', x_label='Frequency (GHz)', y_label=metric + unit)
+    fields = {f['name']: f for f in (source or {}).get('fields', [])}
+    names = options['parameters']
+    done = [r for r in rows if r.get('status') == 'completed' and r.get('id') is not None]
+    done.sort(key=lambda r: [_order((r.get('values') or {}).get(n)) for n in names])
+    used = set()
+    for row in done:
+        points, gap = [], False
+        samples = [s for s in row.get('metrics') or [] if _finite(s.get('frequency_hz')) and s['frequency_hz'] > 0]
+        for sample in sorted(samples, key=lambda s: s['frequency_hz']):
+            value = sample.get(metric)
+            if not _finite(value):
+                gap = bool(points)                 # a point without a value breaks the line, nothing is bridged
+                continue
+            points.append({'x': sample['frequency_hz'] / 1e9, 'y': value, 'id': str(row['id']), 'gap_before': gap})
+            gap = False
+        if not points:
+            continue
+        values = row.get('values') or {}
+        label = ', '.join('%s=%s' % (fields.get(n, {}).get('label') or n.replace('_', ' '), _short(values[n]))
+                          for n in (names or values) if n in values) or str(row['id'])
+        if label in used:
+            label += ' · %s' % row['id']
+        used.add(label)
+        out['series'].append({'label': label, 'key': str(row['id']), 'points': points})
+        out['points'].extend(points)
+    return out
+
+
+def fits_mode(spec, mode):
+    """Whether a chart can show the results of a run of this mode; curves over frequency show any run."""
+    return spec.get('x') == FREQUENCY or spec.get('mode', mode) == mode
+
+
 def build_chart(spec, source, config, rows, pareto_ids=None):
     """Project the frozen campaign. Raises ValueError for invalid chart specs.
 
@@ -171,11 +223,16 @@ def build_chart(spec, source, config, rows, pareto_ids=None):
     """
     options = axis_options(source, config, rows)
     mode = config.get('mode', 'sweep')
-    if spec.get('mode', mode) != mode or mode not in ('sweep', 'optimize'):
-        raise ValueError('chart mode does not match campaign')
+    if mode not in ('sweep', 'optimize'):
+        raise ValueError('unknown run mode %s' % mode)
+    if not fits_mode(spec, mode):
+        raise ValueError('This chart shows %s results and the results here are from %s: remove it or choose Edit to change it.'
+                         % (('optimization', 'a sweep') if mode == 'sweep' else ('sweep', 'an optimization')))
     rows = _rows(rows)
     out = {'type': None, 'series': [], 'points': [], 'x_label': '', 'y_label': '',
            'color_label': '', 'z_label': '', 'triangles': [], 'x_grid': [], 'y_grid': [], 'x_ticks': [], 'y_ticks': [], 'notes': [], 'conflicts': []}
+    if spec.get('x') == FREQUENCY:
+        return _frequency_curves(out, spec, source, options, rows)
     if mode == 'optimize':
         objectives = options['objectives']
         if len(objectives) < 1:
@@ -222,7 +279,10 @@ def build_chart(spec, source, config, rows, pareto_ids=None):
         # Resolve paired axes independently because the chosen parameter may differ.
         space = SearchSpace((source or {}).get('fields', []), config.get('axes', []))
         sampled = {name: values for dim in space._axes for name, values in dim}
-        xdim = dict(xdim, values=list(sampled[x]))
+        fields = {f['name']: f for f in (source or {}).get('fields', [])}
+        own = lambda name: dict(dims[lookup[name]], values=list(sampled[name]),
+                                categorical=_categorical(fields.get(name, {}), sampled[name]))
+        xdim = own(x)
         heatmap = len(dims) == 3 or (len(dims) == 2 and spec.get('style') != 'line')
         out.update(type='heatmap' if heatmap else 'line', x_label=_parameter_label(source, x),
                    y_label=_label(metric, frequency), x_ticks=_ticks(xdim))
@@ -231,7 +291,7 @@ def build_chart(spec, source, config, rows, pareto_ids=None):
             sl = spec.get('slice')
             if gy not in lookup or lookup[gy] == xi:
                 raise ValueError('heatmap requires distinct x and grid_y')
-            gdim = dict(dims[lookup[gy]], values=list(sampled[gy]))
+            gdim = own(gy)
             if len(dims) == 3:
                 if sl not in lookup or len({xi, lookup[gy], lookup[sl]}) != 3 or 'slice_value' not in spec:
                     raise ValueError('heatmap requires distinct x, grid_y, slice and slice_value')

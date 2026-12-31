@@ -78,7 +78,8 @@ def complete_sizes(parameters, schema, own_sizes=None, defaults=None):
     give takes the user's draft of the same structure (``own_sizes``) when it has a value, else -- for the choices
     (leg quantization, lead styles, shapes) -- the structure's own default (``defaults``, then the field default),
     never the compatibility fallback meant for old design files.  Sizes the draft does not hold are left for the
-    import, which fills the structure defaults.  Returns (parameters, [size names taken from the draft])."""
+    import, which fills the structure defaults; a size that can follow the coil (``auto``: PGS / ring extent) is given
+    as None, which is the automatic size.  Returns (parameters, [size names taken from the draft])."""
     out = dict(parameters or {})
     taken = []
     for name, entry in (schema or {}).items():
@@ -86,6 +87,9 @@ def complete_sizes(parameters, schema, own_sizes=None, defaults=None):
             continue
         value = (own_sizes or {}).get(name)
         if value in (None, ''):
+            if (entry or {}).get('auto'):
+                out[name] = None
+                continue
             if is_size_field(entry):
                 continue
             value = (defaults or {}).get(name, (entry or {}).get('default'))
@@ -191,9 +195,15 @@ def baseline_design(entry, model, parameters, given_model, given_parameters, giv
         roles = definition['layer_roles']
         same = given_model in (None, model)
         # the import keeps the parameters the model has (a legacy ring_gap is dropped, app._handoff_source)
-        known = {f['name'] for f in flux_api._models()[given_model or model]['parameter_schema']}
-        imported = flux_api.normalize({'model': given_model or model, 'parameters': {
-            k: v for k, v in (given_parameters or {}).items() if k in known}}, stored=True)['parameters']
+        known = {f['name']: flux_api._field_entry(f, given_model or model)
+                 for f in flux_api._models()[given_model or model]['parameter_schema']}
+        given_parameters = {k: v for k, v in (given_parameters or {}).items() if k in known}
+        free = not any(is_size_field(known[k]) for k in given_parameters)
+        if free:
+            # a hand-off without geometry is a new design (complete_sizes): these follow the coil
+            given_parameters.update({k: None for k, f in known.items() if f.get('auto')})
+        imported = flux_api.normalize({'model': given_model or model, 'parameters': given_parameters},
+                                      stored=True)['parameters']
         given_layers = dict(given_layers or {})
         if same:
             params = imported
@@ -219,11 +229,14 @@ def baseline_design(entry, model, parameters, given_model, given_parameters, giv
         draft = backend.draft_layers(model, values, source_params, roles)
         layers, filled = backend.complete_layers(backend.normalize_design(
             {'model': model, 'parameters': source_params, 'layers': draft, 'library': '', 'cell': ''}), entry, roles)
-        if 'tap' in filled:
-            layers = backend.derive_tap_layer({'model': model, 'parameters': dict(parameters or params),
-                                               'layers': layers, 'library': '', 'cell': ''}, entry)['layers']
+        filled = [role for role in filled if role in backend.automatic_roles(model)]
+        if filled:
+            layers = backend.derive_tap_layer({'model': model, 'parameters': dict(parameters or params), 'layers': layers,
+                                               'library': '', 'cell': ''}, entry, filled, source_params)['layers']
     except (ValueError, KeyError):
         return None
+    if free and same:
+        params = backend.fit_linked_ring(entry, params, layers)[0]
     out = {'model': model, 'parameters': params, 'layers': layers}
     if same and given_leg_pins:
         out['leg_pins'] = copy.deepcopy(given_leg_pins)

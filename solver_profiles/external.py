@@ -221,8 +221,8 @@ class ExternalProfile(em_solver.SolverProfile):
     def ground_note(self, include_grounds, count):
         if not include_grounds:
             return 'Ground pins are defined as ports but not in the output (include list), as in EMX.'
-        return ('Ground pins are in the output (all ports), so the S file has {} ports; L/Q use the signal ports with the '
-                'ground ports as further ports.'.format(count))
+        return ('Ground pins are in the output (all ports), so the S file has {} ports; L/Q hold '
+                'the ground ports at 0 V.'.format(count))
 
     def record_extras(self, settings):
         return dict(result_pattern=settings['result_pattern'], label=settings['label'])

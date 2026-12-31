@@ -1,6 +1,6 @@
 """Plot original samples without smoothing or substituting interpolated data."""
 from pathlib import Path
-import fieldwork_tk as fw
+from _vendor.vco_shared.uikit import fieldwork_tk as fw
 fw.apply_matplotlib()
 import numpy as np
 

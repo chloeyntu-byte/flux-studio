@@ -63,14 +63,13 @@ import math
 import os
 import re
 import shlex
-try:
-    from _vendor.vco_shared import vcoif
-except ImportError:          # edition without that package: the same rules
-    import interface_hash as vcoif
+from _vendor.vco_shared import vcoif
 
 import geometry as geo
 import jobfiles
 import leg_pins
+import leg_branches
+import passive_join
 from technology import drawing_grid
 
 SCHEMA = 'flux.assembly.v1'
@@ -551,21 +550,11 @@ COIL_EXCLUDED_FEATURES = ('leg_stub', 'leg_transition', 'assembly_leg', 'pgs_ris
 
 
 def winding_bounds(geometry, transform):
-    """Outline of the winding body: the square / octagon the turns are drawn in, from the generator's
-    own body_extent (outer half width) around the coil centre, in the TOP frame.  Terminal leads, crossing-tagged
-    lead pieces, via landings outside the turns, legs, TAP leads, PGS and its lead are not part of it."""
-    metrics = geometry.get('metrics') or {}
-    extent = metrics.get('body_extent')
-    if not isinstance(extent, (int, float)) or extent <= 0:
-        return None
-    cx, cy = (metrics.get('octagonal_center') or [0.0, 0.0])[:2]
-    box = [[cx - extent, cy - extent], [cx + extent, cy + extent]]
-    turns = _bounds([p for p in geometry.get('polygons', []) if p.get('feature') == 'winding_turn'])
-    if turns:
-        # a generator whose body_extent also covers side return / terminal lines
-        # -> the winding turns themselves, never more than body_extent.
-        box = [[max(box[0][0], turns[0][0]), max(box[0][1], turns[0][1])], [min(box[1][0], turns[1][0]), min(box[1][1], turns[1][1])]]
-    return transform.box(box)
+    """Outline of the winding body in the TOP frame: geometry.winding_bounds from body_extent, so the coil_bounds of a
+    same-side pair of two or more turns keep the lead crossing below the turns."""
+    extent = (geometry.get('metrics') or {}).get('body_extent')
+    box = geo.winding_bounds(geometry, extent) if extent else None
+    return transform.box(box) if box else None
 
 
 def coil_bounds(polygons):
@@ -583,6 +572,28 @@ def _bounds(polygons):
 
 def _box(points):
     return geo._bbox(points)
+
+
+def check_widths(polygons, technology):
+    """Shapes drawn wider than their metal allows, whatever drew them.  Metal that is too wide only where several
+    shapes overlap is left to the mask checks of the structures and to the foundry DRC."""
+    most = {layer['name']: geo._rule_number(layer, 'max_width') for layer in technology.get('layers', [])}
+    worst = {}
+    for poly in polygons:
+        limit = most.get(poly['layer']) or 0
+        if limit <= 0 or len(poly['points']) < 3:
+            continue
+        # smallest extent over the four drawing directions; a bent run in one polygon is as wide as its stroke
+        extents = [(max(nx * x + ny * y for x, y in poly['points']) - min(nx * x + ny * y for x, y in poly['points'])) / math.hypot(nx, ny)
+                   for nx, ny in ((1, 0), (0, 1), (1, 1), (1, -1))]
+        bent = len(poly.get('centerline') or ()) > 2 and poly.get('path_piece') is None
+        width = min(min(extents), float(poly['width'])) if bent and poly.get('width') else min(extents)
+        key = (poly['layer'], poly.get('instance'), poly.get('feature') or poly.get('part'))
+        if width > limit + 1e-6 and width > worst.get(key, (0, 0))[0]:
+            worst[key] = (width, limit)
+    return [_error('assembly_metal_width', 'On %s, %s%s is %.3f um wide; the PDK allows %.3f um.' % (
+        layer, '%s ' % owner if owner else '', feature, width, limit), owner, layer=layer, part='assembly')
+        for (layer, owner, feature), (width, limit) in sorted(worst.items(), key=str)]
 
 
 def check_clearance(polygons, vias, technology, limit=200):
@@ -608,6 +619,8 @@ def check_clearance(polygons, vias, technology, limit=200):
             for second in keys[i + 1:]:
                 for poly, box in owners[first]:
                     for other, obox in owners[second]:
+                        if passive_join.meets(poly, other):
+                            continue
                         width = max(float(poly.get('width') or 0), float(other.get('width') or 0))
                         run = max(box[2] - box[0], box[3] - box[1], obox[2] - obox[0], obox[3] - obox[1])
                         clearance = geo._spacing(rule, width, run, False)
@@ -642,6 +655,13 @@ def check_clearance(polygons, vias, technology, limit=200):
                 errors.append(_error('assembly_' + clash, 'Vias of %s and %s on %s conflict (%s).'
                                      % (a.get('instance'), b.get('instance'), a['cut_layer'], clash)))
     return errors, warnings
+
+
+def passive_registry_leg(records, magnet, terminal):
+    """The Flux pin ID of a joined terminal (standard port or pin ID)."""
+    import passive_registry
+    model = next(r['model'] for r in records if r['name'] == magnet)
+    return passive_registry.resolve_leg(model, terminal)
 
 
 def _rect_points(box):
@@ -792,13 +812,8 @@ def _contract_leg_layers(constraints, tech, contract, warnings):
     leg layers unconstrained and warn (there is no default)."""
     if not contract or constraints.get('leg_layers') or constraints.get('leg_shadow_layers'):
         return
-    try:
-        import layer_roles
-    except ImportError:       # without the roles-file reader only declared constraints apply
-        found = None
-    else:
-        found = layer_roles.technology_constraints(tech)
-    found = found or contract_constraints(tech)
+    import layer_roles
+    found = layer_roles.technology_constraints(tech) or contract_constraints(tech)
     if found:
         constraints.update(found)
     else:
@@ -999,14 +1014,30 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                     warnings.append(_error('assembly_tap_lead_layer', 'TAP lead %s.%s is on %s (legs: %s); it is not a '
                                            'contract leg.' % (record['name'], leg['leg'], leg['layer'], ', '.join(layers)), record['name']))
     regions = leg_regions(records)
-    shapes = [(poly['layer'], poly['points'], poly.get('instance'), poly.get('part')) for poly in polygons if poly.get('instance')]
-    for via in vias:
-        for side in ('lower', 'upper'):
-            shapes.append((via[side], _rect_points(_via_metal(via, side)), via.get('instance'), via.get('part')))
+    def metal(polys, cuts):
+        found = [(poly['layer'], poly['points'], poly.get('instance'), poly.get('part')) for poly in polys if poly.get('instance')]
+        for via in cuts:
+            for side in ('lower', 'upper'):
+                found.append((via[side], _rect_points(_via_metal(via, side)), via.get('instance'), via.get('part')))
+        return found
+    shapes = metal(polygons, vias)
+    # Active itself declares the leg branches: below the legs they are no surprise to it (its keep-outs still hold).
+    undeclared = metal([q for q in polygons if q.get('branch') is None], [v for v in vias if v.get('branch') is None])
     shadow = set(constraints.get('leg_shadow_layers') or [])
+    automatic = {r['name']: r for r in records if r.get('shield_extents')}
+
+    def hint(instance, part, region):
+        """An automatic PGS reaches past the coil edge, where the legs start: the size that ends there."""
+        record = automatic.get(instance)
+        if part != 'pgs' or record is None or region['instance'] != instance:
+            return ''
+        x, y = record['origin']
+        edge = min(max(abs(px - x), abs(py - y)) for px, py in region['strip'])
+        return '  Its size is automatic (%.6g um, beyond the coil edge): give pgs_extent, %.6g um at most.' % (
+            record['shield_extents']['pgs_extent'], math.floor(edge / grid + 1e-6) * grid)
     if shadow:
         seen = set()
-        for layer, points, instance, part in shapes:
+        for layer, points, instance, part in undeclared:
             if layer not in shadow:
                 continue
             for region in regions:
@@ -1015,8 +1046,8 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                     if key not in seen:
                         seen.add(key)
                         errors.append(_error('assembly_leg_shadow', '%s %s on %s lies under leg %s.%s; %s under the legs '
-                                             'belong to Active.' % (instance, part, layer, region['instance'], region['leg'],
-                                                                    _layer_span(shadow)),
+                                             'belong to Active.%s' % (instance, part, layer, region['instance'], region['leg'],
+                                                                      _layer_span(shadow), hint(instance, part, region)),
                                              instance, layer=layer))
     all_keepouts = constraints.get('keepouts') or []
     # An Active top-metal contact strip (kind contact_strip) may reach between the legs; it is checked by its own
@@ -1088,7 +1119,7 @@ def check_constraints(records, polygons, vias, constraints, grid):  # noqa: C901
                                      % (area['bbox'], area['layer'], keep.get('name', keep['bbox'])), layer=area['layer']))
     if layers:
         # Any other metal of Passive in a leg's footprint (e.g. a leg widening) must be a declared Passive area.
-        for layer, points, instance, part in shapes:
+        for layer, points, instance, part in undeclared:
             if layer in layers or layer in shadow:
                 continue
             for region in regions:
@@ -1182,7 +1213,7 @@ def _same_line(a, b, tol=1e-6):
     return len(a) == len(b) and all(abs(p[0] - q[0]) <= tol and abs(p[1] - q[1]) <= tol for p, q in zip(a, b))
 
 
-def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
+def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name, branches=()):
     """Redraw overridden legs and place the assembly's own leg pins.
 
     ``overrides`` ``{leg: {path: [[x, y], ...] (instance frame, root first), width: um}}``: the leg is
@@ -1191,6 +1222,7 @@ def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
     transition is the plain overlap of the two (same net).  Only signal legs are overridden; TAP leads keep
     their length.  ``rows`` ``{leg: [pin]}``: pins with a declared rectangle (``bbox``) are drawn exactly
     there (the rectangle must lie on the leg metal); other pins are placed by leg_pins on the (new) leg.
+    ``branches``: side runs of the legs (leg_branches), drawn first, so a pin may lie on them.
     Returns ``{leg: leg record}`` of the drawn legs (instance frame) and appends the ports.
     """
     geometry = out['geometry']
@@ -1293,12 +1325,31 @@ def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
             drawn[leg_id] = dict(leg, centerline=line, length=_line_length(line), width=width, overridden=True,
                                  stub=leg['centerline'], transition=transition)
     legs = dict(plain, **drawn)
+    side = leg_branches.draw(geometry, branches, legs, out.get('design'), technology, errors, name)
+    if side:
+        geometry.setdefault('metrics', {})['leg_branches'] = side
     placed = []
     for leg_id, pins in (rows or {}).items():
         leg = legs.get(leg_id)
         if leg is None:
             terminal = next((p for p in geometry['ports'] if p['name'] == leg_id
                              and p.get('kind') == 'tap' and p.get('access_direction') == 'internal'), None)
+            lateral = [p for p in geometry['ports'] if p['name'] == leg_id and p.get('lateral')]
+            boxes = [pin.get('bbox') for pin in pins]
+            if lateral and all(boxes):
+                # A TAP that leaves sideways: a declared rectangle on the metal it already has is taken as it is.
+                metal = [q['points'] for q in geometry['polygons'] if q.get('part') == 'tap' and q['layer'] == lateral[0]['layer']
+                         and leg_id in (q.get('tap_terminal'), q.get('terminal_route'))]
+                off = [pin['name'] for pin, box in zip(pins, boxes) if not geo.rect_coverage([*box[0], *box[1]], metal)[0]]
+                if off:
+                    errors.append(_error('assembly_pin_off_metal', '%s: pin %s is not fully on the %s metal of the sideways TAP %s.'
+                                         % (name, ', '.join(off), lateral[0]['layer'], leg_id), name))
+                    continue
+                geometry['ports'] = [p for p in geometry['ports'] if not any(p is q for q in lateral)]
+                for pin, box in zip(pins, boxes):
+                    placed.append(dict(lateral[0], name=pin['name'], bbox=box, leg=leg_id, declared_bbox=True, custom_leg_pin=True,
+                                       access_direction='internal', contact='bottom', emx_contact='bottom'))
+                continue
             if terminal is not None and len(pins) == 1:
                 pin = pins[0]
                 # A tap without a lead can be named at its existing landing. It cannot be moved or extended.
@@ -1315,6 +1366,10 @@ def apply_leg_overrides(out, overrides, rows, technology, grid, errors, name):
         if leg_id not in drawn:
             geometry['ports'] = [p for p in geometry['ports'] if not (p['name'] == leg_id and not p.get('custom_leg_pin'))]
         for pin in pins:
+            found = leg_branches.port(side, leg_id, pin, geometry, grid)
+            if found:
+                placed.append(found)
+                continue
             try:
                 clean = leg_pins.normalize_layout({leg_id: [{k: v for k, v in pin.items() if k != 'bbox'}]})[leg_id][0]
             except ValueError as exc:
@@ -1571,13 +1626,16 @@ def add_pgs_riser(out, spec, technology, transform, errors, name):
     layers = out['design']['layers']
     layer = spec.get('layer', 'M2')
     width = float(spec.get('width', 2.0))
+    grid = drawing_grid(technology)
+    most = geo._rule_number(next((row for row in technology.get('layers', []) if row['name'] == layer), {}), 'max_width')
+    if most and width > most - 2 * grid:       # a wide run in the TOP's stack list must not make a lead above the rule
+        width = math.floor((most - 2 * grid) / (2 * grid) + 1e-6) * 2 * grid
     end = transform.inverse_point(spec['to'])
     start = [0.0, 0.0]
     if abs(end[0]) > 1e-9 and abs(end[1]) > 1e-9:
         # A declared pin off the coil axis (e.g. x = 15 beside the CT lead): along the axis out of the coil first
         #, then across to the pin column outside the coil, then to the pin.
         extent = float((geometry.get('metrics') or {}).get('body_extent') or 0.0)
-        grid = drawing_grid(technology)
         out_y = math.copysign(math.ceil((extent + width) / grid) * grid, end[1])
         if abs(out_y) >= abs(end[1]):
             errors.append(_error('assembly_pgs_riser', '%s: the PGS_GND pin %s lies inside the coil outline; the lead must leave '
@@ -1864,7 +1922,11 @@ def assembly_inputs_hash(assembly):
         out = {k: instance.get(k) for k in keep}
         out['origin'] = [float(v) for v in instance.get('origin') or [0, 0]]
         out['orientation'] = instance.get('orientation') or 'R0'
+        if instance.get('leg_branches'):
+            out['leg_branches'] = instance['leg_branches']
         return out
+    if assembly.get('joined'):                      # only then: the hash of every other assembly stays what it was
+        extra['joined'] = passive_join.groups(assembly['joined'])
     return digest(dict(extra, instances=[row(i) for i in assembly.get('instances') or []],
                        rings=ring_inputs(assembly), constraints=constraints, options=options))
 
@@ -1959,6 +2021,15 @@ def assemble(assembly, technology, flux_api=None):
     ring = next((r for r in rings if r['record']['role'] == 'gnd'), None)
     if options['reference'] == 'local' and ring is None and not errors:
         errors.append(_error('assembly_option', 'reference "local" needs a GND ring (role gnd).'))
+    try:
+        joined = passive_join.groups(assembly.get('joined'))
+    except ValueError as exc:
+        errors.append(_error('assembly_joined', 'joined: %s.' % exc))
+        return result
+    for group in joined:
+        for magnet, _terminal in group['terminals']:
+            if magnet not in names:
+                errors.append(_error('assembly_joined', 'The joined net %s names an unknown magnet %s.' % (group['net'], magnet)))
     polygons, vias, ports, records = [], [], [], []
     for instance in instances:
         name = instance['name']
@@ -1993,10 +2064,12 @@ def assemble(assembly, technology, flux_api=None):
                                       direct_legs=direct_legs(dict(instance, legs=overrides)))
             if layout is not None:
                 design['leg_pins'] = layout
-            out = flux_api.generate(design, technology, **replay)
+            with leg_pins.contacts_as_given():
+                out = flux_api.generate(design, technology, **replay)
             trial = []
             if out.get('ok'):
-                drawn = apply_leg_overrides(out, overrides, direct, tech, grid, trial, name)
+                drawn = apply_leg_overrides(out, overrides, direct, tech, grid, trial, name, [
+                    dict(b, path=[transform.inverse_point(p) for p in b['path_um']]) for b in instance.get('leg_branches') or []])
             found_errors = (out.get('errors') or []) + trial
             # Pins past a free end ask for a longer leg, whether leg_pins placed them (generate) or the assembly did
             # (a leg with declared rectangles or a redrawn leg).
@@ -2046,7 +2119,7 @@ def assemble(assembly, technology, flux_api=None):
         if options['contract']:
             # Contract section 2: the signal ports are exactly the declared connection points; an undeclared
             # default pin (L1, CTAP, ...) is not a Passive_TOP pin and does not enter EM (no-connect).
-            declared = _declared(instance)
+            declared = _declared(instance) | passive_join.pins(joined, name, out['model'])
             kept = []
             for port in out['geometry'].get('ports', []):
                 if port['name'] in declared or port.get('kind') == 'ground' or port['name'] in GROUND_DEFAULTS:
@@ -2080,9 +2153,15 @@ def assemble(assembly, technology, flux_api=None):
                             legs=_legs_frame(out['design'], technology, transform, flux_api, out.get('metrics'), drawn),
                             pins=[], no_connect=no_connect, pgs_riser=riser,
                             tap_ratios=out.get('tap_ratios') or {},
+                            **({'shield_extents': out['shield_extents']} if (out.get('metrics') or {}).get('auto_extents') else {}),
                             center_tap=bool(out['design']['parameters'].get('center_tap') or
                                             out['design']['parameters'].get('primary_center_tap') or
                                             out['design']['parameters'].get('secondary_center_tap'))))
+    if joined and not errors:
+        for group in joined:
+            group['terminals'] = [[m, passive_registry_leg(records, m, t)] for m, t in group['terminals']]
+        ports, result['joined'] = passive_join.draw(joined, polygons, vias, ports, tech,
+                                                    lambda code, message: errors.append(_error(code, message)))
     shared = set(options.get('shared_ground_nets') or [])
     instance_nets = {item['net'] for item in polygons + ports if item.get('instance')}
     instance_pins = {port['name'] for port in ports if port.get('instance')}
@@ -2141,6 +2220,7 @@ def assemble(assembly, technology, flux_api=None):
     if options['check_spacing']:
         found, _unused = check_clearance(polygons, vias, tech)
         errors.extend(found)
+    errors.extend(check_widths(polygons, tech))
     for box in [b for inst in instances for b in (((inst.get('pgs_riser') or {}).get('check_boxes') or [])
                                                   + (inst.get('pgs_check_boxes') or []))]:
         # every PGS_GND pin the TOP declares must be met by a PGS_GND pin of the assembly.
@@ -2172,6 +2252,8 @@ def assemble(assembly, technology, flux_api=None):
                                                vias=[v for v in vias if v.get('instance')],
                                                ports=[q for q in ports if q.get('instance')]), method='flux-exact')
     result['connectivity'] = dict(source='assembly geometry', **{k: v for k, v in connectivity.items() if k != 'pins'})
+    for row in result.get('joined') or []:           # the proof for a comparison that sees Passive_TOP as a black box
+        row['connected'] = (connectivity.get('nets') or {}).get(row['net'], {}).get('components') == 1
     if not connectivity['ok']:
         errors.append(_error('assembly_winding_disconnected', 'Real-metal connectivity: %s.' % '; '.join(connectivity['problems'][:4]),
                              problems=connectivity['problems']))
@@ -2607,6 +2689,8 @@ def solve_emx(passive, em_cell, result, source_context, run_dir, band_hz, f0_hz,
                 settings.setdefault('edge_um', 1.0)
             job = prepare_emx(passive, em_cell, result, source_context, settings,
                               attempt_dir / 'main', pairs=[row['pair'] for row in checks], companion='auto')
+            if job.get('process'):
+                receipt['process'] = copy.deepcopy(job['process'])
             runtime = source_context['runtime']
             if batch_size is None:
                 if before_solve is not None:
@@ -2668,7 +2752,7 @@ def solve_emx(passive, em_cell, result, source_context, run_dir, band_hz, f0_hz,
             return None, receipt
         if report['trusted'] and not report['errors']:
             receipt.update(selected=tier, status='trusted')
-            meta['numerics_selection'] = copy.deepcopy(receipt)
+            meta['numerics_selection'] = copy.deepcopy({k: v for k, v in receipt.items() if k != 'process'})
             _write_json(attempt_dir / 'nport.json', meta)
             _write_json(directory / 'nport.json', meta)
             _write_json(receipt_path, receipt)
@@ -2889,10 +2973,11 @@ def annotate_pins(passive, result, source_context):
     return dict(rectangles=len(rects), labels=names, run_dir=str(directory))
 
 
-def export_gds(library, cell, geometry, source_context, run_dir, passive=None):
+def export_gds(library, cell, geometry, source_context, run_dir, passive=None, overrides=None):
     """Stream a written cell (Passive_TOP, EM cell) to GDS with the native pin properties; returns the GDS path and its
     audit (pins and real-metal connectivity checked against ``geometry``).  With ``passive`` (write_oa's record)
-    the geometry must be the one written to that cell (nothing the check relies on is taken on trust)."""
+    the geometry must be the one written to that cell (nothing the check relies on is taken on trust).  ``overrides``:
+    the EMX options of the run; its explicit process file, layer map and tools are used here too."""
     if passive is not None and (passive.get('cell') != cell or raw_digest(geometry) != passive.get('geometry_hash')):
         raise ValueError('export_gds: the geometry is not the one written to %s (write_oa record).' % cell)
     import backend
@@ -2901,7 +2986,8 @@ def export_gds(library, cell, geometry, source_context, run_dir, passive=None):
     tech = entry['_tech']
     source = dict(library=library, cell=cell, view='layout', technology=entry['technology'], workspace=entry['workspace'],
                   cds_lib=entry['cds_lib'], library_path=tech['library_path'])
-    config = emx_adapter.discover_config(entry['technology'], source_context['runtime'])   # the one discovery (TFGEN_EMX_CONFIG > workspace > installation)
+    config = emx_adapter.discover_config(entry['technology'], source_context['runtime'],     # the one discovery (explicit choice >
+                                         emx_adapter.tool_choice(overrides))         # TFGEN_EMX_* > workspace > installation)
     import magconn
     config['conductor_stack'] = magconn.conductor_stack(tech)
     config.pop('shared_conductors', None)
@@ -3319,11 +3405,14 @@ def nport_metadata(job, result):
     inputs_fingerprint, inputs = job_fingerprint(job, result)
     solver = solver_record(job)
     solver_fingerprint = digest(solver)
-    return dict(schema=NPORT_SCHEMA, cell=job['source']['cell'], library=job['source']['library'],
+    # (how the process file was found is no part of the fingerprints: the same file is the same solve)
+    found = dict(process=copy.deepcopy(job['process'])) if job.get('process') else {}
+    return dict(found, schema=NPORT_SCHEMA, cell=job['source']['cell'], library=job['source']['library'],
                 passive_cell=(job.get('assembly') or {}).get('passive_cell'),
                 fingerprint=combined_fingerprint(inputs_fingerprint, solver_fingerprint), inputs_fingerprint=inputs_fingerprint,
                 interface_sections=result.get('interface_sections'), em_dep_hash=result.get('em_dep_hash'),
                 connectivity=_connectivity_summary(result, job),
+                **({'joined': copy.deepcopy(result['joined'])} if result.get('joined') else {}),
                 fingerprint_inputs=inputs, solver=solver, solver_fingerprint=solver_fingerprint,
                 touchstone=outputs.get('touchstone'), touchstone_sha256=(job.get('output_sha256') or {}).get('touchstone'),
                 port_count=len(ports), ports=ports, grounds=grounds, instances=instances,

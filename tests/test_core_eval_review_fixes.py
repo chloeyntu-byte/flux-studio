@@ -484,13 +484,13 @@ class P1JobDirectoriesRootForAnotherAccount(unittest.TestCase):
 
 @unittest.skipUnless(IS_ROOT, 'needs root')
 class P1JobDirectoriesSameAccount(unittest.TestCase):
-    """The design user running Flux itself (here root as root): <workspace>/<app>_runtime/jobs, opened by descriptor."""
+    """The design user running Flux itself (here root as root): <workspace>/flux_runtime/jobs, opened by descriptor."""
 
     def setUp(self):
         self.temp, self.ws = _tmp('flux-p1c2-')
         self.addCleanup(self.temp.cleanup)
         self.snapshot = {'workspace': str(self.ws), 'user': 'root'}
-        self.outer = self.ws / (cadence.ROOT.name + '_runtime')
+        self.outer = self.ws / ('flux_runtime')
 
     def test_levels_are_the_accounts_and_second_use_reuses_them(self):
         first = cadence.job_dir('generate', self.snapshot)
@@ -528,7 +528,7 @@ class P3ReceiptWorkspaceFromJobJson(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         install, workspace = scratch / 'flux', scratch / 'workspace'
         name, sha = '20261216-120000_generate_abcdef', 'a' * 64
-        folder = workspace / (install.name + '_runtime') / 'jobs' / name
+        folder = workspace / ('flux_runtime') / 'jobs' / name
         source = dict(library='Design', cell='Cur', technology='generic_a', workspace=str(workspace))
         folder.mkdir(parents=True)
         (folder / 'result.json').write_text(json.dumps(dict(source, ok=True, view='layout', geometry_hash=sha)))
@@ -602,6 +602,8 @@ class P2ColdStartHandoffWithoutLibrary(unittest.TestCase):
             entry = dict(name='ReviewDesign', available=True, technology=tech['technology'], workspace=str(base),
                          layers=tech['layers'],
                          model_default_layers={m['id']: backend.layer_defaults(tech, m['id']) for m in backend.models()})
+            said = []           # every status line: the live preview that follows writes its own
+            ui.status.trace_add('write', lambda *_: said.append(ui.status.get()))
             ui._result(0, 'library', ui.revision, True, entry)
             for _ in range(20):
                 root.update()
@@ -609,7 +611,7 @@ class P2ColdStartHandoffWithoutLibrary(unittest.TestCase):
             self.assertFalse(ui.pending_design, ui.status.get())
             self.assertEqual(ui.current_model, 'differential_inductor')
             self.assertEqual(int(ui.vars['turns'].get()), 3)
-            self.assertIn('Design loaded', ui.status.get())
+            self.assertIn('Design loaded', ' '.join(said))
             ui.destroy()
 
     def test_a_failed_application_keeps_the_pending_design(self):
@@ -818,7 +820,6 @@ class R1PrivilegedWritesInsideAJobDirectory(unittest.TestCase):
         ('emx_adapter.py', "sample['read_bytes']", 'a statistics key, not a call'),
         ('emx_adapter.py', "'read_bytes', 'write_bytes'", 'a statistics key, not a call'),
         ('passive_top.py', "sys.stdout", 'not file I/O'),
-        ('emx_adapter.py', "data = json.loads(marker.read_text(encoding='utf-8'))", 'CANDIDATE.json of the EMX installation, not a job file'),
     )
 
     def test_no_privileged_read_or_write_by_path_is_left_in_job_directories(self):
@@ -1286,11 +1287,14 @@ class R8GenerateAndCatalogueUseOneSnapshot(unittest.TestCase):
         self.assertIs(job.call_args.kwargs['runtime'], snapshot)
 
 
-class QuickModelPublicStubContract(unittest.TestCase):
-    """The quick-model fitter is not part of this edition: the stub keeps the result shape and never raises."""
+class QuickModelWithoutFitterContract(unittest.TestCase):
+    """Without a model fitter quick_model keeps its result shape and never raises."""
 
-    def test_stub_reports_fmp_unavailable_with_the_design_digest(self):
+    def test_reports_fmp_unavailable_with_the_design_digest(self):
         import flux_api
+        no_fitter = patch.dict(os.environ, {'FLUX_FMP_ROOT': ''})      # named but empty: no search
+        no_fitter.start()
+        self.addCleanup(no_fitter.stop)
         design = dict(model='differential_inductor', parameters={})
         out = flux_api.quick_model(design)
         self.assertEqual(out['status'], 'fmp_unavailable')

@@ -457,7 +457,7 @@ class PacksCommandTests(PackTestCase):
         self.assertEqual(json.loads(output.read_text())['geometry']['metrics']['variant'], 'wide')
         missing = self.run_cli(*arguments, disable=True)
         self.assertEqual(missing.returncode, 2)
-        self.assertIn('structure pack', missing.stderr)
+        self.assertIn('Pack example_tapped_inductor.passive is not installed', missing.stderr)
 
 
 if __name__ == '__main__':

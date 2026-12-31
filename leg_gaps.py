@@ -143,10 +143,13 @@ def _vertical_run(geometry, port):
     far = y0 if down else y1
     polys = [poly for poly in geometry.get('polygons', []) if poly.get('points') and poly['layer'] == port['layer']
              and poly.get('net') == port.get('net')]
+    boxes = [(poly['points'], common._bbox(poly['points'])) for poly in polys]
     side = 0.01
 
     def metal(point):
-        return any(common._point_inside(point, poly['points']) for poly in polys)
+        x, y = point
+        return any(box[0] - 1e-6 <= x <= box[2] + 1e-6 and box[1] - 1e-6 <= y <= box[3] + 1e-6 and
+                   common._point_inside(point, points) for points, box in boxes)
     step = max(1e-3, (x1 - x0) / 20)
     sign = 1 if down else -1
     y, near = far, far

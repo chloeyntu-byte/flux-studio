@@ -15,6 +15,7 @@ CT, P1 / P2 / S1 / S2 / PCT / SCT) next to the Flux pin IDs.
 import copy
 
 import passive_registry as reg
+import structures
 
 GENERATE_SCHEMA = 'flux.passive.generate.v1'
 INTERFACE_SCHEMA = 'flux.passive.interface_assembly.v1'
@@ -61,7 +62,7 @@ def generate(cls, structure, params, legs=None, pgs=None, ring=None, technology=
         out['errors'].append(dict(code='unknown_class', message='Unknown passive class %r.' % cls))
         return out
     if structure not in reg.STRUCTURE_DATA:
-        out['errors'].append(dict(code='unknown_structure', message='Structure %r is not registered.' % structure))
+        out['errors'].append(dict(code='unknown_structure', message='Structure %s is not available. %s' % (structure, structures.missing_pack(structure))))
         return out
     if reg.structure_class(structure) != cls:
         out['errors'].append(dict(code='class_mismatch', message='%s is a %s, not a %s.'

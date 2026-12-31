@@ -18,11 +18,11 @@ def write(path, freq, s):
         lines.append(' '.join('%.16g' % v for v in values))
     Path(path).write_text('\n'.join(lines)+'\n', encoding='utf-8')
 
-def rlc(freq):
+def rlc(freq, l=1.8e-9, r=2.5, c=18e-15):
     w = 2*np.pi*freq
-    g = 1/(2.5+1j*w*1.8e-9)
+    g = 1/(r+1j*w*l)
     y = np.zeros((len(freq),2,2), complex)
-    y[:,0,0] = y[:,1,1] = g + 1j*w*18e-15
+    y[:,0,0] = y[:,1,1] = g + 1j*w*c
     y[:,0,1] = y[:,1,0] = -g
     return np.linalg.solve(np.eye(2)+50*y, np.eye(2)-50*y)
 
@@ -60,22 +60,22 @@ if __name__ == '__main__':
     campaign = root/'campaign'
     campaign.mkdir(exist_ok=True)
     axis = [dict(name='inner_diameter', sampling='choices', values=[80,110,140]),
-            dict(name='inner_width', sampling='choices', values=[4,8,12])]
+            dict(name='width', sampling='choices', values=[4,8,12])]
     config = dict(mode='sweep', axes=axis, emx=dict(frequencies_hz=freq.tolist()), objectives=[], constraints=[])
     identity = dict(library='Generic', cell='Synthetic', technology='generic')
     meta = dict(schema='flux.emx.campaign.v1', run_id='synthetic-ideal-circuits', synthetic_example=True,
                 description='Ideal circuit replay only; parameter labels do not imply EM-predicted geometry performance.',
-                identity=identity, design=dict(model='transformer_implicit'), config=config)
+                identity=identity, design=dict(model='differential_inductor'), config=config)
     (campaign/'campaign.json').write_text(json.dumps(meta,indent=2)+'\n')
-    signals = ['P1','P2','S1','S2']
+    signals = ['L1','L2']
     ports = dict(signals=signals, grounds=[], protocol='fixed_ground_pins',
-                 terminals=[dict(name=n, winding=n[0], endpoint='positive' if n.endswith('1') else 'negative') for n in signals])
+                 terminals=[dict(name=n, winding='L', endpoint='positive' if n.endswith('1') else 'negative') for n in signals])
     rows=[]
     for i,diameter in enumerate(axis[0]['values']):
         for j,width in enumerate(axis[1]['values']):
-            filename='ideal_%s_%s.s4p'%(i,j)
-            write(campaign/filename, freq, coupled(freq, lp=(1.4+.4*i)*1e-9, rp=8/(j+1)))
+            filename='ideal_%s_%s.s2p'%(i,j)
+            write(campaign/filename, freq, rlc(freq, l=(.6+.25*i)*1e-9, r=4/(j+1)))
             digest=hashlib.sha256((campaign/filename).read_bytes()).hexdigest()
-            rows.append(dict(id='%s-%s'%(i,j), status='completed', values=dict(inner_diameter=diameter,inner_width=width),
+            rows.append(dict(id='%s-%s'%(i,j), status='completed', values=dict(inner_diameter=diameter,width=width),
                              snp_path=filename, network=dict(ports=ports,frequencies_hz=freq.tolist(),snp_sha256=digest)))
     (campaign/'index.json').write_text(json.dumps(rows,indent=2)+'\n')

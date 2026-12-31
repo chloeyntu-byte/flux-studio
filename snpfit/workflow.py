@@ -33,7 +33,7 @@ def runtime_root(override=None):
     if override:
         return Path(override).expanduser().resolve()
     install = Path(__file__).resolve().parents[1]
-    return install.parent / (install.name + '_runtime')
+    return install.parent / 'flux_runtime'       # one folder for every version
 
 
 def fit_file(*, snp, model_id, port_order, fmin, fmax, l_pct, q_pct,

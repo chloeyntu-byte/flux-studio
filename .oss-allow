@@ -1,3 +1,30 @@
+# Reviewed exceptions of the release scan: path:regex, matched against the flagged text only.
 # The lab site domain in the README footer links is the project's own site, not an employer or private domain.
 README.md:rf-fieldwork\.com
 README.zh-CN.md:rf-fieldwork\.com
+# generic folder and file-name patterns searched on any machine; no site or foundry file
+site_detect.py:^/home/eda$
+layer_map.py:(?i)^\.layermap$
+docs/FLUX_API.md:(?i)^\.layermap$
+tests/test_em_solver.py:(?i)^\.layermap$
+tests/test_emx_adapter.py:(?i)^\.layermap$
+tests/test_em_dep_backfill.py:(?i)^\.layermap$
+tests/test_r17_flux.py:(?i)^\.layermap$
+# plain words: "not foundry rules", "not a foundry model"
+technology.py:^foundry rule$
+delivery_tools/build_portable.py:^foundry rule$
+docs/PASSIVE_MODELS.md:^foundry model$
+docs/EMX_STUDIO.md:^foundry model$
+# names of the license variables handed to child processes, and a placeholder constant; no value
+cadence.py:^(CDS_LIC|LM_LICENSE)_FILE=$
+emx_adapter.py:^(CDS_LIC|LM_LICENSE)_FILE=$
+_vendor/vco_shared/goldenlib.py:^TOKEN = '<root>
+# invented values in tests that check that secrets are never printed
+tests/test_cadence_env_discovery.py:^(5280@x|CDS_LIC_FILE=)$
+tests/test_emx_adapter.py:^token='1\.234568e
+tests/test_emx_page.py:^secret='do not show
+tests/test_flux_doctor.py:^LM_LICENSE_FILE=$
+tests/test_runtime_portability_ui.py:^(CDS_LIC|LM_LICENSE)_FILE=$
+tests/test_site_detect.py:^(5280@host|CDS_LIC_FILE=)$
+# this list quotes the words it allows
+.oss-allow:.

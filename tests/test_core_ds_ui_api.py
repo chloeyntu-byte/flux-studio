@@ -105,7 +105,7 @@ class SketchTests(unittest.TestCase):
             out = flux_api.sketch({'model': model})
             self.assert_drawing(out)
             self.assertIs(out['nominal'], True)
-            self.assertEqual(out['grid'], json.loads((ROOT / 'flux_nominal_technology.json').read_text())['grid'])
+            self.assertEqual(out['grid'], flux_api._nominal_technology()['grid'])
             self.assertTrue(all(re.fullmatch(r'NM\d', layer) for layer in out['shapes']), out['shapes'].keys())
             self.assertTrue(set(out['layers'].values()) <= set(out['nominal_technology']['layer_stack']))
 
@@ -405,7 +405,7 @@ class ApiRegressionTests(unittest.TestCase):
 
     def test_sketch_nominal_from_the_resolved_technology(self):
         design = {'model': MODEL}
-        path = ROOT / 'flux_nominal_technology.json'
+        path = flux_api.nominal_technology_file()
         for technology in (None, str(path), path, json.loads(path.read_text())):
             out = flux_api.sketch(design, technology=technology)
             self.assertTrue(out['ok'], out['errors'])
@@ -439,7 +439,7 @@ class ApiRegressionTests(unittest.TestCase):
         self.assertTrue(flipped['ok'], flipped['errors'])
         self.assertEqual(normal['layer_stack'], names)
         self.assertEqual(flipped['layer_stack'], normal['layer_stack'])
-        nominal = json.loads((ROOT / 'flux_nominal_technology.json').read_text())
+        nominal = flux_api._nominal_technology()
         nominal['layers'].reverse()
         self.assertEqual(flux_api.sketch({'model': MODEL}, technology=nominal)['layer_stack'],
                          ['NM%d' % i for i in range(1, 7)])

@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import em_solver
 import emx_adapter as emx
 from native_access import NATIVE_USER, native_tmp_base, require_reachable
 
@@ -88,7 +89,7 @@ class EMXAdapterTests(unittest.TestCase):
         self.install = self.root / 'software prefix'; self.install.mkdir()
         self.binary = self.install / 'emx'; self.binary.write_text('#!/bin/sh\nexit 0\n'); self.binary.chmod(0o755)
         self.strmout = self.install / 'strmout'; shutil.copy2(str(self.binary), str(self.strmout))
-        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L39T60\nconductor 1 1e7 m9\n')
+        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L169T2\nconductor 1 1e7 m9\n')
         self.layer_map = self.install / 'stack.layermap'; self.layer_map.write_text('M9 drawing 91 7\n')
         self.config_file = self.install / 'emxconfig.il'
         self.config_file.write_text('EMX_path="."\nEMX_layer_table=\'(("ActualTech" "stack.layermap"))\n'
@@ -104,16 +105,44 @@ class EMXAdapterTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_draw_only_needs_no_process_file(self):
-        (self.install / 'CANDIDATE.json').write_text('{"candidate": "stack.proc", "status": "NOT_APPROVED_AS_DEFAULT"}')
-        with self.assertRaisesRegex(ValueError, 'NOT_APPROVED'):
-            emx.prepare_job(self.source, geometry(), self.config(), self.root / 'refused')
+        self.process.unlink()
+        with patch.object(em_solver, 'SITE_FILE', self.root / 'no site file'), self.assertRaisesRegex(ValueError, 'No EMX process file'):
+            self.config()
         with emx.drawing_only():
             config = self.config()
             job = emx.prepare_job(self.source, geometry(), config, self.root / 'drawn')
         self.assertIsNone(config['process_file'])
+        self.assertIsNone(config['process'])
+        self.assertNotIn('process', job)
         self.assertNotIn('process_file', job['inputs'])
         self.assertEqual(job['emx_argv'], [])
         self.assertIn('-strmFile', job['stream_argv'])
+
+    def test_gds_stream_uses_the_process_file_of_the_solve(self):
+        import backend
+        import passive_top
+        (self.install / 'CANDIDATE.json').write_text('{"candidate": "stack.proc", "status": "NOT_APPROVED_AS_DEFAULT"}')
+        other = self.root / 'other.proc'
+        shutil.copy2(str(self.process), str(other))
+        jobs = []
+
+        def export_layout(job, runtime):
+            jobs.append(job)
+            job['gds_audit'] = {}
+        entry = dict(self.source, _tech=dict(library_path=str(self.library)))
+        run = lambda name, **options: passive_top.export_gds('Design', 'Fixture', geometry(), dict(runtime=self.runtime),
+                                                             self.root / name, overrides=dict(self.overrides, **options))
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(('TFGEN_EMX', 'TFGEN_LAYER_MAP', 'TFGEN_STRMOUT', 'EMX_'))}
+        with patch.dict(os.environ, dict(keep, TFGEN_EMX=str(self.binary)), clear=True), patch.object(backend, '_frozen_entry', return_value=entry), \
+                patch('magconn.conductor_stack', return_value=[]), patch.object(emx, 'export_layout', export_layout):
+            run('not chosen')
+            run('chosen', process_file=str(other), timeout_seconds=5, port_numerics='S3')
+            with emx.drawing_only():
+                run('drawn', process_file='/missing.proc', emx_executable='/missing/emx')
+        self.assertEqual([job['inputs']['process_file']['path'] for job in jobs[:2]], [str(self.process), str(other)])
+        self.assertEqual([(job['process']['source'], job['process']['status']) for job in jobs[:2]],
+                         [('auto', 'NOT_APPROVED_AS_DEFAULT'), ('user', None)])
+        self.assertNotIn('process_file', jobs[2]['inputs'])
 
     def config(self, **updates):
         overrides = dict(self.overrides, **updates)
@@ -144,6 +173,14 @@ class EMXAdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             emx.port_contract(data)
 
+    def test_every_pin_is_a_port_of_a_campaign_result(self):
+        plain = emx.prepare_job(self.source, geometry(), self.config(), self.root / 'signals only')
+        job = emx.prepare_job(self.source, geometry(), self.config(ground_outputs=True), self.root / 'all pins')
+        self.assertTrue(plain['outputs']['touchstone'].endswith('.s3p'))                # Passive_TOP: unchanged
+        self.assertTrue(job['outputs']['touchstone'].endswith('.s5p'))                  # five pins
+        self.assertEqual([a for a in job['emx_argv'] if a.startswith('--include=')], ['--include=P%03d' % i for i in range(5)])
+        self.assertEqual((job['ports']['signals'], job['ports']['grounds']), (plain['ports']['signals'], plain['ports']['grounds']))
+
     def test_uniform_source_override_is_effective_and_recorded(self):
         data = geometry()
         data['ports'][0].update(access_direction='internal', emx_contact='bottom')
@@ -166,10 +203,10 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertEqual(config['process_source'], 'exact attached-technology association')
 
     def test_unknown_technology_never_uses_other_pdk_or_generic_first_file(self):
-        with self.assertRaisesRegex(ValueError, 'No named EMX process association'):
+        with self.assertRaisesRegex(ValueError, 'No EMX process file for the attached technology NewTech.*no process entry for NewTech'):
             emx.discover_config('NewTech', self.runtime, self.overrides, environment={})
         self.config_file.write_text('EMX_path="."\nEMX_process_path="."\nEMX_process_name=nil\n')
-        with self.assertRaisesRegex(ValueError, 'No exact EMX process association'):
+        with self.assertRaisesRegex(ValueError, 'no per-technology EMX_process_path'):
             self.config()
 
     def test_explicit_invalid_binary_does_not_silently_use_valid_path(self):
@@ -201,7 +238,7 @@ class EMXAdapterTests(unittest.TestCase):
         self.assertEqual(found['emx_executable'], str(self.binary))
         self.assertIn('adjacent product', found['config_source'])
         self.assertEqual(found['config_sha256'], emx._hash(cfg))
-        with self.assertRaisesRegex(ValueError, 'No named EMX process association'):
+        with self.assertRaisesRegex(ValueError, 'No EMX process file for the attached technology OtherTechnology'):
             emx.discover_config('OtherTechnology', runtime, {'strmout_executable':str(self.strmout)}, environment={})
         other = vendor / 'EMX second/virtuoso_ui/emxinterface/emxskill/emxconfig.il'; other.parent.mkdir(parents=True); other.write_text(cfg.read_text())
         # several configurations no longer refuse to run: the first in a fixed order is used and the choice is recorded
@@ -636,6 +673,7 @@ class EMXAdapterTests(unittest.TestCase):
         payload.write_text(json.dumps(job))
         code = """import json, os, sys
 from unittest.mock import patch
+import em_solver
 import emx_adapter as emx
 os.umask(0o077)
 job = json.load(open(sys.argv[1]))

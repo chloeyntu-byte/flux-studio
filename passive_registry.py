@@ -125,11 +125,16 @@ def _catalog():
     return body
 
 
+def _missing_pack(structure):
+    import structures as st
+    return st.missing_pack(structure)
+
+
 def _catalog_entry(structure, catalog=None):
     for entry in (catalog or _catalog())['structures']:
         if entry['id'] == structure:
             return entry
-    raise KeyError('Unknown structure %r.' % structure)
+    raise KeyError('Structure %s is not available. %s' % (structure, _missing_pack(structure)))
 
 
 def _models():
@@ -447,8 +452,10 @@ def builds(structure, params):
         return n * w + max(n - 1, 0) * s
     if size['kind'] == 'spiral':
         return {'inductor': spiral(get('turns'), get('width'), get('spacing'))}
+    own = _parameter_value(params, size['secondary_spacing'], defaults) if size.get('secondary_spacing') else None
     return {'primary': spiral(get('primary_turns'), get('primary_width'), get('spacing')),
-            'secondary': spiral(get('secondary_turns'), get('secondary_width'), get('spacing'))}
+            'secondary': spiral(get('secondary_turns'), get('secondary_width'),
+                                get('spacing') if own in (None, '') else float(own))}
 
 
 def extent_estimate(structure, params):
@@ -462,7 +469,14 @@ def extent_estimate(structure, params):
     rule = structure_rules.hook(structure, 'size_extent')   # other size kinds come with their structure pack
     if rule is None:
         raise ValueError('Unknown size model %r.' % size['kind'])
-    return rule(size, d, b, lambda key: float(_parameter_value(params, size[key], defaults)))
+
+    def number_or_option(key):
+        value = _parameter_value(params, size[key], defaults)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return value                       # an option name (winding style, leg placement)
+    return rule(size, d, b, number_or_option)
 
 
 def mean_diameter(structure, params, extent=None):
@@ -580,7 +594,7 @@ def magnet_design(magnet):
     if structure is None:
         return copy.deepcopy(design)
     if structure not in STRUCTURE_DATA:
-        raise ValueError('Magnet %s: unknown structure %r.' % (magnet.get('name'), structure))
+        raise ValueError('Magnet %s: structure %s is not available. %s' % (magnet.get('name'), structure, _missing_pack(structure)))
     cls = magnet.get('class')
     if cls is not None and structure_class(structure) != cls:
         raise ValueError('Magnet %s: structure %s is not of class %s.' % (magnet.get('name'), structure, cls))
@@ -737,6 +751,9 @@ def _old_signature(cls, structure, design, technology):
 SWITCH_MODES = ('footprint', 'mean_diameter', 'exact')
 
 
+MEMORY_SLACK_UM = .02                    # footprint tolerance of a remembered design (switch back)
+
+
 def switch(magnet, new_structure, technology=None, mode='footprint', iface=None, memory=True, overrides=None,
            max_candidates=None, max_extent=None, tap_reach=None, leg_targets=None, layout=None):
     """Move one magnet to another structure of the same class.
@@ -788,7 +805,7 @@ def switch(magnet, new_structure, technology=None, mode='footprint', iface=None,
     old_structure = magnet_structure(magnet)
     cls = structure_class(old_structure)
     if new_structure not in STRUCTURE_DATA:
-        out['errors'].append(dict(code='unknown_structure', message='Structure %r is not registered.' % new_structure))
+        out['errors'].append(dict(code='unknown_structure', message='Structure %s is not available. %s' % (new_structure, _missing_pack(new_structure))))
         return out
     if structure_class(new_structure) != cls:
         out['errors'].append(dict(code='class_mismatch', message='%s is a %s, the magnet is a %s.'
@@ -992,7 +1009,10 @@ def switch(magnet, new_structure, technology=None, mode='footprint', iface=None,
             built, ext = _measure(design, technology)
             ok = bool(built.get('ok'))
             errors = built.get('errors', [])
-            if ok and mode == 'footprint' and ext is not None and ext > max(target_ext, limit or 0) + 1e-6:
+            # the remembered design set the footprint: the winding now in its place may be smaller by the step its
+            # diameter was fitted with
+            slack = MEMORY_SLACK_UM if source == 'memory' else 1e-6
+            if ok and mode == 'footprint' and ext is not None and ext > max(target_ext, limit or 0) + slack:
                 ok, errors = False, [dict(code='footprint_exceeded', message='outer half width %.3f > %.3f um' % (ext, target_ext))]
         else:
             ok, errors, ext = check['ok'], check['errors'], extent_estimate(new_structure, p)
@@ -1065,7 +1085,7 @@ def switch(magnet, new_structure, technology=None, mode='footprint', iface=None,
         move = 'R0' if new['orientation'] == magnet.get('orientation', 'R0') else move
     # derived geometry records of the old structure are stale
     for key in ('geometry_hash', 'placed_hash', 'bounds', 'coil_bounds', 'layer_bounds', 'metal', 'legs', 'leg_extension',
-                'flux_revision'):
+                'flux_revision', 'shield_extents'):
         new.pop(key, None)
     out.update(ok=True, magnet=new, layout=layout['id'], move=move, orientation=new['orientation'], source=source,
                new_extent=ext, size=dict(mode=mode, old_extent=old_ext, new_extent=ext, max_extent=max_extent,

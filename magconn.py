@@ -20,10 +20,7 @@ component it belongs to.  The report names the engine (``method``) and the GDS r
 import math
 import struct
 from pathlib import Path
-try:
-    from _vendor.vco_shared import vcoif
-except ImportError:          # edition without that package: the same rules
-    import interface_hash as vcoif
+from _vendor.vco_shared import vcoif
 
 
 EPS = 1e-9          # tolerance on coordinates (the engines work on integer nm, see SCALE)

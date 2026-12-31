@@ -38,7 +38,9 @@ built-in winding/endpoint pairs used for L/Q/k.  Custom pins carry no
 winding/endpoint; metrics on them need explicit pin assignments
 (see ``emx_search.metric_key``).
 """
+import contextlib
 import copy
+import threading
 import math
 import re
 
@@ -52,6 +54,8 @@ POSITION_KEYS = ('ratio', 'from_root_um', 'at')
 # pin facing the free end; EMX snaps its label to the nearest edge).  'bottom': a landing from below (a via
 # stack of the Active side): a four-direction pin, an EMX internal port of the pin's size on the conductor
 # bottom.  'edge': a connection through the leg's end cross-section: only at the free end.
+# Two or more pins without a contact inside one leg are taken as 'bottom' (``settle_contacts``): as edge ports they
+# would share the same side of the leg, which EMX refuses.
 CONTACTS = (None, 'bottom', 'edge')
 _EPS = 1e-9
 
@@ -365,6 +369,34 @@ def place(leg, pin, grid=0.001):
     return port, None
 
 
+_settling = threading.local()
+
+
+@contextlib.contextmanager
+def contacts_as_given():
+    """No ``settle_contacts`` in this thread: an assembly states its contacts, and stored ones keep their geometry."""
+    before, _settling.off = getattr(_settling, 'off', False), True
+    try:
+        yield
+    finally:
+        _settling.off = before
+
+
+def settle_contacts(ports):
+    """Pins without a contact that lie inside a leg, two or more names on it: EMX snaps each to the side of the leg,
+    and refuses two ports on one edge.  They become landings from below.  A name holds one kind of contact, so its
+    other pins follow.  One such pin alone keeps the former behaviour.  Changes ``ports``; returns the names."""
+    inside = {}
+    for port in ports:
+        if port.get('contact') is None and port['leg_distance'] > _EPS:
+            inside.setdefault(port['leg'], set()).add(port['name'])
+    names = {name for found in inside.values() if len(found) > 1 for name in found}
+    for port in ports:
+        if port['name'] in names and port.get('contact') is None:
+            port.update(contact='bottom', emx_contact='bottom', access_direction='internal')
+    return sorted(names)
+
+
 def apply_layout(result, layout, grid=0.001):
     """Replace default leg pins by the layout's pins; returns ``result``.
 
@@ -438,6 +470,8 @@ def apply_layout(result, layout, grid=0.001):
         if _is_leg_port(port) and port['name'] in replaced:
             continue
         ports.append(port)
+    if not getattr(_settling, 'off', False):
+        settle_contacts(placed)
     # Keep leg order stable: custom leg pins first, in leg order, then the rest.
     geometry['ports'] = placed + ports
     geometry.setdefault('metrics', {})['leg_pins'] = dict(

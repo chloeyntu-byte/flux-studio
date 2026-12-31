@@ -106,11 +106,11 @@ class CoreWithoutPacksTests(unittest.TestCase):
 
     def test_form_rules_and_eval_rule_refuse_pack_structures(self):
         for model in PACK_STRUCTURES:
-            with self.assertRaisesRegex(ValueError, 'unknown structure'):
+            with self.assertRaisesRegex(ValueError, 'Pack %s.passive is not installed' % model):
                 flux_api.form_rules(model)
-            with self.assertRaisesRegex(ValueError, 'unknown structure'):
+            with self.assertRaisesRegex(ValueError, 'Pack %s.passive is not installed' % model):
                 flux_api.eval_rule({'param': 'tap_lead', 'eq': 'auto'}, {}, structure=model)
-            with self.assertRaisesRegex(ValueError, 'unknown structure'):
+            with self.assertRaisesRegex(ValueError, 'Pack %s.passive is not installed' % model):
                 flux_api.form_values(model, PARAMETERS[model])
         # the evaluator itself stays generic
         self.assertTrue(flux_api.eval_rule({'param': 'primary_turns', 'gt': 1}, {'primary_turns': 2}))
@@ -124,11 +124,11 @@ class CoreWithoutPacksTests(unittest.TestCase):
                 error = out['errors'][0]
                 self.assertEqual(error['code'], 'invalid_design', (model, out['errors']))
                 self.assertEqual(set(error), {'part', 'code', 'message', 'fields'})
-                self.assertIn('needs the %s structure pack' % model, error['message'])
+                self.assertIn('Pack %s.passive is not installed' % model, error['message'])
                 self.assertNotIn('structure_options', out)
             out = flux_api.extent(design, TECH)
             self.assertFalse(out['ok'])
-            self.assertIn('needs the %s structure pack' % model, out['errors'][0]['message'])
+            self.assertIn('Pack %s.passive is not installed' % model, out['errors'][0]['message'])
             self.assertNotIn('coil_bounds', out)
 
     def test_tap_capability_lists_only_the_built_in_structure(self):
@@ -152,12 +152,11 @@ class CoreWithoutPacksTests(unittest.TestCase):
                 self.assertFalse(out['ok'])
                 error = out['errors'][0]
                 self.assertEqual(error['code'], 'invalid_design', error)
-                self.assertIn('coplanar_transformer structure pack (coplanar transformer)', error['message'])
-                self.assertTrue(error['message'].startswith(('Structure pack required', 'Unsupported body model')))
+                self.assertIn('Pack coplanar_transformer.passive is not installed', error['message'])
             with self.assertRaises(structures.PackRequired) as caught:
                 backend.normalize_design(json.loads(json.dumps(design)))
             self.assertEqual(caught.exception.structure, 'coplanar_transformer')
-            with self.assertRaisesRegex(ValueError, 'coplanar_transformer.*structure pack'):
+            with self.assertRaisesRegex(ValueError, 'coplanar_transformer.passive is not installed'):
                 flux_api.design_digest(json.loads(json.dumps(design)), stored=True)
 
     def test_differential_inductor_still_works(self):

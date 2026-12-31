@@ -144,7 +144,7 @@ class Fx(unittest.TestCase):
 
 
 class OfferedChoices(unittest.TestCase):
-    """The page lists what the site has; the generic entries appear when nothing specific is there, or when used."""
+    """The page lists what the site has; the generic solver appears when it is configured or in use."""
 
     def test_generic_entries_yield_to_specific_ones(self):
         tool = mock.Mock(environment={})
@@ -157,7 +157,8 @@ class OfferedChoices(unittest.TestCase):
             self.assertEqual(em_solver.offered_solvers('external', environment={}), ('emx', 'tool', 'external'))
             self.assertEqual(em_solver.offered_solvers(environment={'FLUX_EXTERNAL_SOLVER_COMMAND': 'x {gds}'}), ('emx', 'tool', 'external'))
         with mock.patch.object(em_solver, 'profiles', return_value={'external': external}), mock.patch.object(em_solver, 'submissions', return_value={'server': server}):
-            self.assertEqual(em_solver.offered_solvers(environment={}), ('emx', 'external'))
+            self.assertEqual(em_solver.offered_solvers(environment={}), ('emx',))
+            self.assertEqual(em_solver.offered_solvers(environment={'FLUX_EXTERNAL_SOLVER_COMMAND': 'x {gds}'}), ('emx', 'external'))
             self.assertEqual(em_solver.offered_run_modes(environment={}), ('local', 'server'))
 
 
@@ -488,6 +489,9 @@ exit $status
 '''
 
 
+RUN_JOB = emx.run_job
+
+
 class FakeFlow(Fx):
     """generate -> run.sh -> submission -> .sNp -> import, with fake tools."""
 
@@ -531,6 +535,56 @@ class FakeFlow(Fx):
         args = (directory / 'solver-args.txt').read_text().split('\n')
         self.assertIn('--gds=layout.gds', args)
         self.assertNotIn('\x1b', (directory / 'logs' / 'solver.log').read_text())      # the sed filter removed the colour codes
+
+    def campaign_row(self, job):
+        """The campaign's own result handling of one candidate, and what the page reads back from it."""
+        import emx_campaign
+        import result_data
+        import threading
+        from types import SimpleNamespace
+        out = self.root / 'campaign'
+        (out / 'results').mkdir(parents=True)
+        run = SimpleNamespace(cancel_event=threading.Event(), output_dir=str(out), config={}, source=dict(fields=[], runtime=self.runtime),
+                              runlog=mock.Mock(), _event=lambda *a, **k: None)
+        row = dict(id='c00001', design=dict(model='coil'), values={}, warnings=[], log_path=None)
+        with mock.patch.object(emx, 'run_job', side_effect=lambda job, *_a: self.run_it_real(job)):
+            row = emx_campaign.Campaign._solve(run, row, job, 0.0)
+        self.assertEqual((row['status'], row.get('error')), ('completed', None))
+        return row, result_data.hydrate_row(row)
+
+    def run_it_real(self, job):
+        with mock.patch.object(emx, 'run_job', RUN_JOB):
+            return self.run_it(job)
+
+    def test_ground_ports_in_the_result_reach_the_page(self):
+        job = self.exported()
+        self.assertEqual((len(job['ports']['signals']), len(job['ports']['included'])), (3, 5))
+        row, shown = self.campaign_row(job)
+        self.assertTrue(row['snp_path'].endswith('_c00001.s5p'), row['snp_path'])     # the port count of the file, not of the signals
+        self.assertNotIn('data_error', shown)
+        self.assertTrue(shown['metrics'])
+        self.assertEqual(row['network']['snp_port_order'], ['L1', 'L2', 'TAP', 'GND_PGS', 'GND_RING'])
+        # a campaign of a version that named the copy after the signals: the solver's own file is shown
+        old = Path(row['snp_path']).with_suffix('.s3p')
+        os.rename(row['snp_path'], str(old))
+        import result_data
+        shown = result_data.hydrate_row(dict(row, snp_path=str(old), job_dir=job['run_dir']))
+        self.assertNotIn('data_error', shown)
+        self.assertEqual(shown['snp_path'], job['outputs']['touchstone'])
+
+    def test_signals_only_results_keep_their_name(self):
+        row, shown = self.campaign_row(self.exported(external=own(start_ghz=1, step_ghz=1, stop_ghz=3, include_grounds=False)))
+        self.assertTrue(row['snp_path'].endswith('.s3p'))
+        self.assertNotIn('data_error', shown)
+
+    def test_ground_ports_are_shorted_for_the_metrics(self):
+        import numpy as np
+        y = np.random.RandomState(1).rand(4, 4) * (.01 + .02j) + np.eye(4) * (.05 - .03j)
+        s_of = lambda m: np.linalg.solve(np.eye(len(m)) + 50 * m, np.eye(len(m)) - 50 * m)
+        network = dict(port_count=4, reference_ohms=50.0, rows=[dict(frequency_hz=1e9, s=s_of(y).tolist())])
+        reduced = emx._ground_extra_ports(network, 2)
+        np.testing.assert_allclose(np.array(reduced['rows'][0]['s']), s_of(y[:2, :2]), atol=1e-12)       # V = 0 at the grounds
+        self.assertIs(emx._ground_extra_ports(network, 4), network)
 
     def test_server_mode_runs_the_submission_in_the_job_directory_and_logs_to_run_log(self):
         submit = self.tool('submit', FAKE_SUBMIT)
@@ -795,6 +849,16 @@ class PageSwitching(unittest.TestCase):
         page.v['freq_mode'].set('list')
         self.assertTrue(page.list_row.winfo_manager())
         self.assertIn('Process file', page.path_labels[1].cget('text'))
+
+    def test_the_solver_row_appears_with_a_choice(self):
+        page = self.page
+        with mock.patch.object(em_solver, 'offered_solvers', return_value=('emx',)):
+            page._offer_choices()
+            self.assertFalse(page.solver_row.winfo_manager())
+        with mock.patch.object(em_solver, 'offered_solvers', return_value=('emx', 'external')):
+            page._offer_choices()
+            self.assertTrue(page.solver_row.winfo_manager())
+            self.assertIs(page.settings_tabs.master.pack_slaves()[0], page.solver_row)
 
     def test_browse_for_the_tech_file_uses_a_file_dialog(self):
         self.page._set_solver('external')

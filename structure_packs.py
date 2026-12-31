@@ -5,9 +5,9 @@ shared engine; every structure is registered by a *structure pack*: a Python pac
 ``register(flux)`` and hands the core its model definition, geometry builder, passive-registry data and structure
 rules (structure_rules.py).
 
-Built-in packs (builtin_packs/, part of Flux, always loaded) come first, in the fixed order of
-``builtin_packs.ORDER``.  The order is the catalog order (flux_api.catalog, catalog_sha256), so it never depends on
-the file system.  Without builtin_packs/ the only built-in pack is the differential inductor (differential_pack.py).
+Built-in packs come first, in the order of ``builtin_packs.ORDER``: the differential inductor (differential_pack.py,
+part of every tree) and the packs installed in builtin_packs/ (pack_store.py installs and removes them).  The order is
+the catalog order (flux_api.catalog, catalog_sha256), so it never depends on the file system.
 
 External packs follow: every entry of ``FLUX_PACKS`` (``os.pathsep``-separated; a pack file, a pack package
 directory, or a directory of packs).  ``FLUX_PACKS_DISABLE=1`` skips the external packs (the built-in ones always
@@ -104,14 +104,8 @@ class PackAPI(object):
                 _MODULES.append(name)
 
 
-def _has_builtin_packs():
-    return (Path(__file__).resolve().parent / BUILTIN_PACKAGE / '__init__.py').is_file()
-
-
 def builtin_order():
-    """Names of the built-in packs in catalog order; a tree without builtin_packs/ has the differential inductor."""
-    if not _has_builtin_packs():
-        return ('differential_inductor',)
+    """Names of the built-in packs in catalog order."""
     import builtin_packs
     return tuple(builtin_packs.ORDER)
 
@@ -143,6 +137,10 @@ def discover(environ=None, problems=None):
                 candidates = sorted(item for item in root.iterdir()
                                     if not item.name.startswith(('_', '.')) and
                                     ((item.is_file() and item.suffix == '.py') or _is_package(item)))
+                # a root shared with other tools (<root>/<kind>/<name>/): only the kind Flux loads
+                shared = root / 'passive'
+                if shared.is_dir() and not _is_package(shared):
+                    candidates += sorted(item for item in shared.iterdir() if _is_package(item))
             else:
                 continue
         except OSError as exc:
@@ -192,9 +190,24 @@ def _register(module, api, entry):
     entry['models'] = list(api.registered)
 
 
+def _unmet(folder):
+    """What the manifest of a pack folder requires and this tree does not have, as a text ('' for nothing)."""
+    import pack_store
+    if not (Path(folder) / pack_store.MANIFEST).is_file():
+        return ''
+    missing = pack_store.unmet(pack_store.read_manifest(folder), pack_store.versions(pack_store.installed(problems=[])))
+    return 'needs ' + '; '.join(missing) if missing else ''
+
+
 def load_builtin(name):
-    """Import the built-in pack ``builtin_packs.<name>`` and run its ``register(flux)`` (errors raise)."""
-    module = importlib.import_module('%s.%s' % (BUILTIN_PACKAGE, name) if _has_builtin_packs() else 'differential_pack')
+    """Import a built-in pack and run its ``register(flux)``: errors raise, but a pack that needs another one which is
+    not installed is reported and passed over, so that the rest of Flux works."""
+    missing = '' if name == 'differential_inductor' else _unmet(Path(__file__).resolve().parent / BUILTIN_PACKAGE / name)
+    if missing:
+        return {'name': name, 'source': '%s/%s' % (BUILTIN_PACKAGE, name), 'version': None, 'models': [],
+                'error': missing, 'builtin': True}
+    module = importlib.import_module('differential_pack' if name == 'differential_inductor' else
+                                     '%s.%s' % (BUILTIN_PACKAGE, name))
     entry = {'name': name, 'source': '%s/%s' % (BUILTIN_PACKAGE, name), 'version': None, 'models': [],
              'error': None, 'builtin': True}
     api = PackAPI(Path(module.__file__).parent, builtin=True)
@@ -211,6 +224,9 @@ def load_pack(path):
     api = None
     name = _module_name(path)
     try:
+        missing = _unmet(path)
+        if missing:
+            raise ImportError(missing)
         if path.is_file():
             spec = importlib.util.spec_from_file_location(name, str(path))
         else:
@@ -271,10 +287,11 @@ def ensure_loaded(environ=None):
 
 
 def report(builtin=False):
-    """Public summary of the external packs (no tracebacks, no absolute paths).  ``builtin=True`` lists the built-in
-    packs too and marks every entry with ``builtin``."""
+    """Public summary of the external packs (no tracebacks, no absolute paths) and of a built-in one that could not be
+    loaded.  ``builtin=True`` lists all built-in packs and marks every entry with ``builtin``."""
     keys = ('name', 'source', 'version', 'models', 'error') + (('builtin',) if builtin else ())
-    return [{key: entry[key] for key in keys} for entry in _STATE['packs'] if builtin or not entry.get('builtin')]
+    return [{key: entry[key] for key in keys} for entry in _STATE['packs']
+            if builtin or entry['error'] or not entry.get('builtin')]
 
 
 def reset():

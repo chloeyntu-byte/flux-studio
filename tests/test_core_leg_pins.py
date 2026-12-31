@@ -48,6 +48,23 @@ class LegPinTestCase(unittest.TestCase):
         return backend.preview(self.design(*args, **kwargs))
 
 
+class ContactTests(LegPinTestCase):
+    def ports(self, *pins):
+        layout = {'L1': [dict({'length': 1.0}, **pin) for pin in pins]}
+        result = self.preview('differential_inductor', layout=layout)
+        self.assertTrue(result['ok'], result['errors'])
+        return {port['name']: port.get('contact') for port in result['geometry']['ports'] if port.get('leg') == 'L1'}
+
+    def test_several_plain_pins_inside_a_leg_land_from_below(self):
+        self.assertEqual(self.ports(dict(name='A', ratio=0.0), dict(name='B', ratio=.3), dict(name='C', ratio=.6)),
+                         {'A': None, 'B': 'bottom', 'C': 'bottom'})
+
+    def test_one_plain_pin_inside_a_leg_stays_as_it_was(self):
+        self.assertEqual(self.ports(dict(name='A', ratio=0.0), dict(name='B', ratio=.3)), {'A': None, 'B': None})
+        self.assertEqual(self.ports(dict(name='B', ratio=.3), dict(name='C', ratio=.6, contact='bottom')),
+                         {'B': None, 'C': 'bottom'})
+
+
 class LegDiscoveryTests(LegPinTestCase):
     def test_every_model_exposes_one_leg_per_default_signal_pin(self):
         for model, structure, parameters, expected in CASES:

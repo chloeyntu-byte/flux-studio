@@ -328,7 +328,7 @@ class StructurePackModelUITests(unittest.TestCase):
         controller = pack_ui()
         design = dict(library='ExampleDesign', cell='Old', structure='layout_v2',
                       parameters={'inner_diameter': 110}, layers={})
-        with self.assertRaisesRegex(ValueError, 'structure pack'):
+        with self.assertRaisesRegex(ValueError, 'coplanar_transformer.passive is not installed'):
             controller.validate_imported(dict(schema='tfgen.design.v1', design=design))
         # A v2 file naming a pack model that is not loaded gets the same hint.
         with self.assertRaisesRegex(ValueError, 'not available'):

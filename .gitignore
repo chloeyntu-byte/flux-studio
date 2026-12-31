@@ -11,9 +11,19 @@ __pycache__/
 local-runtime/
 *_runtime/
 runtime/
-presets/
+/presets/
 layout.json
+archive/
+backups/
+deliveries/
+delivery_stage/
+audit_pdk/
+audit_reference/
+ui_diagnostics.log
 
 # Structure packs are installed locally, never committed
 /packs/*
 !/packs/README.md
+
+# Machine paths of the bundled model fitter
+/fmp/fmp_config.json

@@ -235,6 +235,10 @@ class RunLog:
             row = inputs.get(key)
             if row:
                 self.path(label, row.get('path'), sources.get(key), candidate)
+        found = job.get('process') or {}
+        for name, key in (('EMX process file found by', 'found_by'), ('EMX process file status', 'status')):
+            if found.get(key):
+                self.kv(group, name, found[key], 'job_settings')
         tech_file = ((job.get(solver) or {}).get('settings') or {}).get('tech_file') if profile else None
         if tech_file and profile.tech_input not in inputs:
             self.warning('{0} technology file {1} does not exist on this host (it must exist where {0} runs)'.format(

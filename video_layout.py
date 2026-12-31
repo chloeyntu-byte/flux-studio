@@ -111,10 +111,11 @@ def index_legacy_receipts(rows, cancel_event=None):
     if not wanted:
         return {}
     indexed = {}
-    # Job folders live in the workspace's <application>_runtime/jobs; older ones in the application's own runtime.
+    # Job folders live in the workspace's flux_runtime/jobs; older ones in the application's own runtime.
     roots = [ROOT / 'runtime']
     for workspace in workspaces:
-        roots.append(Path(workspace) / (ROOT.name + '_runtime') / 'jobs')
+        # flux_runtime; before, every copy had a folder of its own name
+        roots += [folder / 'jobs' for folder in sorted(Path(workspace).glob('*_runtime'))]
     directories = []
     for runtime in dict.fromkeys(roots):
         if not runtime.is_symlink() and runtime.is_dir():

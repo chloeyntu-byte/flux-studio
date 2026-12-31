@@ -29,6 +29,20 @@ def identity(root=ROOT, version_file=None):
     return edautil.identity(path.parent / '.flux-no-git', version_file=path)
 
 
+_PRODUCER = None
+
+
+def producer():
+    """{tool, version, commit, dirty} for the files a run leaves (contract v1.5 item 6).  Read once per process, at the
+    first call: a window that stays open while its folder is updated keeps naming the Flux it was started from."""
+    global _PRODUCER
+    if _PRODUCER is None:
+        found = identity()
+        _PRODUCER = dict(tool='flux', version=found.get('release') or found.get('commit'), commit=found.get('commit'),
+                         dirty=found.get('dirty'))
+    return dict(_PRODUCER)
+
+
 def version_file(root, release):
     """Content of the VERSION file of a package built from ``root`` (commit None when root is not its own repo)."""
     return edautil.version_file(root, release, schema=VERSION_FILE_SCHEMA)

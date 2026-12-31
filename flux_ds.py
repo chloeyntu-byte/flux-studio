@@ -413,7 +413,8 @@ def extent(design, technology=None):
     """Light outer boxes of a design (um, coil centre at the origin): ``coil_bounds`` (winding body) and
     ``bounds`` (everything drawn: legs, TAP leads, PGS, ring), for warning that a ring / PGS extent is below the
     coil.  Estimated from the parameters (passive_registry size model, leg_length, tap_lead / tap_lead_end,
-    pgs_extent, ring_extent + ring_width); nothing is drawn.  ``uncertainty_um``: the declared accuracy of every
+    pgs_extent, ring_extent + ring_width; a blank extent follows the estimated coil, ``automatic: true``); nothing is
+    drawn.  ``uncertainty_um``: the declared accuracy of every
     side (EXTENT_UNCERTAINTY_UM).
     """
     import flux_api
@@ -449,6 +450,13 @@ def extent(design, technology=None):
     margin = structure_rules.hook(model, 'leg_reach_margin')
     reach = half + leg + LEG_ROOT_MARGIN_UM / 2 + (margin(values) if margin else 0)
     ext = {'left': half, 'right': half, 'bottom': half, 'top': half}
+    size = reg.STRUCTURE_DATA[model]['size']
+    if size['kind'] == 'spiral':
+        try:                               # a spiral ending on a half turn has one turn less on its right side
+            if abs(float(values[size['turns']]) % 1 - .5) < 1e-9:
+                ext['right'] = round(half - float(values[size['width']]) - float(values[size['spacing']]), 6)
+        except (KeyError, TypeError, ValueError):
+            pass
     for side in sides:
         ext[side] = max(ext[side], reach)
     # TAP leads: lateral -> left / right to half + leg_length; routed -> its exit side to tap_lead_end (blank: half
@@ -458,7 +466,8 @@ def extent(design, technology=None):
     taps = [name for name, on in taps if on]
     lead = values.get('tap_lead', 'auto')
     tap_side = values.get('tap_side', 'auto')
-    lateral_reach = half + leg
+    further = structure_rules.hook(model, 'lateral_reach_margin')
+    lateral_reach = half + leg + (further(values) if further else 0)
     tap_sides, envelope, resolution = {}, {}, 'none' if not taps or lead == 'none' else 'predicted'
     if taps and lead != 'none':
         end = values.get('tap_lead_end')
@@ -486,17 +495,22 @@ def extent(design, technology=None):
     for side, value in list(tap_sides.items()) + list(envelope.items()):
         ext_max[side] = max(ext_max[side], value)
     ring = pgs = None
-    if values.get('ring_enabled', True) is True and values.get('ring_extent') is not None:
-        r = float(values['ring_extent']) + float(values.get('ring_width') or 0)
-        ring = dict(extent=float(values['ring_extent']), clear=float(values['ring_extent']) > half)
+    import geometry
+    sizes = geometry.shield_extents(values, extent=half)
+
+    def automatic(name):
+        return {} if values.get(name) not in (None, '') else dict(automatic=True)
+    if sizes['ring_extent'] is not None:
+        r = float(sizes['ring_extent']) + float(values.get('ring_width') or 0)
+        ring = dict(extent=float(sizes['ring_extent']), clear=float(sizes['ring_extent']) > half, **automatic('ring_extent'))
         for box in (ext, ext_max):
             for side in box:
                 box[side] = max(box[side], r)
-    if values.get('pgs_enabled', True) is True and values.get('pgs_extent') is not None:
-        pgs = dict(extent=float(values['pgs_extent']), covers=float(values['pgs_extent']) >= half)
+    if sizes['pgs_extent'] is not None:
+        pgs = dict(extent=float(sizes['pgs_extent']), covers=float(sizes['pgs_extent']) >= half, **automatic('pgs_extent'))
         for box in (ext, ext_max):
             for side in box:
-                box[side] = max(box[side], float(values['pgs_extent']))
+                box[side] = max(box[side], pgs['extent'])
     warnings = []
     if ring and not ring['clear']:
         warnings.append(dict(code='ring_extent_below_coil', fields=['ring_extent'],

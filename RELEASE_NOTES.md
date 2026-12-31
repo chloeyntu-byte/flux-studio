@@ -1,14 +1,20 @@
-# Flux Studio v1.4.0
+# Flux Studio v1.5.0
 
-A new interface, and less to configure.
+From a single coil to the assembled passives of a circuit, with less waiting and clearer answers.
 
-- **Two pages instead of three.** Draw on **Layout**, simulate on **EM simulation**. The preview follows while you type, and only what you need is on the screen.
-- **Single run, Sweep, Optimize.** Three separate modes, each with its own settings and a sentence saying what it does. The start button shows how many simulations a sweep takes.
-- **EM settings in a window.** Frequencies, accuracy, files, parallel jobs and the solver choice open from one button and apply to all three modes; the current values are summed up beside it.
-- **Finds your tools.** Flux looks for the installed Virtuoso, Spectre and EMX, the license file, the process file and its layer map by itself; `flux_config.sh` is only needed when something is not found. `python3 flux_doctor.py` shows what was found.
-- **Works without Cadence.** Open a technology file (or the fictional example), draw, and save the geometry.
-- **Logs in one place.** One run log per results folder; right-click a result for its solver log.
+- **Passive_TOP page.** Open an interface file or a run profile, see the assembled magnetics with their pins, then check, draw or simulate them as one cell. Select a result of a sweep or optimization (in the table or on the Pareto front) and press **Use in Passive_TOP**: Flux lists the sizes that change before it takes the coil, and **Undo** goes back.
+- **New charts and a history.** Charts are tiles on a page; with frequency on the axis every result is a curve. Every single run, sweep and optimization stays in **History**, with its table, charts and ranges. The table shows the self-resonance frequency.
+- **More designs can be drawn.** Crossovers fold around the coil where there was no room, underpass and TAP metals follow what fits, and shield and ground ring follow the coil size by themselves.
+- **Every pin is a port.** A layout with six pins gives an `.s6p`, ground pins included; L, Q and k stay the same. Several contacts on one leg work.
+- **Problems show before the long part.** The EMX process file is found automatically, Spectre is tried before a solve, existing cells are reported before a run. A failed run says why; a wait for a lock or queue says for what and how long.
+- **One solver in the settings.** EM settings is about EMX. A solver row appears only when you have configured another one.
+- **Structure packs with one command.** `flux_cli.py packs install ZIP --trust-code`, `remove`, `verify`, or **More > Packs…**; **Export…** collects the files for the next tool.
 
-Design files, structure packs, presets, earlier results and the command line of v1.3 keep working.
+Good to know when updating from v1.4:
 
-See CHANGELOG.md for the full history.
+- Run folders are now in `<workspace>/flux_runtime`; older ones stay where they are and open with **Open earlier results…**.
+- Inductance goals are typed in pH on the page; files keep nH.
+- S-parameter files of layouts with ground pins have more ports than before.
+- Structure packs need the versions made for this release.
+
+See CHANGELOG.md for the full list.

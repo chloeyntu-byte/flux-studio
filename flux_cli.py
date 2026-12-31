@@ -5,6 +5,7 @@
     python3 flux_cli.py generate --json --design design.json --snapshot tech-snapshot.json [--no-geometry]
     python3 flux_cli.py leg-gap-range --json --design design.json --snapshot tech-snapshot.json
     python3 flux_cli.py describe --json                        # capability list
+    python3 flux_cli.py gui [--profile FILE | --interface FILE | --design FILE] [...]   # the window
     python3 flux_cli.py models | packs                         # models and external structure packs
     python3 flux_cli.py preview --technology tech.json --design design.json --output layout.json
     python3 flux_cli.py flow --profile profile.json [--json]   # Passive_TOP chain, writes <out_dir>/status.json
@@ -104,6 +105,18 @@ def _em_summary(result):
     return '\n'.join(lines)
 
 
+def _process_summary(result):
+    process = result['process'] or {}
+    lines = [process['path']] if process else []
+    for key in ('source', 'found_by', 'status', 'sha256'):
+        if process.get(key):
+            lines.append('  %s: %s' % (key.replace('_', ' '), process[key]))
+    lines += ['  also found: %s' % row['path'] for row in process.get('candidates') or []]
+    for kind in ('warnings', 'errors'):
+        lines += ['  %s %s: %s' % (kind[:-1], item['code'], item['message']) for item in result[kind]]
+    return '\n'.join(lines)
+
+
 def _flow(flux_api, args):
     import flux_flow
     profile = args.profile
@@ -126,7 +139,7 @@ def _flow(flux_api, args):
         profile = data
     else:
         profile = Path(profile)
-    result = flux_api.passive_top_flow(profile)
+    result = flux_api.passive_top_flow(profile, resume_checks=args.resume_checks)
     if args.json:
         print(_dumps(_public_flow(result)))
     else:
@@ -139,7 +152,7 @@ def _flow(flux_api, args):
 
 
 TUNE_KEYS = ('iface', 'magnet', 'technology', 'structures', 'prior', 'bias', 'tolerance', 'top_k', 'seed', 'confirm_k',
-             'search', 'limits', 'legs', 'require_k', 'q_floor')
+             'search', 'limits', 'legs', 'require_k', 'q_floor', 'estimate', 'compact')
 TUNE_INPUT_CODES = ('fmp_unavailable', 'tune_input')
 
 
@@ -173,6 +186,11 @@ def _tune(flux_api, args):
         for key in ('iface', 'technology', 'prior', 'bias', 'legs', 'limits'):
             if key in request:
                 request[key] = _json_file(request[key], request_path.parent)
+        legs = request.get('legs')
+        if isinstance(legs, dict) and legs.get('schema') == 'vco.layout.leg_limits.v1':     # the whole file: this magnet's row
+            if request['magnet'] not in (legs.get('magnets') or {}):
+                raise ValueError('The leg limits have no magnet %s.' % request['magnet'])
+            request['legs'] = legs['magnets'][request['magnet']]
         request.setdefault('technology', None)
         result = flux_api.passive_tune(**request)
     except Exception as exc:
@@ -225,12 +243,59 @@ def _public_flow(result):
 MIN_PYTHON = (3, 7)              # module __getattr__ (structures, geometry) and more; this file itself parses on 3.6
 
 
+def _packs(args):
+    """packs list | install | remove | pack | verify: the packs of this Flux folder (pack_store.py)."""
+    import pack_store
+    try:
+        if args.action in ('install', 'remove', 'pack') and not args.target:
+            raise pack_store.PackError('packs %s needs %s.' % (args.action, {'install': 'a pack zip', 'remove': 'a pack id or name',
+                                                                             'pack': 'a pack folder, id or name'}[args.action]))
+        if args.action == 'install':
+            result = pack_store.install(args.target, trust_code=args.trust_code, force=args.force)
+        elif args.action == 'remove':
+            result = pack_store.remove(args.target, force=args.force)
+        elif args.action == 'pack':
+            result = pack_store.build_zip(args.target, args.out, with_requires=args.with_requires)
+        elif args.action == 'verify':
+            result = pack_store.verify(args.target)
+        else:
+            result = pack_store.summary()
+    except (pack_store.PackError, OSError) as exc:
+        if args.json:
+            print(_dumps(dict(ok=False, errors=[dict(part='pack', code='pack_failed', message=str(exc), fields=[])])))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 2
+    if args.json:
+        print(_dumps(result))
+    elif args.action in (None, 'list', 'verify'):
+        for row in result['packs']:
+            state = '; '.join(row['errors']) or ('ok' if args.action == 'verify' else row['source'])
+            print('%-32s %-8s %-10s %s' % (row['id'], row['version'] or '', row['kind'], 'FAILED: ' + state if row['errors'] else state))
+        for row in result.get('errors', ()):
+            print('%-32s FAILED: %s' % (row['path'], '; '.join(row['errors'])))
+    elif args.action == 'install':
+        for row in result['installed']:
+            print('Installed {id} {version} in {folder}/ ({files} files).'.format(**row))
+        for id in result['kept']:
+            print('%s was already installed and stays.' % id)
+        for id in result['other_kinds']:
+            print('%s is a pack for another tool and was not installed.' % id)
+        print('Restart Flux to use the new packs.')
+    else:
+        print({'remove': 'Removed {id} {version} ({files} files). Restart Flux.',
+               'pack': 'Wrote {zip} ({files} files, sha256 {sha256}).'}[args.action].format(**result))
+    return 0 if result['ok'] else 1
+
+
 def _backend_command(args):
     """models / packs / preview: the structure packs and an offline preview, straight from the backend."""
     import backend
     if args.command == 'models':
         print(_dumps(backend.models()))
         return 0
+    if args.command == 'packs' and args.action:
+        return _packs(args)
     if args.command == 'packs':
         packs = backend.structure_pack_report()
         print(_dumps(packs))
@@ -248,21 +313,14 @@ def _backend_command(args):
         return 2
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    as_json = '--json' in argv
-    if sys.version_info < MIN_PYTHON:
-        message = 'Flux needs Python %d.%d or newer; this is Python %d.%d (%s).' % (
-            MIN_PYTHON + tuple(sys.version_info[:2]) + (sys.executable,))
-        print(_dumps({'ok': False, 'warnings': [], 'errors': [
-            {'part': 'input', 'code': 'missing_dependency', 'message': message, 'fields': []}]}) if as_json
-              else 'errors\n  error missing_dependency: %s' % message)
-        return 2
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import flux_api
+GUI_OPTIONS = ('--design', '--interface', '--profile', '--context', '--technology', '--command-wrapper')
+
+
+def _parser():
+    """The argument parser; flux_flow.COMMANDS describes its commands (a test compares the two)."""
     parser = _Parser(description=__doc__.split('\n')[0])
     sub = parser.add_subparsers(dest='command')
-    for name in ('catalog', 'check', 'generate', 'leg-gap-range', 'describe', 'flow', 'em-status', 'tune', 'registry'):
+    for name in ('catalog', 'check', 'generate', 'leg-gap-range', 'describe', 'flow', 'em-status', 'process-file', 'tune', 'registry'):
         command = sub.add_parser(name)
         command.add_argument('--json', action='store_true', help='print JSON')
         command.add_argument('--command-wrapper', metavar='CMD', default=None,
@@ -270,7 +328,10 @@ def main(argv=None):
         if name == 'flow':
             command.add_argument('--profile', required=True, help='flow profile (JSON)')
             command.add_argument('--out-dir', help='override the profile out_dir')
-            command.add_argument('--no-emx', action='store_true', help='draw only (profile emx.mode none)')
+            only = command.add_mutually_exclusive_group()
+            only.add_argument('--no-emx', action='store_true', help='draw only (profile emx.mode none)')
+            only.add_argument('--resume-checks', action='store_true',
+                              help='the solve in out_dir is good but its nport checks failed (Spectre did not start): run only the checks again')
             continue
         if name == 'tune':
             command.add_argument('--request', required=True, help='tune request (JSON: iface, magnet, technology, ...)')
@@ -286,6 +347,13 @@ def main(argv=None):
         if name == 'em-status':
             command.add_argument('--interface', required=True, help='interface.v1 file')
             continue
+        if name == 'process-file':
+            command.add_argument('--technology', required=True, metavar='LIB', help='the technology library attached to the design library')
+            command.add_argument('--workspace', help='the Virtuoso workspace of the run (its emxconfig.il comes first)')
+            command.add_argument('--config', metavar='FILE', help='this emxconfig.il instead of the one found (as emx config_file)')
+            command.add_argument('--process-file', metavar='FILE', help='the file the user chose (as emx process_file)')
+            command.add_argument('--cadence-env', metavar='FILE', help='environment script of the Cadence tools (as native.cadence_env)')
+            continue
         if name == 'describe':
             continue
         if name != 'catalog':
@@ -295,12 +363,42 @@ def main(argv=None):
                                  help='read as a saved file (missing options mean what older files meant)')
         if name == 'generate':
             command.add_argument('--no-geometry', action='store_true', help='omit polygons/vias, keep pins and metrics')
+    gui = sub.add_parser('gui', help='the window (app.py); options as there', add_help=False)
+    for option in GUI_OPTIONS:
+        gui.add_argument(option)
+    gui.add_argument('--example', action='store_true')
     sub.add_parser('models', help='registered models (built-in and structure packs) with their schema')
-    sub.add_parser('packs', help='external structure packs found via FLUX_PACKS and packs/')
+    packs = sub.add_parser('packs', help='structure and solver packs: list, install, remove, zip, verify (alone: the external structure packs as JSON)')
+    packs.add_argument('action', nargs='?', choices=('list', 'install', 'remove', 'pack', 'verify'))
+    packs.add_argument('target', nargs='?', help='install: pack zip; remove, verify: pack id or name; pack: pack folder, .py file, or id or name of an installed pack')
+    packs.add_argument('--trust-code', action='store_true', help='install: packs contain Python that runs inside Flux; confirm that you trust this one')
+    packs.add_argument('--force', action='store_true', help='install: replace the installed version; remove: delete changed files too')
+    packs.add_argument('--out', help='pack: zip file to write (default <id>-<version>.zip here)')
+    packs.add_argument('--with-requires', action='store_true', help='pack: put the installed packs it needs into the same zip')
+    packs.add_argument('--json', action='store_true', help='print JSON')
     preview = sub.add_parser('preview', help='offline preview of a design against a technology JSON')
     preview.add_argument('--technology', required=True)
     preview.add_argument('--design', required=True)
     preview.add_argument('--output', required=True)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = '--json' in argv
+    if sys.version_info < MIN_PYTHON:
+        message = 'Flux needs Python %d.%d or newer; this is Python %d.%d (%s).' % (
+            MIN_PYTHON + tuple(sys.version_info[:2]) + (sys.executable,))
+        print(_dumps({'ok': False, 'warnings': [], 'errors': [
+            {'part': 'input', 'code': 'missing_dependency', 'message': message, 'fields': []}]}) if as_json
+              else 'errors\n  error missing_dependency: %s' % message)
+        return 2
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if argv[:1] == ['gui']:                        # app.py reads its own options
+        import app
+        return app.main(argv[1:], prog='flux_cli.py gui')
+    import flux_api
+    parser = _parser()
     try:
         args = parser.parse_args(argv)
     except UsageError as exc:
@@ -328,6 +426,11 @@ def main(argv=None):
             result = flux_api.em_status(args.interface)
             print(_dumps(result) if args.json else _em_summary(result))
             return 2 if not result.get('ok') else (0 if result.get('fresh') else 1)
+        if args.command == 'process-file':
+            result = flux_api.process_file(args.technology, dict(workspace=args.workspace, cadence_env=args.cadence_env),
+                                           dict(config_file=args.config, process_file=args.process_file))
+            print(_dumps(result) if args.json else _process_summary(result))
+            return 0 if result['ok'] else 1 if result['errors'][0]['code'] == 'process_not_found' else 2
         if args.command == 'flow':
             return _flow(flux_api, args)
         if args.command == 'tune':
@@ -355,11 +458,6 @@ def main(argv=None):
                 raise ValueError('generate needs --snapshot')
             result = flux_api.generate(design, args.snapshot, include_geometry=not args.no_geometry, stored=args.stored)
     except Exception as exc:          # any bad input: one structured error object, never a traceback
-        if isinstance(exc, ImportError) and getattr(exc, 'name', None) in flux_api.OPTIONAL_MODULES:
-            missing = flux_api._unavailable(args.command, exc.name)
-            print(_dumps(missing) if args.json else 'errors\n  error module_unavailable: %s'
-                  % missing['errors'][0]['message'])
-            return 2
         error = {'part': 'input', 'code': 'invalid_input', 'message': '%s: %s' % (type(exc).__name__, exc)
                  if not isinstance(exc, (OSError, ValueError)) else str(exc), 'fields': []}
         print(_dumps({'ok': False, 'errors': [error], 'warnings': []}) if args.json
