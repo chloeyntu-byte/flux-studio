@@ -24,7 +24,7 @@ Parametric RF inductor layouts, EMX campaigns, and equivalent-circuit fitting in
 
 ## Built-in structure and structure packs
 
-Flux has **one** built-in structure: the symmetric **differential inductor** with optional centre TAP, patterned ground shield and ground ring. Four more structures come as **structure packs**. They are not in this repository; download them one by one from the [Flux page](https://rf-fieldwork.com/flux/?lang=en#packs):
+Flux has **one** built-in structure: the symmetric **differential inductor** with optional centre TAP, patterned ground shield and ground ring. Four more structures come as **structure packs**. They are open source under the MIT license, like Flux, but kept outside this repository; download them one by one from the [Flux page](https://rf-fieldwork.com/flux/?lang=en#packs):
 
 | Pack | What it draws | Download |
 | --- | --- | --- |
@@ -211,10 +211,10 @@ python3 -B flux_cli.py packs remove octagonal_inductor
 SHA-256 of the current files:
 
 ```text
-1c37d67f793e2db10a0740f6f73c6be424ed703f602f0a6e6aa49f16b5f70951  flux-pack-octagonal_inductor-1.2.1.zip
-5867309f1f3801da32c096f0f20ef2a86b6689094ac8a7280bf8486d70439153  flux-pack-coplanar_transformer-1.3.1.zip
-68b2b3957d7b8ef7e362de3e31a83cf68b50fb7c7f1f40a1b5d433e62f39a97a  flux-pack-stacked_transformer-1.3.1.zip
-b92546ff131e37dd15e3cefcee7219f874a03c5a010010a5a660416b5e3fd6bb  flux-pack-head_transformer-1.0.1.zip
+4456eb9519bd64f65956649abc3ceafe99fd952fceec773dff605e2894f32db4  flux-pack-octagonal_inductor-1.2.1.zip
+be639338dcc230fd6f044e201e471b4b11118462fbe7e1b0c76dd58169261ee3  flux-pack-coplanar_transformer-1.3.1.zip
+ed1cbbf6c8ebb7a398372d2f22ce94b7f4c0da0cbe9a7418cc16d332ecdce958  flux-pack-stacked_transformer-1.3.1.zip
+5a7a39e56362af4fa16edecd2781e21303e0c448d653c006dfb60883f7f57271  flux-pack-head_transformer-1.0.1.zip
 ```
 
 ### Load or write your own
@@ -325,4 +325,4 @@ Other open-source tools:
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The downloadable structure packs are not part of this repository and not covered by this license; each names its own in its `pack.json`. The bundled raster font retains its [font license](video_font_LICENSE.txt). Viridis is a public-domain colormap by Nathaniel Smith and Stefan van der Walt.
+MIT; see [LICENSE](LICENSE). The downloadable structure packs are released under the MIT license too; each ZIP contains the license text. The bundled raster font retains its [font license](video_font_LICENSE.txt). Viridis is a public-domain colormap by Nathaniel Smith and Stefan van der Walt.

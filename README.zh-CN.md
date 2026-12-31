@@ -24,7 +24,7 @@
 
 ## 内置结构与结构包
 
-Flux 只内置**一种**结构：对称**差分电感**，可选中心抽头、图形化接地屏蔽和地环。另外四种结构以**结构包**提供，不在本仓库里，请到 [Flux 子站](https://rf-fieldwork.com/flux/?lang=zh#packs)逐个下载：
+Flux 只内置**一种**结构：对称**差分电感**，可选中心抽头、图形化接地屏蔽和地环。另外四种结构以**结构包**提供，与 Flux 一样以 MIT 许可开源，但不放在本仓库里，请到 [Flux 子站](https://rf-fieldwork.com/flux/?lang=zh#packs)逐个下载：
 
 | 结构包 | 能画什么 | 下载 |
 | --- | --- | --- |
@@ -211,10 +211,10 @@ python3 -B flux_cli.py packs remove octagonal_inductor
 当前文件的 SHA-256：
 
 ```text
-1c37d67f793e2db10a0740f6f73c6be424ed703f602f0a6e6aa49f16b5f70951  flux-pack-octagonal_inductor-1.2.1.zip
-5867309f1f3801da32c096f0f20ef2a86b6689094ac8a7280bf8486d70439153  flux-pack-coplanar_transformer-1.3.1.zip
-68b2b3957d7b8ef7e362de3e31a83cf68b50fb7c7f1f40a1b5d433e62f39a97a  flux-pack-stacked_transformer-1.3.1.zip
-b92546ff131e37dd15e3cefcee7219f874a03c5a010010a5a660416b5e3fd6bb  flux-pack-head_transformer-1.0.1.zip
+4456eb9519bd64f65956649abc3ceafe99fd952fceec773dff605e2894f32db4  flux-pack-octagonal_inductor-1.2.1.zip
+be639338dcc230fd6f044e201e471b4b11118462fbe7e1b0c76dd58169261ee3  flux-pack-coplanar_transformer-1.3.1.zip
+ed1cbbf6c8ebb7a398372d2f22ce94b7f4c0da0cbe9a7418cc16d332ecdce958  flux-pack-stacked_transformer-1.3.1.zip
+5a7a39e56362af4fa16edecd2781e21303e0c448d653c006dfb60883f7f57271  flux-pack-head_transformer-1.0.1.zip
 ```
 
 ### 加载或编写自己的结构包
@@ -325,4 +325,4 @@ DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。可下载的结构包不在本仓库内，也不适用这份许可，各包的许可写在自己的 `pack.json` 里。内置栅格字体保留其[字体许可](video_font_LICENSE.txt)。Viridis 为 Nathaniel Smith 与 Stefan van der Walt 发布的公共领域色图。
+MIT，见 [LICENSE](LICENSE)。可下载的结构包同样以 MIT 许可发布，每个 ZIP 里都带有许可全文。内置栅格字体保留其[字体许可](video_font_LICENSE.txt)。Viridis 为 Nathaniel Smith 与 Stefan van der Walt 发布的公共领域色图。

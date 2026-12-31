@@ -44,7 +44,7 @@ built-in packs stay.
 
 ## Downloaded packs
 
-The octagonal inductor and the coplanar, stacked and shared-terminal transformers are ready-made packs. The [README](../README.md#built-in-structure-and-structure-packs) lists
+The octagonal inductor and the coplanar, stacked and shared-terminal transformers are ready-made packs, released under the MIT license like Flux itself. The [README](../README.md#built-in-structure-and-structure-packs) lists
 them with their download links, the download allowance and the checksums; the
 Flux page linked there has the same files.  Install the ZIP as it is, with **More > Packs… > Install…** or the command below, and
 restart Flux.  Do not copy an unpacked folder into `packs/`: three of these packs belong in `builtin_packs/`, where `install` puts them.
@@ -266,7 +266,7 @@ Flux 的每种绕组结构都由结构包注册。差分电感始终内置（核
 
 ### 安装结构包
 
-八角电感、共面变压器、层叠变压器和共用端变压器是现成的结构包，下载链接、下载次数规则和校验和见 [README](../README.zh-CN.md#内置结构与结构包)，
+八角电感、共面变压器、层叠变压器和共用端变压器是现成的结构包，同样以 MIT 许可发布；下载链接、下载次数规则和校验和见 [README](../README.zh-CN.md#内置结构与结构包)，
 那里链接的 Flux 子站上也有同样的文件。ZIP 不用解压，用 **More > Packs… > Install…** 或下面的命令安装，然后重启 Flux。
 不要把解压后的文件夹复制到 `packs/`：其中三个包要放在 `builtin_packs/`，由 `install` 负责。
 
