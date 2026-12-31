@@ -184,15 +184,15 @@ class MagconnTests(unittest.TestCase):
                                    cut_size=[0.4, 0.4], cut_spacing=[0.4, 0.4], lower_enclosure=[0.3, 0.3], upper_enclosure=[0.3, 0.3])],
                         ports=[dict(name='A', net='W', layer='M9', role='signal', bbox=[[0, 0], [2, 2]]),
                                dict(name='B', net='W', layer='M8', role='signal', bbox=[[0, 18], [2, 20]])])
-        mapping = {('M9', 'drawing'): (169, 0), ('M9', 'pin'): (179, 0), ('M8', 'drawing'): (168, 0), ('M8', 'pin'): (178, 0),
-                   ('VIA8', 'drawing'): (188, 0)}
+        mapping = {('M9', 'drawing'): (125, 0), ('M9', 'pin'): (168, 0), ('M8', 'drawing'): (118, 0), ('M8', 'pin'): (165, 0),
+                   ('VIA8', 'drawing'): (138, 0)}
         spec = magconn.gds_spec(geometry, mapping)
-        cut = [(188, 0, rect(8.8, 18.8, 9.2, 19.2)), (168, 0, rect(8.5, 18.5, 9.5, 19.5)), (169, 0, rect(8.5, 18.5, 9.5, 19.5))]
-        good = dict(TOP=dict(polys=[(169, 0, rect(0, 0, 10, 2)), (169, 0, rect(8, 0, 10, 20)), (168, 0, rect(0, 18, 10, 20))],
-                             texts=[(179, 0, 'A', (1, 1)), (178, 0, 'B', (1, 19))], refs=[('V', (0, 0))]),
+        cut = [(138, 0, rect(8.8, 18.8, 9.2, 19.2)), (118, 0, rect(8.5, 18.5, 9.5, 19.5)), (125, 0, rect(8.5, 18.5, 9.5, 19.5))]
+        good = dict(TOP=dict(polys=[(125, 0, rect(0, 0, 10, 2)), (125, 0, rect(8, 0, 10, 20)), (118, 0, rect(0, 18, 10, 20))],
+                             texts=[(168, 0, 'A', (1, 1)), (165, 0, 'B', (1, 19))], refs=[('V', (0, 0))]),
                     V=dict(polys=cut))
         broken = copy.deepcopy(good)
-        broken['TOP']['polys'][1] = (169, 0, rect(8, 2.5, 10, 20))           # 0.5 um gap in the M9 riser
+        broken['TOP']['polys'][1] = (125, 0, rect(8, 2.5, 10, 20))           # 0.5 um gap in the M9 riser
         engines = ['flux-exact'] + (['shapely'] if magconn.engine() == 'shapely' else [])
         with tempfile.TemporaryDirectory(prefix='magconn-') as tmp:
             for label, cells, ok in (('good', good, True), ('broken', broken, False)):
@@ -209,13 +209,13 @@ class MagconnTests(unittest.TestCase):
         """EM cells stream their pins as shapes with property 1 ("T P__0 A inputOutput"), not as TEXT."""
         geometry = dict(polygons=[dict(layer='M9', net='W', points=rect(0, 0, 10, 2))], vias=[],
                         ports=[dict(name='A', net='W', layer='M9', role='signal', bbox=[[0, 0], [2, 2]])])
-        spec = magconn.gds_spec(geometry, {('M9', 'drawing'): (169, 0)})
+        spec = magconn.gds_spec(geometry, {('M9', 'drawing'): (125, 0)})
         engines = ['flux-exact'] + (['shapely'] if magconn.engine() == 'shapely' else [])
         with tempfile.TemporaryDirectory(prefix='magconn-') as tmp:
             for where, ok in (((0, 0, 2, 2), True), ((20, 0, 22, 2), False)):
                 path = Path(tmp) / ('pin%d.gds' % where[0])
-                path.write_bytes(_gds(dict(TOP=dict(polys=[(169, 0, rect(0, 0, 10, 2))] + ([] if ok else [(169, 0, rect(20, 0, 22, 2))]),
-                                                    pins=[(169, 0, rect(*where), 'T P__0 A inputOutput')]))))
+                path.write_bytes(_gds(dict(TOP=dict(polys=[(125, 0, rect(0, 0, 10, 2))] + ([] if ok else [(125, 0, rect(20, 0, 22, 2))]),
+                                                    pins=[(125, 0, rect(*where), 'T P__0 A inputOutput')]))))
                 for method in engines:
                     with self.subTest(ok=ok, method=method):
                         report = magconn.check_gds(path, spec, method=method, top='TOP')

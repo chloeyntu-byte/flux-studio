@@ -72,13 +72,13 @@ class CutLayerGroupingTests(unittest.TestCase):
     """A valid VIA1 and a VIA2 without M3 at the same coordinates: the VIA2 is dangling."""
     def test_coincident_cuts(self):
         mapping = dict(MAP)
-        mapping.update({('M1', 'drawing'): (161, 0), ('M2', 'drawing'): (162, 0), ('M3', 'drawing'): (163, 0), ('M1', 'pin'): (171, 0),
-                        ('VIA1', 'drawing'): (181, 0), ('VIA2', 'drawing'): (182, 0)})
+        mapping.update({('M1', 'drawing'): (101, 0), ('M2', 'drawing'): (104, 0), ('M3', 'drawing'): (107, 0), ('M1', 'pin'): (151, 0),
+                        ('VIA1', 'drawing'): (130, 0), ('VIA2', 'drawing'): (132, 0)})
         geometry = dict(polygons=[poly('P', rect(0, 0, 4, 4), layer='M1'), poly('P', rect(0, 0, 4, 4), layer='M2')], vias=[],
                         ports=[port('A', 'P', [[0, 0], [1, 1]], layer='M1')])
         cut = rect(1.8, 1.8, 2.2, 2.2)
-        cells = dict(TOP=dict(polys=[(161, 0, rect(0, 0, 4, 4)), (162, 0, rect(0, 0, 4, 4)), (181, 0, cut), (182, 0, cut)],
-                              texts=[(171, 0, 'A', (0.5, 0.5))]))
+        cells = dict(TOP=dict(polys=[(101, 0, rect(0, 0, 4, 4)), (104, 0, rect(0, 0, 4, 4)), (130, 0, cut), (132, 0, cut)],
+                              texts=[(151, 0, 'A', (0.5, 0.5))]))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'c.gds'
             path.write_bytes(_gds(cells))
@@ -87,7 +87,7 @@ class CutLayerGroupingTests(unittest.TestCase):
                 with self.subTest(method=method):
                     report = magconn.check_gds(path, spec, method=method, top='TOP')
                     self.assertEqual(report['dangling_count'], 1, report['dangling_vias'])
-                    self.assertEqual(report['dangling_vias'][0]['cut_layer'], [182, 0])
+                    self.assertEqual(report['dangling_vias'][0]['cut_layer'], [132, 0])
                     self.assertFalse(report['ok'])
 
 

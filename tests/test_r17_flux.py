@@ -130,7 +130,7 @@ class ProcessApprovalTests(unittest.TestCase):
         self.proc.write_text('fixture\n')
         (procs / 'CANDIDATE.json').write_text(json.dumps({'status': 'NOT_APPROVED_AS_DEFAULT', 'candidate': str(self.proc),
                                                            'warning': 'Experimental assumptions.'}))
-        (install / 'map.layermap').write_text('M9 drawing 169 2\n')
+        (install / 'map.layermap').write_text('M9 drawing 125 2\n')
         self.config = install / 'emxconfig.il'
         self.config.write_text('EMX_path="."\nEMX_layer_table=\'(("Tech" "map.layermap"))\n'
                                'EMX_process_path=\'(("Tech" "%s"))\nEMX_process_name=\'(("Tech" "tech_experimental.proc"))\n'

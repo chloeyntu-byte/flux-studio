@@ -89,7 +89,7 @@ class EMXAdapterTests(unittest.TestCase):
         self.install = self.root / 'software prefix'; self.install.mkdir()
         self.binary = self.install / 'emx'; self.binary.write_text('#!/bin/sh\nexit 0\n'); self.binary.chmod(0o755)
         self.strmout = self.install / 'strmout'; shutil.copy2(str(self.binary), str(self.strmout))
-        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L169T2\nconductor 1 1e7 m9\n')
+        self.process = self.install / 'stack.proc'; self.process.write_text('define m9=L125T2\nconductor 1 1e7 m9\n')
         self.layer_map = self.install / 'stack.layermap'; self.layer_map.write_text('M9 drawing 91 7\n')
         self.config_file = self.install / 'emxconfig.il'
         self.config_file.write_text('EMX_path="."\nEMX_layer_table=\'(("ActualTech" "stack.layermap"))\n'

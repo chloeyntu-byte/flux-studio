@@ -1653,7 +1653,7 @@ and great-grandparent, then the workspace directory.  Below each root Flux looks
 directly under it; and `<root>/*/stream/*`, `<root>/*/streamout/*`, `<root>/*/strmout/*`, `<root>/*/layermap*/*`.
 File names: `*.layermap`, `*.layerMap`, `*stream*.map`, `*.map` (best to last); names containing `display`, `rcx`,
 `qrc`, `lvs`, `drc`, `xrc`, `pex`, `fill`, `dummy`, `density`, `antenna`, `calibre`, `ict`, `itf`, `techmap`, `devmap`,
-`model` are skipped.  Content check: at least three rows with two names and two integers (`M9 drawing 169 2`);
+`model` are skipped.  Content check: at least three rows with two names and two integers (`M9 drawing 125 2`);
 files above 4 MB or beyond the first 300 examined are skipped.  Selection: once the pin LPPs are known
 (`prepare_job`), the candidate that maps most of them wins, then the better name, then the nearer root, then the path;
 all candidates are recorded (`job.layer_map_info`, `flux_run.log`).  Nothing found: the error lists the searched

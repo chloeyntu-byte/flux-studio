@@ -1425,7 +1425,7 @@ def _flux_version():
 def gds_layer_bounds(gds, top, passive, layer_map, proc, with_polygons=False):
     """Per magnet, per conductor layer, the bbox of the metal of a frozen Passive_TOP GDS (Passive_TOP frame).
 
-    Conductors: every conductor the EMX proc defines, named by the stream map's drawing LPP (e.g. drawing LPP 169/2 -> M9);
+    Conductors: every conductor the EMX proc defines, named by the stream map's drawing LPP (e.g. drawing LPP 125/2 -> M9);
     pin / label shapes are not metal.  A shape belongs to the magnet whose ``passive.magnets[].bounds`` contains it
     (the magnets' bounds do not overlap); a shape in no magnet, or in more than one, is refused."""
     import shlex

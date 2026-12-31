@@ -18,9 +18,9 @@ from test_interface_v1 import TECH
 from test_keepouts_and_magconn import _gds, nm, rect
 
 ENGINES = ['flux-exact'] + (['shapely'] if magconn.engine() == 'shapely' else [])
-MAP = {('M9', 'drawing'): (169, 2), ('M9', 'pin'): (179, 0), ('M8', 'drawing'): (168, 1), ('M8', 'pin'): (178, 0),
-       ('VIA8', 'drawing'): (188, 1), ('VIA8', 'pin'): (192, 3), ('M7', 'drawing'): (167, 0), ('VIA7', 'drawing'): (187, 1),
-       ('AP', 'drawing'): (154, 0), ('RV', 'drawing'): (155, 0)}
+MAP = {('M9', 'drawing'): (125, 2), ('M9', 'pin'): (168, 0), ('M8', 'drawing'): (118, 1), ('M8', 'pin'): (165, 0),
+       ('VIA8', 'drawing'): (138, 1), ('VIA8', 'pin'): (171, 3), ('M7', 'drawing'): (119, 0), ('VIA7', 'drawing'): (136, 1),
+       ('AP', 'drawing'): (140, 0), ('RV', 'drawing'): (141, 0)}
 # The stack's vias under the cut names MAP draws (the fictional stacks call them CUTn).
 STACK = magconn.conductor_stack(dict(TECH, vias=[dict(v, cut_layer='RV' if v['upper'] == 'AP' else 'VIA' + v['lower'][1:])
                                              for v in TECH['vias']]))
@@ -46,15 +46,15 @@ def check(geometry, cells, method, top='TOP', mapping=MAP, stack=STACK, shared=N
 
 TWO = dict(polygons=[poly('P', rect(0, 0, 10, 2)), poly('S', rect(0, 5, 10, 7))], vias=[],
            ports=[port('A', 'P', [[0, 0], [2, 2]]), port('B', 'S', [[0, 5], [2, 7]])])
-TWO_CELLS = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 10, 2)), (169, 2, rect(0, 5, 10, 7))],
-                          texts=[(179, 0, 'A', (1, 1)), (179, 0, 'B', (1, 6))]))
+TWO_CELLS = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 10, 2)), (125, 2, rect(0, 5, 10, 7))],
+                          texts=[(168, 0, 'A', (1, 1)), (168, 0, 'B', (1, 6))]))
 
 
 class StackTests(unittest.TestCase):
     """P1-1: M8 / VIA8 in the GDS take part although the expected geometry is M9 only."""
     def test_cross_layer_short(self):
         cells = copy.deepcopy(TWO_CELLS)
-        cells['TOP']['polys'] += [(168, 1, rect(4, 0, 6, 7)), (188, 1, rect(4.8, 0.8, 5.2, 1.2)), (188, 1, rect(4.8, 5.8, 5.2, 6.2))]
+        cells['TOP']['polys'] += [(118, 1, rect(4, 0, 6, 7)), (138, 1, rect(4.8, 0.8, 5.2, 1.2)), (138, 1, rect(4.8, 5.8, 5.2, 6.2))]
         for method in ENGINES:
             with self.subTest(method=method):
                 self.assertTrue(check(TWO, TWO_CELLS, method)['ok'])
@@ -76,9 +76,9 @@ class StackTests(unittest.TestCase):
 class TopCellTests(unittest.TestCase):
     """P1-2: the caller's top cell, never the largest one."""
     def test_named_top(self):
-        broken = dict(polys=[(169, 2, rect(0, 0, 4, 2)), (169, 2, rect(6, 0, 10, 2)), (169, 2, rect(0, 5, 10, 7))],
-                      texts=[(179, 0, 'A', (1, 1)), (179, 0, 'B', (1, 6))])
-        other = dict(polys=TWO_CELLS['TOP']['polys'] + [(169, 2, rect(30, 0, 40, 2))] * 3, texts=TWO_CELLS['TOP']['texts'])
+        broken = dict(polys=[(125, 2, rect(0, 0, 4, 2)), (125, 2, rect(6, 0, 10, 2)), (125, 2, rect(0, 5, 10, 7))],
+                      texts=[(168, 0, 'A', (1, 1)), (168, 0, 'B', (1, 6))])
+        other = dict(polys=TWO_CELLS['TOP']['polys'] + [(125, 2, rect(30, 0, 40, 2))] * 3, texts=TWO_CELLS['TOP']['texts'])
         cells = dict(TOP=broken, OTHER=other)
         for method in ENGINES:
             with self.subTest(method=method):
@@ -103,9 +103,9 @@ class AnyNetShortTests(unittest.TestCase):
         return g
 
     def test_ground_short(self):
-        cells = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 4, 2)), (169, 2, rect(-20, -20, -18, 20)), (169, 2, rect(18, -20, 20, 20)),
-                                     (169, 2, rect(-18, 18, 18, 20))],
-                              texts=[(179, 0, 'A', (1, 1)), (179, 0, 'GND_RING', (-19, 1)), (179, 0, 'VDD_RING', (19, 1))]))
+        cells = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 4, 2)), (125, 2, rect(-20, -20, -18, 20)), (125, 2, rect(18, -20, 20, 20)),
+                                     (125, 2, rect(-18, 18, 18, 20))],
+                              texts=[(168, 0, 'A', (1, 1)), (168, 0, 'GND_RING', (-19, 1)), (168, 0, 'VDD_RING', (19, 1))]))
         for method in ENGINES:
             with self.subTest(method=method):
                 report = check(self.geometry(), cells, method)
@@ -139,8 +139,8 @@ class DiagonalEdgeTests(unittest.TestCase):
     def test_engines_agree_on_export(self):
         geometry = dict(polygons=[poly('P', [[0, 0], [1.105, 0], [1.105, 1.105]]), poly('P', [[0, 0], [1.105, 1.105], [0, 1.105]])],
                         vias=[], ports=[port('A', 'P', [[0.9, 0.1], [1.0, 0.2]])])
-        cells = dict(TOP=dict(polys=[(169, 2, geometry['polygons'][0]['points']), (169, 2, geometry['polygons'][1]['points'])],
-                              texts=[(179, 0, 'A', (0.95, 0.15))]))
+        cells = dict(TOP=dict(polys=[(125, 2, geometry['polygons'][0]['points']), (125, 2, geometry['polygons'][1]['points'])],
+                              texts=[(168, 0, 'A', (0.95, 0.15))]))
         results = {method: check(geometry, cells, method)['ok'] for method in ENGINES}
         self.assertEqual(set(results.values()), {True}, results)
 
@@ -151,8 +151,8 @@ class CornerLabelTests(unittest.TestCase):
         for nets, ok in ((('P', 'S'), False), (('P', 'P'), True)):
             geometry = dict(polygons=[poly(nets[0], rect(0, 0, 2, 2)), poly(nets[1], rect(2, 2, 4, 4))], vias=[],
                             ports=[port('A', 'P', [[1.9, 1.9], [2.1, 2.1]])] + ([port('B', 'S', [[3, 3], [4, 4]])] if nets[1] == 'S' else []))
-            shapes = [(169, 2, rect(0, 0, 2, 2)), (169, 2, rect(2, 2, 4, 4))]
-            texts = [(179, 0, 'A', (2, 2))] + ([(179, 0, 'B', (3.5, 3.5))] if nets[1] == 'S' else [])
+            shapes = [(125, 2, rect(0, 0, 2, 2)), (125, 2, rect(2, 2, 4, 4))]
+            texts = [(168, 0, 'A', (2, 2))] + ([(168, 0, 'B', (3.5, 3.5))] if nets[1] == 'S' else [])
             for order in (shapes, shapes[::-1]):
                 for method in ENGINES:
                     with self.subTest(nets=nets, order=order[0][2][0], method=method):
@@ -168,12 +168,12 @@ class LabelPurposeTests(unittest.TestCase):
     """P2-6: a separately mapped label LPP (and any pin / label purpose) carries pin names."""
     def test_label_lpp(self):
         mapping = dict(MAP)
-        mapping[('M9', 'label')] = (189, 0)
+        mapping[('M9', 'label')] = (170, 0)
         geometry = dict(polygons=[poly('P', rect(0, 0, 10, 2))], vias=[], ports=[port('A', 'P', [[0, 0], [2, 2]])])
-        cells = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 10, 2))], texts=[(189, 0, 'A', (1, 1))]))
+        cells = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 10, 2))], texts=[(170, 0, 'A', (1, 1))]))
         spec = magconn.gds_spec(geometry, mapping, STACK)
-        self.assertIn([189, 0], spec['pins']['M9'])
-        self.assertIn([179, 0], spec['pins']['M9'])
+        self.assertIn([170, 0], spec['pins']['M9'])
+        self.assertIn([168, 0], spec['pins']['M9'])
         for method in ENGINES:
             with self.subTest(method=method):
                 report = check(geometry, cells, method, mapping=mapping)
@@ -234,7 +234,7 @@ class SharedConductorTests(unittest.TestCase):
         spec = magconn.gds_spec(TWO, MAP, STACK)
         spec['expected']['shared'] = [['P', 'S']]
         cells = copy.deepcopy(TWO_CELLS)
-        cells['TOP']['polys'].append((169, 2, rect(4, 1, 5, 6)))
+        cells['TOP']['polys'].append((125, 2, rect(4, 1, 5, 6)))
         with tempfile.TemporaryDirectory(prefix='magconn-') as tmp:
             path = Path(tmp) / 'case.gds'
             path.write_bytes(_gds(cells))

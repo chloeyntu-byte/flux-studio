@@ -26,14 +26,14 @@ from test_keepouts_and_magconn import _gds, rect
 from test_magconn_stack_and_labels import ENGINES, MAP, STACK, poly, port
 from test_proc_conductors_and_shared_ground import PROC
 
-TWO_WELL_PROC = PROC.replace('via psub m1 26 ohms/via cont*psub', 'via psub m1 26 ohms/via cont*psub\nvia nsub m1 26 ohms/via cont*nsub') \
-    .replace('define psub=L11T0*L12T0', 'define psub=L11T0*L12T0\ndefine nsub=L11T0*L13T0') \
-    .replace('conductor 0.1 15.3 ohms/sq po', 'conductor 0.086 16 ohms/sq psub\nconductor 0.086 16 ohms/sq nsub\nconductor 0.1 15.3 ohms/sq po')
+TWO_WELL_PROC = PROC.replace('via psub m1 8 ohms/via cont*psub', 'via psub m1 8 ohms/via cont*psub\nvia nsub m1 8 ohms/via cont*nsub') \
+    .replace('define psub=L11T0*L12T0', 'define psub=L11T0*L12T0\ndefine nsub=L11T0*L14T0') \
+    .replace('conductor 0.2 10 ohms/sq po', 'conductor 0.3 20 ohms/sq psub\nconductor 0.3 20 ohms/sq nsub\nconductor 0.2 10 ohms/sq po')
 
 
 def mapping():
     m = dict(MAP)
-    m.update({('PO', 'drawing'): (157, 0), ('CO', 'drawing'): (160, 0), ('M1', 'drawing'): (161, 0), ('M1', 'pin'): (171, 0)})
+    m.update({('PO', 'drawing'): (90, 0), ('CO', 'drawing'): (91, 0), ('M1', 'drawing'): (101, 0), ('M1', 'pin'): (151, 0)})
     return m
 
 
@@ -42,8 +42,8 @@ class PerCutViaTests(unittest.TestCase):
     def test_single_po_contact(self):
         geometry = dict(polygons=[poly('P', rect(0, 0, 10, 2), layer='M1')], vias=[],
                         ports=[port('A', 'P', [[0, 0], [2, 2]], layer='M1')])
-        cells = dict(TOP=dict(polys=[(161, 0, rect(0, 0, 10, 2)), (157, 0, rect(2.5, 0.5, 4, 1.5)), (160, 0, rect(3.05, 0.85, 3.25, 1.05))],
-                              texts=[(171, 0, 'A', (1, 1))]))
+        cells = dict(TOP=dict(polys=[(101, 0, rect(0, 0, 10, 2)), (90, 0, rect(2.5, 0.5, 4, 1.5)), (91, 0, rect(3.05, 0.85, 3.25, 1.05))],
+                              texts=[(151, 0, 'A', (1, 1))]))
         with tempfile.TemporaryDirectory() as tmp:
             proc = Path(tmp) / 'stack.proc'
             proc.write_text(TWO_WELL_PROC)
@@ -56,7 +56,7 @@ class PerCutViaTests(unittest.TestCase):
                     self.assertEqual(report['dangling_count'], 0, report['dangling_vias'])
                     self.assertTrue(report['ok'], report['problems'])
                     bad = copy.deepcopy(cells)
-                    bad['TOP']['polys'][1] = (157, 0, rect(5.5, 0.5, 7, 1.5))                 # PO moved off the cut
+                    bad['TOP']['polys'][1] = (90, 0, rect(5.5, 0.5, 7, 1.5))                 # PO moved off the cut
                     path.write_bytes(_gds(bad))
                     report = magconn.check_gds(path, spec, method=method, top='TOP', process_file=proc)
                     self.assertEqual(report['dangling_count'], 1)
@@ -74,7 +74,7 @@ class ReplayProcTests(unittest.TestCase):
             other = Path(tmp) / 'other.proc'
             other.write_text(TWO_WELL_PROC)
             path = Path(tmp) / 'c.gds'
-            path.write_bytes(_gds(dict(TOP=dict(polys=[(169, 2, rect(0, 0, 10, 2))], texts=[(179, 0, 'A', (1, 1))]))))
+            path.write_bytes(_gds(dict(TOP=dict(polys=[(125, 2, rect(0, 0, 10, 2))], texts=[(168, 0, 'A', (1, 1))]))))
             spec = magconn.gds_spec(geometry, MAP, STACK, proc=proc)
             self.assertTrue(magconn.check_gds(path, spec, top='TOP', process_file=proc)['ok'])
             with self.assertRaisesRegex(ValueError, 'not the job process file'):

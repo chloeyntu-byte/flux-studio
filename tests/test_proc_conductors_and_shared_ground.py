@@ -26,25 +26,25 @@ from test_interface_v1 import TECH, fake_nport, interface
 from test_keepouts_and_magconn import _gds, rect
 from test_magconn_stack_and_labels import ENGINES, MAP, STACK, TWO, TWO_CELLS, poly, port
 
-PROC = """define po = L157T0
-define m1 = L161T0
-define m9 = L169T2
-define via1 = L181T0
-define cont=count(L160T0)
+PROC = """define po = L90T0
+define m1 = L101T0
+define m9 = L125T2
+define via1 = L130T0
+define cont=count(L91T0)
 define psub=L11T0*L12T0
 layer 1 1
-conductor 0.1 15.3 ohms/sq po
-conductor 0.18 3e7 m1
-conductor 3.4 5e7 m9
-via po m1 20 ohms/via cont*po
-via psub m1 26 ohms/via cont*psub
+conductor 0.2 10 ohms/sq po
+conductor 0.5 2e7 m1
+conductor 2 4e7 m9
+via po m1 5 ohms/via cont*po
+via psub m1 8 ohms/via cont*psub
 """
 
 
 def run_check(geometry, cells, method, proc=None, mapping=None, shared=None):
     if mapping is None:
         mapping = dict(MAP)
-        mapping.update({('PO', 'drawing'): (157, 0), ('CO', 'drawing'): (160, 0), ('M1', 'drawing'): (161, 0), ('M1', 'pin'): (171, 0)})
+        mapping.update({('PO', 'drawing'): (90, 0), ('CO', 'drawing'): (91, 0), ('M1', 'drawing'): (101, 0), ('M1', 'pin'): (151, 0)})
     with tempfile.TemporaryDirectory(prefix='magconn-') as tmp:
         os.chmod(tmp, 0o755)
         proc_path = None
@@ -60,21 +60,21 @@ def run_check(geometry, cells, method, proc=None, mapping=None, shared=None):
 
 
 class ProcConductorTests(unittest.TestCase):
-    """P1: PO (157/0) is a proc conductor joined to M1 by CO (160/0): a PO/CO bridge between P and S is a short."""
+    """P1: PO (90/0) is a proc conductor joined to M1 by CO (91/0): a PO/CO bridge between P and S is a short."""
     def test_parse(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'x.proc'
             path.write_text(PROC)
             stack = magconn.proc_stack(path)
-        self.assertEqual(stack['conductors']['po'], [[157, 0]])
-        self.assertIn(dict(lower='po', upper='m1', cuts=[[160, 0]]), stack['vias'])
+        self.assertEqual(stack['conductors']['po'], [[90, 0]])
+        self.assertIn(dict(lower='po', upper='m1', cuts=[[91, 0]]), stack['vias'])
 
     def test_po_co_bridge(self):
         geometry = dict(polygons=[poly('P', rect(0, 0, 10, 2), layer='M1'), poly('S', rect(0, 5, 10, 7), layer='M1')], vias=[],
                         ports=[port('A', 'P', [[0, 0], [2, 2]], layer='M1'), port('B', 'S', [[0, 5], [2, 7]], layer='M1')])
-        cells = dict(TOP=dict(polys=[(161, 0, rect(0, 0, 10, 2)), (161, 0, rect(0, 5, 10, 7)), (157, 0, rect(4, 0.5, 6, 6.5)),
-                                     (160, 0, rect(4.9, 0.9, 5.1, 1.1)), (160, 0, rect(4.9, 5.9, 5.1, 6.1))],
-                              texts=[(171, 0, 'A', (1, 1)), (171, 0, 'B', (1, 6))]))
+        cells = dict(TOP=dict(polys=[(101, 0, rect(0, 0, 10, 2)), (101, 0, rect(0, 5, 10, 7)), (90, 0, rect(4, 0.5, 6, 6.5)),
+                                     (91, 0, rect(4.9, 0.9, 5.1, 1.1)), (91, 0, rect(4.9, 5.9, 5.1, 6.1))],
+                              texts=[(151, 0, 'A', (1, 1)), (151, 0, 'B', (1, 6))]))
         for method in ENGINES:
             with self.subTest(method=method):
                 report = run_check(geometry, cells, method, proc=PROC)
@@ -88,11 +88,11 @@ class ProcReReadTests(unittest.TestCase):
     def test_tampered_spec(self):
         geometry = dict(polygons=[poly('P', rect(0, 0, 10, 2), layer='M1'), poly('S', rect(0, 5, 10, 7), layer='M1')], vias=[],
                         ports=[port('A', 'P', [[0, 0], [2, 2]], layer='M1'), port('B', 'S', [[0, 5], [2, 7]], layer='M1')])
-        cells = dict(TOP=dict(polys=[(161, 0, rect(0, 0, 10, 2)), (161, 0, rect(0, 5, 10, 7)), (157, 0, rect(4, 0.5, 6, 6.5)),
-                                     (160, 0, rect(4.9, 0.9, 5.1, 1.1)), (160, 0, rect(4.9, 5.9, 5.1, 6.1))],
-                              texts=[(171, 0, 'A', (1, 1)), (171, 0, 'B', (1, 6))]))
+        cells = dict(TOP=dict(polys=[(101, 0, rect(0, 0, 10, 2)), (101, 0, rect(0, 5, 10, 7)), (90, 0, rect(4, 0.5, 6, 6.5)),
+                                     (91, 0, rect(4.9, 0.9, 5.1, 1.1)), (91, 0, rect(4.9, 5.9, 5.1, 6.1))],
+                              texts=[(151, 0, 'A', (1, 1)), (151, 0, 'B', (1, 6))]))
         mapping = dict(MAP)
-        mapping.update({('PO', 'drawing'): (157, 0), ('CO', 'drawing'): (160, 0), ('M1', 'drawing'): (161, 0), ('M1', 'pin'): (171, 0)})
+        mapping.update({('PO', 'drawing'): (90, 0), ('CO', 'drawing'): (91, 0), ('M1', 'drawing'): (101, 0), ('M1', 'pin'): (151, 0)})
         with tempfile.TemporaryDirectory(prefix='magconn-') as tmp:
             proc = Path(tmp) / 'stack.proc'
             proc.write_text(PROC)

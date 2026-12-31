@@ -20,8 +20,8 @@ from test_keepouts_and_magconn import _gds, nm, rect
 
 HAVE_SHAPELY = magconn.engine() == 'shapely'
 ENGINES = ['flux-exact'] + (['shapely'] if HAVE_SHAPELY else [])
-MAP = {('M9', 'drawing'): (169, 2), ('M9', 'pin'): (179, 0), ('M8', 'drawing'): (168, 1), ('M8', 'pin'): (178, 0),
-       ('VIA8', 'drawing'): (188, 1)}
+MAP = {('M9', 'drawing'): (125, 2), ('M9', 'pin'): (168, 0), ('M8', 'drawing'): (118, 1), ('M8', 'pin'): (165, 0),
+       ('VIA8', 'drawing'): (138, 1)}
 U_SHAPE = [[0, 0], [4, 0], [4, 4], [3, 4], [3, 1], [1, 1], [1, 4], [0, 4]]          # 10 um^2, notch [1,3]x[1,4]
 
 
@@ -96,14 +96,14 @@ class ExactOverlapTests(unittest.TestCase):
 
 
 class ConductorLayerTests(unittest.TestCase):
-    """P1-2: a pin-purpose shape (179/0) never bridges conductors (169/2)."""
+    """P1-2: a pin-purpose shape (168/0) never bridges conductors (125/2)."""
     def test_pin_purpose_does_not_conduct(self):
         geometry = dict(polygons=[poly('W', rect(0, 0, 4, 2)), poly('W', rect(6, 0, 10, 2))], vias=[],
                         ports=[port('A', 'W', [[0, 0], [2, 2]]), port('B', 'W', [[8, 0], [10, 2]])])
-        bridged = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 4, 2)), (169, 2, rect(6, 0, 10, 2)), (179, 0, rect(3, 0, 7, 2))],
-                                texts=[(179, 0, 'A', (1, 1)), (179, 0, 'B', (9, 1))]))
+        bridged = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 4, 2)), (125, 2, rect(6, 0, 10, 2)), (168, 0, rect(3, 0, 7, 2))],
+                                texts=[(168, 0, 'A', (1, 1)), (168, 0, 'B', (9, 1))]))
         joined = copy.deepcopy(bridged)
-        joined['TOP']['polys'].append((169, 2, rect(3, 0, 7, 2)))
+        joined['TOP']['polys'].append((125, 2, rect(3, 0, 7, 2)))
         geometry_joined = copy.deepcopy(geometry)
         geometry_joined['polygons'].append(poly('W', rect(3, 0, 7, 2)))
         for method in ENGINES:
@@ -118,7 +118,7 @@ class WindingCoverageTests(unittest.TestCase):
     def setUp(self):
         self.geometry = dict(polygons=[poly('P', rect(0, 0, 10, 2)), poly('S', rect(0, 5, 10, 7))], vias=[],
                              ports=[port('A', 'P', [[0, 0], [2, 2]])])
-        self.cells = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 10, 2)), (169, 2, rect(0, 5, 10, 7))], texts=[(179, 0, 'A', (1, 1))]))
+        self.cells = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 10, 2)), (125, 2, rect(0, 5, 10, 7))], texts=[(168, 0, 'A', (1, 1))]))
 
     def test_clean(self):
         for method in ENGINES:
@@ -128,7 +128,7 @@ class WindingCoverageTests(unittest.TestCase):
 
     def test_short(self):
         cells = copy.deepcopy(self.cells)
-        cells['TOP']['polys'].append((169, 2, rect(4, 1, 5, 6)))
+        cells['TOP']['polys'].append((125, 2, rect(4, 1, 5, 6)))
         for method in ENGINES:
             with self.subTest(method=method):
                 report = run_gds(self, self.geometry, cells, False, method)
@@ -138,7 +138,7 @@ class WindingCoverageTests(unittest.TestCase):
         geometry = copy.deepcopy(self.geometry)
         geometry['polygons'] = [poly('P', rect(0, 0, 10, 2)), poly('S', rect(0, 5, 4, 7)), poly('S', rect(4, 5, 10, 7))]
         cells = copy.deepcopy(self.cells)
-        cells['TOP']['polys'] = [(169, 2, rect(0, 0, 10, 2)), (169, 2, rect(0, 5, 4, 7)), (169, 2, rect(4.5, 5, 10, 7))]
+        cells['TOP']['polys'] = [(125, 2, rect(0, 0, 10, 2)), (125, 2, rect(0, 5, 4, 7)), (125, 2, rect(4.5, 5, 10, 7))]
         for method in ENGINES:
             with self.subTest(method=method):
                 report = run_gds(self, geometry, cells, False, method)
@@ -146,7 +146,7 @@ class WindingCoverageTests(unittest.TestCase):
 
     def test_stray_conductor(self):
         cells = copy.deepcopy(self.cells)
-        cells['TOP']['polys'].append((169, 2, rect(20, 0, 22, 2)))
+        cells['TOP']['polys'].append((125, 2, rect(20, 0, 22, 2)))
         for method in ENGINES:
             with self.subTest(method=method):
                 report = run_gds(self, self.geometry, cells, False, method)
@@ -165,14 +165,14 @@ class SharedGroundLabelTests(unittest.TestCase):
                                   poly('VDD', rect(18, -20, 20, 20), part='ring')], vias=[],
                         ports=[port('A', 'W', [[0, 0], [2, 2]]), port('GND_RING', 'GND', [[-20, 0], [-18, 2]], role='gnd'),
                                port('GND_RING', 'VDD', [[18, 0], [20, 2]], role='vdd_ac_ground')])
-        cells = dict(TOP=dict(polys=[(169, 2, rect(0, 0, 4, 2)), (169, 2, rect(-20, -20, -18, 20)), (169, 2, rect(18, -20, 20, 20))],
-                              texts=[(179, 0, 'A', (1, 1)), (179, 0, 'GND_RING', (-19, 1)), (179, 0, 'GND_RING', (19, 1))]))
+        cells = dict(TOP=dict(polys=[(125, 2, rect(0, 0, 4, 2)), (125, 2, rect(-20, -20, -18, 20)), (125, 2, rect(18, -20, 20, 20))],
+                              texts=[(168, 0, 'A', (1, 1)), (168, 0, 'GND_RING', (-19, 1)), (168, 0, 'GND_RING', (19, 1))]))
         for method in ENGINES:
             with self.subTest(method=method):
                 report = run_gds(self, geometry, cells, True, method)
                 self.assertTrue(report['warnings'])
         moved = copy.deepcopy(cells)
-        moved['TOP']['texts'][2] = (179, 0, 'GND_RING', (10, 10))                 # a label on no conductor
+        moved['TOP']['texts'][2] = (168, 0, 'GND_RING', (10, 10))                 # a label on no conductor
         for method in ENGINES:
             with self.subTest(method=method, case='off conductor'):
                 run_gds(self, geometry, moved, False, method)
@@ -182,15 +182,15 @@ class RealViaCutTests(unittest.TestCase):
     """P2-5: the assembly check uses the real cut array and each side's own enclosure, not the via bbox."""
     def via(self, lower_enclosure):
         return dict(lower='M8', upper='M9', cut_layer='VIA8', net='W', origin=[5.0, 5.0], rows=2, columns=2,
-                    cut_size=[0.36, 0.36], cut_spacing=[0.54, 0.54], lower_enclosure=[lower_enclosure] * 2,
-                    upper_enclosure=[0.6, 0.6], bbox=[[3.94, 3.94], [6.06, 6.06]])
+                    cut_size=[0.4, 0.4], cut_spacing=[0.5, 0.5], lower_enclosure=[lower_enclosure] * 2,
+                    upper_enclosure=[0.6, 0.6], bbox=[[3.75, 3.75], [6.25, 6.25]])
 
     def test_asymmetric_enclosure(self):
-        # Upper enclosure reaches x = 6.06; the lower one only 5.71 (0.08); an M8 strip from x = 5.81 meets the bbox
-        # but not the native lower metal (0.10 um gap).
+        # Upper enclosure reaches x = 6.25; the lower one only 5.75 (0.1); an M8 strip from x = 5.81 meets the bbox
+        # but not the native lower metal (0.06 um gap).
         strip = poly('W', rect(5.81, 4, 12, 6), layer='M8')
-        top = poly('W', rect(0, 4, 6.06, 6))
-        for enclosure, ok in ((0.08, False), (0.3, True)):
+        top = poly('W', rect(0, 4, 6.25, 6))
+        for enclosure, ok in ((0.1, False), (0.3, True)):
             with self.subTest(enclosure=enclosure):
                 geometry = dict(polygons=[top, strip], vias=[self.via(enclosure)],
                                 ports=[port('A', 'W', [[0, 4], [1, 6]]), port('B', 'W', [[11, 4], [12, 6]], layer='M8')])

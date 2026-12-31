@@ -20,8 +20,8 @@ import passive_top
 from test_interface_v1 import TECH, fake_nport, interface
 from test_keepouts_and_magconn import _gds
 
-LPP = {'M1': (161, 0), 'M2': (162, 0), 'M3': (163, 0), 'M4': (164, 0), 'M5': (165, 0), 'M6': (166, 0), 'M7': (167, 0), 'M8': (168, 1),
-       'M9': (169, 2), 'AP': (154, 0)}
+LPP = {'M1': (101, 0), 'M2': (104, 0), 'M3': (107, 0), 'M4': (110, 0), 'M5': (113, 0), 'M6': (116, 0), 'M7': (119, 0), 'M8': (118, 1),
+       'M9': (125, 2), 'AP': (140, 0)}
 
 
 def sha(path):
