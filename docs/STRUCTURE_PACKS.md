@@ -42,6 +42,25 @@ A pack module sets `FLUX_PACK_API` (1 or 2; default 1), optionally `PACK_NAME` /
 `structure_packs.reset()` (tests) removes the external packs with everything they registered or added; the
 built-in packs stay.
 
+## Downloaded packs
+
+The octagonal inductor and the coplanar, stacked and shared-terminal transformers are ready-made packs. The [README](../README.md#built-in-structure-and-structure-packs) lists
+them with their download links, the download allowance and the checksums; the
+Flux page linked there has the same files.  Install the ZIP as it is, with **More > Packs… > Install…** or the command below, and
+restart Flux.  Do not copy an unpacked folder into `packs/`: three of these packs belong in `builtin_packs/`, where `install` puts them.
+
+Those three need `winding_rules.passive`, and each of their ZIPs contains it:
+
+- The first one installs it.  Later ZIPs keep the installed copy, also when they carry another version, as long as it is in the range their
+  pack asks for.
+- When it is outside that range, `install` stops and says which version is needed.  `packs install NEW.zip --trust-code --force` then
+  replaces the pack and `winding_rules`, unless another installed pack needs the older version; in that case nothing is changed.
+- To update an installed pack, use the same command with `--force`.  In the window, **Install…** replaces only a ZIP that holds a single
+  pack; for the others remove the old pack first or use the command line.
+- `packs remove` on one pack leaves the others and `winding_rules` alone.  `winding_rules` itself can be removed after the last pack that needs it.
+
+Installing, removing and updating take effect after a restart of Flux.  A saved design names its structure, so it opens only while the pack is installed.
+
 ## Installing a pack
 
 Structure packs can be added and removed with one command each:
@@ -246,6 +265,20 @@ Flux 的每种绕组结构都由结构包注册。差分电感始终内置（核
 外部结构包用 `FLUX_PACKS` 指定，在内置包之后加载（结构包 API 1 / 2）。
 
 ### 安装结构包
+
+八角电感、共面变压器、层叠变压器和共用端变压器是现成的结构包，下载链接、下载次数规则和校验和见 [README](../README.zh-CN.md#内置结构与结构包)，
+那里链接的 Flux 子站上也有同样的文件。ZIP 不用解压，用 **More > Packs… > Install…** 或下面的命令安装，然后重启 Flux。
+不要把解压后的文件夹复制到 `packs/`：其中三个包要放在 `builtin_packs/`，由 `install` 负责。
+
+这三个包都需要 `winding_rules.passive`，各自的 ZIP 里都带了一份：
+
+- 装第一个包时一起装上；之后再装别的包，已安装的那份会保留。版本不同也保留，只要在新包要求的范围内。
+- 不在范围内时，`install` 会停下并说明需要哪个版本。这时用 `packs install NEW.zip --trust-code --force` 同时替换结构包和 `winding_rules`；
+  如果另一个已安装的包还需要旧版本，则不做任何改动。
+- 更新已安装的包也用同一条带 `--force` 的命令。界面里的 **Install…** 只能直接替换单个包的 ZIP，其余的先卸载旧包，或者用命令行。
+- `packs remove` 卸载一个包，不影响其他包和 `winding_rules`；用到 `winding_rules` 的包都卸载后，才能卸载它。
+
+安装、卸载和更新都在重启 Flux 后生效。设计文件按名称引用结构，对应的结构包装着时才能打开。
 
 一条命令安装或卸载结构包：
 

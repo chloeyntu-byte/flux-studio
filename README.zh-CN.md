@@ -24,7 +24,18 @@
 
 ## 内置结构与结构包
 
-Flux 只内置**一种**结构：对称**差分电感**，可选中心抽头、图形化接地屏蔽和地环。其他结构以**结构包**提供，本仓库不包含。可以自己编写结构包（见下文[结构包](#结构包)），也可以通过 [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues) 联系维护者。
+Flux 只内置**一种**结构：对称**差分电感**，可选中心抽头、图形化接地屏蔽和地环。另外四种结构以**结构包**提供，不在本仓库里，请到 [Flux 子站](https://rf-fieldwork.com/flux/?lang=zh#packs)逐个下载：
+
+| 结构包 | 能画什么 | 下载 |
+| --- | --- | --- |
+| **八角电感** 1.2.1<br>`octagonal_inductor` | 八角螺旋电感：单匝或多匝，可取半匝；整匝时两条腿在同一侧，半匝时分在两侧，可加中心抽头。 | [flux-pack-octagonal_inductor-1.2.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-octagonal_inductor-1.2.1.zip) |
+| **共面变压器** 1.3.1<br>`coplanar_transformer` | 两个绕组在同一层金属上的变压器：交错或同心，匝数可以不同，引脚可放对侧、同侧并排或同侧嵌套，两个绕组都可加中心抽头。 | [flux-pack-coplanar_transformer-1.3.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-coplanar_transformer-1.3.1.zip) |
+| **层叠变压器** 1.3.1<br>`stacked_transformer` | 两个绕组在上下两层金属上的变压器：匝数、线宽、内径可分别设置，引脚可放对侧、同侧并排或同侧嵌套，次级也可以放进初级的开口里。 | [flux-pack-stacked_transformer-1.3.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-stacked_transformer-1.3.1.zip) |
+| **共用端变压器** 1.0.1<br>`head_transformer` | 两个同向绕制的上下层螺旋，从同一个内端（HEAD）出发，另外两端为 AUX 和 VDD，共三个端子。版图上的引脚名是 L1（AUX）、L2（VDD）、CTAP（HEAD），画图和 EMX 按带中心抽头的电感处理。 | [flux-pack-head_transformer-1.0.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-head_transformer-1.0.1.zip) |
+
+每个结构包扣 **2 次**下载次数。在[讨论区](https://pll-vco-hub.pages.dev/forum/)每发一次言（发帖或回复）得 1 次，发两次言就能下载一个包。次数记在浏览器 cookie 里，发言和下载要用同一个浏览器；30 分钟内重复下载同一个文件不再扣。次数不够时，链接会打开一个说明页。
+
+结构包需要 Flux Studio v1.5.0 或更高版本。安装方法见下文[结构包](#结构包)，也可以自己编写。
 
 ## 功能导览
 
@@ -179,7 +190,36 @@ python3 -B examples/generate_synthetic.py
 
 ## 结构包
 
-内置结构只有一种：**差分电感**。其他结构都以结构包接入：一个 Python 文件（或包目录），定义 `register(flux)`，在其中调用 `flux.register_model(definition, builder)`。
+内置结构只有一种：**差分电感**。其他结构都以结构包接入，现成的四个见[上文](#内置结构与结构包)。
+
+### 安装下载的结构包
+
+在界面里：**More → Packs… → Install…**，选中 ZIP（不用解压），确认信任来源，然后**重启 Flux**。新结构出现在 Layout 页顶部的结构列表里，附带的预设在 **Presets** 里。**Check all** 按校验和核对文件，**Remove** 卸载。
+
+也可以在 Flux 目录下用命令行：
+
+```sh
+sha256sum flux-pack-*.zip                                                      # 与下面的列表核对
+python3 -B flux_cli.py packs install flux-pack-octagonal_inductor-1.2.1.zip --trust-code
+python3 -B flux_cli.py packs list
+python3 -B flux_cli.py packs verify
+python3 -B flux_cli.py packs remove octagonal_inductor
+```
+
+结构包是 Python 代码，以当前用户的权限在 Flux 里运行，所以安装时必须加 `--trust-code`。八角电感、共面变压器和层叠变压器共用画法规则包 `winding_rules`，这三个 ZIP 里都带了一份；它只装一次，已经装过的会保留。更新方法见 [docs/STRUCTURE_PACKS.md](docs/STRUCTURE_PACKS.md#安装结构包)。
+
+当前文件的 SHA-256：
+
+```text
+1c37d67f793e2db10a0740f6f73c6be424ed703f602f0a6e6aa49f16b5f70951  flux-pack-octagonal_inductor-1.2.1.zip
+5867309f1f3801da32c096f0f20ef2a86b6689094ac8a7280bf8486d70439153  flux-pack-coplanar_transformer-1.3.1.zip
+68b2b3957d7b8ef7e362de3e31a83cf68b50fb7c7f1f40a1b5d433e62f39a97a  flux-pack-stacked_transformer-1.3.1.zip
+b92546ff131e37dd15e3cefcee7219f874a03c5a010010a5a660416b5e3fd6bb  flux-pack-head_transformer-1.0.1.zip
+```
+
+### 加载或编写自己的结构包
+
+结构包是一个 Python 文件（或包目录），定义 `register(flux)`，在其中调用 `flux.register_model(definition, builder)`。
 
 ```sh
 # 从文件夹加载结构包（也可直接列出结构包文件），然后启动 Flux
@@ -207,6 +247,16 @@ python3 -B flux_cli.py packs pack path/to/pack_dir
 - **隔离**：出错的结构包会被报告并跳过，内置模型照常可用；`FLUX_PACKS_DISABLE=1` 只用内置模型。
 
 可运行示例在 [`examples/packs/`](examples/packs/example_tapped_inductor.py)（`FLUX_PACKS=examples/packs python3 -B app.py --example`）。完整约定（定义字段、builder 签名、EMX 端口约定和辅助 API）见 [docs/STRUCTURE_PACKS.md](docs/STRUCTURE_PACKS.md#中文说明)。
+
+## 与 VCO Design Studio、VCO TB Generator 配合
+
+三个工具都能单独使用，彼此用文件交接：
+
+1. [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio) 定振荡器电路。在它的 **Passive structures…** 窗口里给每个线圈选结构、引脚朝向和屏蔽，再交给 Flux。那里列出的结构来自你安装的 Flux，所以装进 Flux 的结构包，在那里也能选给同类的线圈。
+2. Flux 打开交接包，在这里定尺寸、画版图、跑电磁仿真。**Export…** 汇总设计文件和带端口信息的 S 参数，Design Studio 按端口名接回 EM 结果。
+3. 从 Design Studio 打开 [VCO TB Generator](https://github.com/chloeyntu-byte/vco-testbench-generator)，在同一个工作库里写出测试台的原理图、config 和 Maestro。
+
+三个工具的完整流程和影片：https://rf-fieldwork.com/vco/?lang=zh#flow
 
 ## 用户技术与 Cadence
 
@@ -270,8 +320,9 @@ DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
 - [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer)：三维阅读版图、定位 pin、追踪连接
 - [VCO ISF Explorer](https://github.com/chloeyntu-byte/vco-isf-explorer)：ISF、闪烁噪声上变频与相噪贡献
 - [Crescendo](https://github.com/chloeyntu-byte/crescendo)：在 Cadence Maestro 里自动优化器件尺寸
-- [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio)：五类文献 LC VCO 拓扑、分层原理图与原生导出
+- [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio)：LC VCO 结构、分层原理图与原生导出
+- [VCO TB Generator](https://github.com/chloeyntu-byte/vco-testbench-generator)：LC VCO 测试台与 Maestro 分析配置
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。内置栅格字体保留其[字体许可](video_font_LICENSE.txt)。Viridis 为 Nathaniel Smith 与 Stefan van der Walt 发布的公共领域色图。
+MIT，见 [LICENSE](LICENSE)。可下载的结构包不在本仓库内，也不适用这份许可，各包的许可写在自己的 `pack.json` 里。内置栅格字体保留其[字体许可](video_font_LICENSE.txt)。Viridis 为 Nathaniel Smith 与 Stefan van der Walt 发布的公共领域色图。

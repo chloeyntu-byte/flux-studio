@@ -24,7 +24,18 @@ Parametric RF inductor layouts, EMX campaigns, and equivalent-circuit fitting in
 
 ## Built-in structure and structure packs
 
-Flux has **one** built-in structure: the symmetric **differential inductor** with optional centre TAP, patterned ground shield and ground ring. Other structures come as **structure packs**, which this repository does not include. You can write your own pack (see [Structure packs](#structure-packs) below) or ask the maintainers through [GitHub Issues](https://github.com/chloeyntu-byte/flux-studio/issues).
+Flux has **one** built-in structure: the symmetric **differential inductor** with optional centre TAP, patterned ground shield and ground ring. Four more structures come as **structure packs**. They are not in this repository; download them one by one from the [Flux page](https://rf-fieldwork.com/flux/?lang=en#packs):
+
+| Pack | What it draws | Download |
+| --- | --- | --- |
+| **Octagonal inductor** 1.2.1<br>`octagonal_inductor` | Octagonal spiral inductor with one or more turns, half turns included. Whole turns put both legs on one side, half turns on opposite sides; a centre TAP is optional. | [flux-pack-octagonal_inductor-1.2.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-octagonal_inductor-1.2.1.zip) |
+| **Coplanar transformer** 1.3.1<br>`coplanar_transformer` | Transformer with both windings on one metal: interwoven or concentric, any turn ratio, legs opposite, same-side paired or same-side nested, with an optional centre TAP on each winding. | [flux-pack-coplanar_transformer-1.3.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-coplanar_transformer-1.3.1.zip) |
+| **Stacked transformer** 1.3.1<br>`stacked_transformer` | Transformer with its windings on two metals. Turns, width and opening are set per winding; legs go opposite, same-side paired or same-side nested, and the secondary can sit inside the primary opening. | [flux-pack-stacked_transformer-1.3.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-stacked_transformer-1.3.1.zip) |
+| **Shared-terminal transformer** 1.0.1<br>`head_transformer` | Two stacked spirals wound the same way from one shared inner terminal (HEAD); the outer ends are AUX and VDD, three terminals in all. The layout pins are L1 (AUX), L2 (VDD) and CTAP (HEAD); Flux draws and simulates it like an inductor with a centre TAP. | [flux-pack-head_transformer-1.0.1.zip](https://pll-vco-hub.pages.dev/downloads/packs/flux/flux-pack-head_transformer-1.0.1.zip) |
+
+Each pack file costs **two downloads** of your allowance. Every post or reply in the [forum](https://pll-vco-hub.pages.dev/forum/) gives you one, so two posts are enough for one pack. The allowance is kept in a browser cookie: post and download in the same browser. Asking for the same file again within 30 minutes costs nothing. If the allowance is too small, the link opens a page that says so.
+
+The packs need Flux Studio v1.5.0 or later. How to install them is under [Structure packs](#structure-packs); you can also write your own.
 
 ## Feature tour
 
@@ -179,7 +190,36 @@ To inspect the synthetic campaign (a replay of ideal inductor circuits), open **
 
 ## Structure packs
 
-One structure is built in, the **differential inductor**. Everything else plugs in as a structure pack: a Python file (or package) with a `register(flux)` function that calls `flux.register_model(definition, builder)`.
+One structure is built in, the **differential inductor**. Everything else plugs in as a structure pack; four ready-made ones are [listed above](#built-in-structure-and-structure-packs).
+
+### Install a downloaded pack
+
+In the window: **More → Packs… → Install…**, choose the ZIP (do not unpack it), confirm that you trust its source, then **restart Flux**. The new structure is in the list at the top of the Layout page, its presets are under **Presets**. **Check all** compares the files with their checksums; **Remove** takes a pack out again.
+
+Or on the command line, in the Flux folder:
+
+```sh
+sha256sum flux-pack-*.zip                                                      # compare with the list below
+python3 -B flux_cli.py packs install flux-pack-octagonal_inductor-1.2.1.zip --trust-code
+python3 -B flux_cli.py packs list
+python3 -B flux_cli.py packs verify
+python3 -B flux_cli.py packs remove octagonal_inductor
+```
+
+`--trust-code` is required because a pack is Python code that runs inside Flux with your permissions. The octagonal, coplanar and stacked packs share the drawing rules `winding_rules`, which each of these ZIPs contains; it is installed once, and a copy already installed is kept. Updating packs is described in [docs/STRUCTURE_PACKS.md](docs/STRUCTURE_PACKS.md#downloaded-packs).
+
+SHA-256 of the current files:
+
+```text
+1c37d67f793e2db10a0740f6f73c6be424ed703f602f0a6e6aa49f16b5f70951  flux-pack-octagonal_inductor-1.2.1.zip
+5867309f1f3801da32c096f0f20ef2a86b6689094ac8a7280bf8486d70439153  flux-pack-coplanar_transformer-1.3.1.zip
+68b2b3957d7b8ef7e362de3e31a83cf68b50fb7c7f1f40a1b5d433e62f39a97a  flux-pack-stacked_transformer-1.3.1.zip
+b92546ff131e37dd15e3cefcee7219f874a03c5a010010a5a660416b5e3fd6bb  flux-pack-head_transformer-1.0.1.zip
+```
+
+### Load or write your own
+
+A pack is a Python file (or package) with a `register(flux)` function that calls `flux.register_model(definition, builder)`.
 
 ```sh
 # load packs from a folder (or list pack files), then start Flux
@@ -207,6 +247,16 @@ What a pack gets for free:
 - **Isolation** — a broken pack is reported and skipped; built-in models keep working. `FLUX_PACKS_DISABLE=1` runs built-in models only.
 
 A runnable example lives in [`examples/packs/`](examples/packs/example_tapped_inductor.py) (`FLUX_PACKS=examples/packs python3 -B app.py --example`). The full contract — definition keys, builder signature, port conventions for EMX and the helper API — is in [docs/STRUCTURE_PACKS.md](docs/STRUCTURE_PACKS.md).
+
+## Working with VCO Design Studio and VCO TB Generator
+
+The three tools run on their own and pass files to each other:
+
+1. [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio) sets the oscillator circuit. In its **Passive structures…** window you choose the structure, leg side and shields of each coil and hand it off to Flux. The structures offered there are those of your Flux installation, so a pack installed in Flux can be chosen there for coils of its kind.
+2. Flux opens the hand-off, where you size, draw and simulate the coil. **Export…** collects the design file and the S-parameters with their ports, and Design Studio takes the EM result back by port name.
+3. [VCO TB Generator](https://github.com/chloeyntu-byte/vco-testbench-generator) opens from Design Studio and writes the testbench schematic, config and Maestro views in the same work library.
+
+A walk through all three, with a film: https://rf-fieldwork.com/vco/?lang=en#flow
 
 ## Your technology and Cadence
 
@@ -270,8 +320,9 @@ Other open-source tools:
 - [Layout 3D Viewer](https://github.com/chloeyntu-byte/layout-3d-viewer): read IC layouts in 3D, locate pins and trace connections
 - [VCO ISF Explorer](https://github.com/chloeyntu-byte/vco-isf-explorer): ISF, flicker-noise up-conversion and phase-noise contributions
 - [Crescendo](https://github.com/chloeyntu-byte/crescendo): automatic device-size optimization inside Cadence Maestro
-- [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio): five literature LC VCO topology families, packaged schematics and native export
+- [VCO Design Studio](https://github.com/chloeyntu-byte/vco-design-studio): LC VCO structures, packaged schematics and native export
+- [VCO TB Generator](https://github.com/chloeyntu-byte/vco-testbench-generator): LC VCO testbenches and Maestro analysis setups
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The bundled raster font retains its [font license](video_font_LICENSE.txt). Viridis is a public-domain colormap by Nathaniel Smith and Stefan van der Walt.
+MIT; see [LICENSE](LICENSE). The downloadable structure packs are not part of this repository and not covered by this license; each names its own in its `pack.json`. The bundled raster font retains its [font license](video_font_LICENSE.txt). Viridis is a public-domain colormap by Nathaniel Smith and Stefan van der Walt.
