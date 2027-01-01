@@ -356,6 +356,18 @@ def _writable(root, names):
             raise PackError('No permission to write in %s. Run this as the account that owns the Flux folder.' % folder)
 
 
+def _check_places(root, folder, names):
+    """Every file of a pack must end up inside its own folder: the last check before anything is read or written there.
+    It looks at the real place on disk, so a link on the way out of the folder is refused too."""
+    base = Path(os.path.realpath(str(Path(root) / folder)))
+    if base != Path(os.path.realpath(str(root))) / folder:
+        raise PackError('%s/ is reached through a symbolic link; remove it first.' % folder)
+    for name in names:
+        place = Path(os.path.realpath(str(Path(root) / ('%s/%s' % (folder, name)))))
+        if name.startswith('/') or '..' in name.split('/') or base not in place.parents:
+            raise PackError('The pack has a file name that is not allowed: %r.' % name)
+
+
 def _write(root, files):
     for name, data in files.items():
         path = Path(root) / name
@@ -416,6 +428,7 @@ def install(path, trust_code=False, force=False, root=ROOT):
             raise PackError('Pack %s is installed in %s; remove it first.' % (id, old[0]))
         if not old and (root / folder).is_symlink() or not old and (root / folder).exists() and _files(root, folder):
             raise PackError('%s/ exists and is not an installed pack.' % folder)
+        _check_places(root, folder, files)
         todo.append((manifest, folder, files))
         have[id] = manifest['version']
     if not todo:

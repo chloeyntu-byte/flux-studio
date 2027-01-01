@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,6 +249,24 @@ class PackStore(unittest.TestCase):
             self.install(path, **options)
         self.assertEqual(snapshot(self.tree), self.before)
 
+    def test_files_stay_in_the_folder_of_the_pack(self):
+        # whatever reads the zip, the install itself checks where each file would end up
+        outside = self.dir / 'outside'
+        outside.mkdir()
+        for name in (str(outside / 'x'), '../other/x', 'a/../../x', '..', '', '.'):
+            with self.subTest(name=name), mock.patch.object(pack_store, 'read_zip', return_value=([(self.probe_manifest(), {name: b'x'})], [])):
+                self.refused(self.dir / 'any.zip', 'not allowed')
+        (self.tree / 'builtin_packs').rename(outside / 'real')
+        (self.tree / 'builtin_packs').symlink_to(outside / 'real')
+        with mock.patch.object(pack_store, 'read_zip', return_value=([(self.probe_manifest(), {'x.txt': b'x'})], [])):
+            with self.assertRaisesRegex(PackError, 'symbolic link'):
+                self.install(self.dir / 'any.zip')
+        self.assertFalse((outside / 'real' / 'probe_a').exists())
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['real'])
+
+    def probe_manifest(self):
+        return pack_store.read_zip(self.builtin('probe_a'))[0][0][0]
+
     def test_refusals_leave_the_tree_unchanged(self):
         path = self.builtin('probe_a')
         self.refused(path, 'trust-code', trust_code=False)
@@ -259,6 +278,10 @@ class PackStore(unittest.TestCase):
             self.refused(path, words)
         tampered(lambda m: m.update({'../evil.py': b'x'}), '(?i)unsafe')
         tampered(lambda m: m.update({'/etc/evil': b'x'}), '(?i)unsafe')
+        outside = self.dir / 'outside'
+        for name in ('passive/probe_a/%s' % (outside / 'x'), 'passive/probe_a//x', 'passive/./probe_a/x', 'passive/probe_a/./x'):
+            tampered(lambda m, name=name: m.update({name: b'x'}), '(?i)unsafe')
+        self.assertFalse(outside.exists())
         manifest = 'passive/probe_a/pack.json'
 
         def rewrite(**fields):
@@ -310,6 +333,12 @@ class PackStore(unittest.TestCase):
 
     def test_a_former_zip_may_not_touch_other_files(self):
         self.refused(self.former_zip('probe_old', extra={'flux_api.py': 'x'}, rules=False), 'outside its folder: flux_api.py')
+        outside = self.dir / 'outside.py'
+        for name in ('builtin_packs/probe_old/%s' % outside, 'builtin_packs/probe_old/../../outside.py', 'builtin_packs/probe_old/./x.py',
+                     'builtin_packs/probe_old//x.py', str(outside), 'builtin_packs\\probe_old\\x.py'):
+            with self.subTest(name=name):
+                self.refused(self.former_zip('probe_old', extra={name: 'x'}, rules=False), '(?i)unsafe|not allowed')
+                self.assertFalse(outside.exists())
         done = self.install(self.former_zip('probe_old', rules=False))
         self.assertEqual([row['id'] for row in done['installed']], ['probe_old.passive'])
 

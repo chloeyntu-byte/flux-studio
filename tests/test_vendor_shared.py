@@ -1,4 +1,4 @@
-"""The shared package v0.3.8 vendored into Flux: the copy is intact and Flux's wrappers reproduce the golden vectors.
+"""The shared package v0.3.12 vendored into Flux: the copy is intact and Flux's wrappers reproduce the golden vectors.
 
 The golden inputs are not part of Flux: they are used when VCO_SHARED_GOLDEN, or ``vco_shared_golden`` in edition_data.json,
 names the ``golden`` folder of a checkout of the same version.  The Flux entry points (not vcoif itself) are run on them:
@@ -18,7 +18,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 VENDOR = ROOT / '_vendor' / 'vco_shared'
-EXPECT = '0.3.8'
+EXPECT = '0.3.12'
 
 import edition_data
 import emx_adapter

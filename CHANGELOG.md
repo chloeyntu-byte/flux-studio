@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Installing a structure pack refuses irregular file names.
+
 ## v1.5.0 — 2026-12-31
 
 - EM settings has no *Solver* row while EMX is the only solver. It appears when a command template of your own is configured or a solver pack is installed.
