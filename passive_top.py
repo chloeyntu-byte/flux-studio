@@ -150,7 +150,12 @@ def emx_frequencies(extra_hz=(), base_hz=None, f_max_hz=None, harmonics=7, *, ex
         if grid and (base_hz is None or exact_limit) and grid[-1] > ceiling:
             raise ValueError('Extra EMX frequency exceeds the automatic %.3f GHz limit.' % (ceiling / G))
         if not grid or grid[-1] < harmonics * f_max_hz:
-            raise ValueError('EMX grid does not cover harmonic %d of %.3f GHz.' % (harmonics, f_max_hz / G))
+            top, needed = (grid[-1] if grid else 0.0) / G, harmonics * f_max_hz / G
+            raise ValueError(
+                'EMX grid does not cover harmonic %d of %.3f GHz: the solve needs points up to %.3f GHz, the given list ends at '
+                '%.3f GHz (harmonic %.1f). Leave frequencies_hz out (Flux then makes the list), add points up to %.3f GHz, or '
+                'ask for fewer harmonics (em_spec.harmonics: those of the EMX band, default 7, not those of a circuit '
+                'simulation).' % (harmonics, f_max_hz / G, needed, top, top * G / f_max_hz, needed))
     return grid
 
 

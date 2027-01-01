@@ -1025,6 +1025,26 @@ def _gds_check(check, build, out, folder):
         code, folder / 'check.log'), part='gds')]
 
 
+def _band_problem(emx, interface):
+    """Why a frequency list of the profile does not reach the highest harmonic of the band, or None.  Anything else that
+    is wrong with the band is reported by the solve stage."""
+    import passive_top
+    options = emx.get('options') or {}
+    if not options.get('frequencies_hz'):
+        return None
+    try:
+        spec = emx.get('em_spec') or _read_json(interface)['passive']['em_spec']
+        low, centre, high = (float(spec[key]) for key in ('f_min_hz', 'f0_hz', 'f_max_hz'))
+        extra = list(options.get('extra_frequencies_hz') or ()) + [low, centre, high]
+        passive_top.emx_frequencies(extra, options['frequencies_hz'], high, spec.get('harmonics', 7),
+                                    exact_limit=bool(options.get('exact_harmonic_limit')))
+    except ValueError as exc:
+        return str(exc) if 'does not cover harmonic' in str(exc) else None
+    except (OSError, KeyError, TypeError):
+        return None
+    return None
+
+
 def _run_flow(data, status, out):
     """The stages of a profile; returns (state, errors)."""
     emx = data['emx']
@@ -1039,6 +1059,11 @@ def _run_flow(data, status, out):
             status.stage('assemble', 'failed')
             return 'failed', [_issue('spectre_unavailable', problem + '  The checks after the solve need it; nothing was drawn or '
                                      'solved.  "spectre": false under "emx" in the profile leaves that comparison out.', part='native')]
+    if emx['mode'] == 'solve' and not emx.get('quick'):
+        problem = _band_problem(emx, data['interface'])
+        if problem:
+            status.stage('assemble', 'failed')
+            return 'failed', [_issue('em_band_not_covered', problem + '  Nothing was drawn or solved.', part='input')]
     status.stage('assemble', 'running', 'assembling Passive_TOP')
     build = passive_top_build(iface=data['interface'], technology=data.get('technology'), out_dir=str(run_dir),
                               native=data.get('native'), draw_only=emx['mode'] == 'none', emx_options=emx.get('options'))

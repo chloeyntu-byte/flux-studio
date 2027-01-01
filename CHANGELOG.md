@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Installing a structure pack refuses irregular file names.
+- A frequency list that ends below the highest harmonic of the band is reported before anything is drawn (`em_band_not_covered`). The message names the frequency that is needed, where the list ends and what to change.
 
 ## v1.5.0 — 2026-12-31
 

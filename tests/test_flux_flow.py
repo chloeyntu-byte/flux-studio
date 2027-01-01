@@ -331,6 +331,21 @@ class FlowTests(Work):
         self.assertEqual({s['state'] for s in status['stages']}, {'done'})
         self.assertTrue(status['passive_trusted'])
 
+    def test_a_frequency_list_below_the_last_harmonic_stops_before_drawing(self):
+        calls = fake_native(self)
+        path, _ = self.write_interface()
+        spec = dict(f_min_hz=5e8, f0_hz=1e9, f_max_hz=2e9, harmonics=3)
+        for top, stopped in ((5e9, True), (6e9, False)):
+            with self.subTest(top=top):
+                del calls[:]
+                profile = self.profile(path, native=NATIVE, technology=None,
+                                       emx=dict(mode='solve', em_spec=spec, options=dict(frequencies_hz=[0, 1e9, top])),
+                                       out_dir=str(self.dir / ('run%d' % (top / 1e9))))
+                _code, text = run_cli('flow', '--profile', str(profile), '--json')[:2]
+                codes = [e['code'] for e in json.loads(text)['errors']]
+                self.assertEqual('em_band_not_covered' in codes, stopped, codes)
+                self.assertEqual(not calls, stopped, calls)
+
     def test_resume_checks_after_a_failed_check(self):
         calls = fake_native(self)
         path, _ = self.write_interface()

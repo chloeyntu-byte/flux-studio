@@ -1786,7 +1786,8 @@ flux_api.passive_top_emx(build=None, run_dir=None, em_spec=None, emx_options=Non
 
 - `build`: the result of `passive_top_build` from the same process (or give the build arguments and Flux builds first).
 - `run_dir`: new EMX directory (default `<out_dir>/emx`).  `em_spec`: `{f_min_hz, f0_hz, f_max_hz, harmonics?}` (default
-  `passive.em_spec` of the interface).  `emx_options`: EMX job overrides (`timeout_seconds` default 14400, `port_numerics`,
+  `passive.em_spec` of the interface).  `harmonics` (default 7) is how far the EMX band reaches, up to `harmonics` × `f_max_hz`;
+  it is not the harmonic count of a circuit simulation.  A `frequencies_hz` list must reach that frequency.  `emx_options`: EMX job overrides (`timeout_seconds` default 14400, `port_numerics`,
   `frequencies_hz`, ...).  `quick`: quick EMX (no trust claim).  `spectre`: Spectre causality / Q part of the nport checks.
   `capacity`: `True`, `False` or a dict of `wait_for_emx_capacity(min_free_gb, min_mem_gib, max_processes, timeout)`.
 - `emx='none'`: draw only, nothing is solved: `status: geometry_only`, `em_status: not_solved`, `trusted: false`.
