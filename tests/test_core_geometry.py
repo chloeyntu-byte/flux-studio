@@ -13,12 +13,12 @@ from structures import generate_model
 
 def technology():
     return {"grid": 0.005, "layers": [
-        {"name": "M1", "order": 1, "min_width": 0.1, "min_spacing": 0.1, "min_area": 0.04},
-        {"name": "M8", "order": 8, "min_width": 0.4, "min_spacing": 0.4},
-        {"name": "M9", "order": 9, "min_width": 0.8, "min_spacing": 0.8},
-        {"name": "AP", "order": 10, "min_width": 2, "min_spacing": 2},
+        {"name": "M1", "order": 1, "min_width": 0.15, "min_spacing": 0.15, "min_area": 0.06},
+        {"name": "M8", "order": 8, "min_width": 0.5, "min_spacing": 0.55},
+        {"name": "M9", "order": 9, "min_width": 0.9, "min_spacing": 0.9},
+        {"name": "AP", "order": 10, "min_width": 2.4, "min_spacing": 2.2},
     ], "vias": [
-        {"name": "AP_M9", "lower": "M9", "upper": "AP", "cut_layer": "VIA9", "cut_size": [3, 3], "cut_spacing": [3, 3], "lower_enclosure": [1.5, 1.5], "upper_enclosure": [1.5, 1.5]},
+        {"name": "AP_M9", "lower": "M9", "upper": "AP", "cut_layer": "VIA9", "cut_size": [2.6, 2.6], "cut_spacing": [2.8, 2.8], "lower_enclosure": [1.3, 1.3], "upper_enclosure": [1.3, 1.3]},
         {"name": "M9_M8", "lower": "M8", "upper": "M9", "cut_layer": "VIA8", "cut_size": [0.4, 0.4], "cut_spacing": [0.4, 0.4], "lower_enclosure": [0.2, 0.2], "upper_enclosure": [0.2, 0.2]},
     ]}
 
@@ -209,8 +209,8 @@ class GeometryTests(unittest.TestCase):
 
     def test_exact_metal_width_boundaries_need_grid_margin(self):
         tech = technology()
-        tech["layers"][0]["min_diagonal_width"] = 0.19
-        self.assertFalse(self.generate({"pgs_width": 0.19, "rule_policy": "strict"}, tech=tech)["ok"])
+        tech["layers"][0]["min_diagonal_width"] = 0.21
+        self.assertFalse(self.generate({"pgs_width": 0.21, "rule_policy": "strict"}, tech=tech)["ok"])
         tech = technology()
         tech["layers"][1]["max_width"] = 8
         result = self.generate({"width": 8, "rule_policy": "strict"}, tech=tech)

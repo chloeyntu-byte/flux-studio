@@ -72,9 +72,9 @@ class TechnologyRuleGapsTests(unittest.TestCase):
             row('CONSTRAINT', 'foundry', 'minWidth', ['LOW'], .4, 'id', None),
             row('CONSTRAINT', 'foundry', 'minSpacing', ['LOW'], .6, 'id', None),
             row('RULE', 'LOW', 'maxWidth', 20),
-            row('CONSTRAINT', 'foundry', 'maxWidth', ['LOW'], 12, 'id', None)]
+            row('CONSTRAINT', 'foundry', 'maxWidth', ['LOW'], 14, 'id', None)]
         layer = self.normalize(records)['layers'][0]
-        self.assertEqual((layer['min_width'], layer['min_spacing'], layer['max_width']), (.4, .6, 12))
+        self.assertEqual((layer['min_width'], layer['min_spacing'], layer['max_width']), (.4, .6, 14))
 
     def test_direct_rule_tables_are_retained_without_inventing_default(self):
         table = [[['width', 'length'], None], [[5, 100], 1.2]]

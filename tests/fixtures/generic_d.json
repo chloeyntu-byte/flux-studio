@@ -18,7 +18,7 @@
       "min_width": 0.3,
       "min_spacing": 0.25,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M2",
@@ -28,7 +28,7 @@
       "min_width": 0.3,
       "min_spacing": 0.25,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M3",
@@ -36,9 +36,9 @@
       "order": 3,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M4",
@@ -46,9 +46,9 @@
       "order": 4,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M5",
@@ -56,9 +56,9 @@
       "order": 5,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M6",
@@ -66,9 +66,9 @@
       "order": 6,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M7",
@@ -76,9 +76,9 @@
       "order": 7,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M8",
@@ -86,9 +86,9 @@
       "order": 8,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "M9",
@@ -96,9 +96,9 @@
       "order": 9,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
-      "max_width": 12
+      "max_width": 14
     },
     {
       "name": "AP",
@@ -106,7 +106,7 @@
       "order": 10,
       "order_verified": true,
       "min_width": 0.3,
-      "min_spacing": 1.5,
+      "min_spacing": 1.6,
       "min_area": 0.1,
       "max_width": 24
     }

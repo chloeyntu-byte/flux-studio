@@ -40,11 +40,11 @@ def main():
       profile={'id':identity,'label':identity+' (synthetic)','pdk':stack,'family':family,'normalization':{'origin_um':[0,0],'scale_um':100},'windings':paths,'pins':pins,'tap_paths':taps,'source_snp_sha256':[hashlib.sha256(('synthetic fixture '+identity).encode()).hexdigest()], 'provenance':{'source':'procedurally generated illustration; no imported layout or simulation','geometry_sha256':digest,'generator_sha256':digest}}
       (reference_dir/(identity.replace('/','__')+'.json')).write_text(json.dumps(profile,indent=2)+'\n')
 
-    for p in list((r/'tests/fixtures').glob('*.json'))+[r/'examples/generic_technology.json']:
+    for p in list((r/'tests/fixtures').glob('generic_*.json'))+[r/'examples/generic_technology.json']:
      tech=json.loads(p.read_text())
      for layer in tech['layers']:
-      layer['max_width']=12 if layer['name']!='AP' else 24
-      layer['min_spacing']=1.5 if layer['name'] not in ('M1','M2') else .25
+      layer['max_width']=14 if layer['name']!='AP' else 24
+      layer['min_spacing']=1.6 if layer['name'] not in ('M1','M2') else .25
      for i,v in enumerate(tech['vias']):
       if i==0:size,space,enc=.4,.3,.15
       elif i==8:size,space,enc=3.6,1.2,1.1

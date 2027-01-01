@@ -287,8 +287,8 @@ python3 -B -m snpfit fit examples/ideal_rlc.s2p --model inductor_dm_gnd \
 ## 验证
 
 ```sh
-DISPLAY=:88 python3 -B -m unittest discover -s tests
-DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
+DISPLAY=:88 python3 -B scripts/run_tests.py tests
+DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B scripts/run_tests.py tests_snpfit
 ```
 
 复现时使用自己的专用 X 显示。3D 测试使用替身引擎，不需要 OpenGL。仓库内技术、绕组参考和 SNP 夹具均为合成数据。保留测试覆盖几何、进程归属、环境隔离、集成合同、数值拟合与 GUI 状态；原生工具使用 mock。详见[发布说明](RELEASE_NOTES.md)与[截图](docs/screenshots/README.md)。

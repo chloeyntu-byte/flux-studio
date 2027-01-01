@@ -287,8 +287,8 @@ The legacy `fit` command checks its numerical L/Q targets and exports a result; 
 ## Validation
 
 ```sh
-DISPLAY=:88 python3 -B -m unittest discover -s tests
-DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B -m unittest discover -s tests_snpfit
+DISPLAY=:88 python3 -B scripts/run_tests.py tests
+DISPLAY=:88 SNPFIT_GUI_TESTS=1 python3 -B scripts/run_tests.py tests_snpfit
 ```
 
 Use your own private X display when reproducing these checks. The 3D tests use a stand-in engine and need no OpenGL. All included technology, winding references and SNP fixtures are synthetic. The retained suites cover geometry, process ownership, environment isolation, integration contracts, numerical fitting and GUI state; native tools are mocked. See [release notes](RELEASE_NOTES.md) and [screenshots](docs/screenshots/README.md).

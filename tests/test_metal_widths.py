@@ -14,13 +14,13 @@ from test_flux_flow import NATIVE, TECH, Work
 
 class WidthTests(unittest.TestCase):
     def test_shapes(self):
-        tech = dict(layers=[dict(name='M2', max_width=12.0), dict(name='M9', max_width=None)])
+        tech = dict(layers=[dict(name='M2', max_width=14.0), dict(name='M9', max_width=None)])
         rect = lambda w, h: [[0, 0], [w, 0], [w, h], [0, h]]
         shape = lambda points, **kw: dict(dict(layer='M2', points=points, part='legs', instance='L'), **kw)
         bent = [[0, 0], [40, 0], [40, 40], [30, 40], [30, 10], [0, 10]]
         good = [shape(rect(12, 50)), shape(rect(30, 30), layer='M9'), shape(bent, width=10, centerline=[[0, 5], [35, 5], [35, 40]])]
         self.assertEqual(passive_top.check_widths(good, tech), [])
-        error, = passive_top.check_widths(good + [shape(rect(18.5, 44), feature='pgs_riser'), shape(rect(14, 44), feature='pgs_riser')], tech)
+        error, = passive_top.check_widths(good + [shape(rect(18.5, 44), feature='pgs_riser'), shape(rect(16, 44), feature='pgs_riser')], tech)
         self.assertEqual((error['code'], error['layer']), ('assembly_metal_width', 'M2'))
         self.assertIn('18.500', error['message'])
 
@@ -30,7 +30,7 @@ class WidthTests(unittest.TestCase):
                                                                      ring_enabled=False))
         for layer in tech['layers']:
             if layer['name'] == 'M2':
-                layer['max_width'] = 12.0
+                layer['max_width'] = 14.0
         def lead(width):
             out = flux_api.generate_assembly(dict(schema='flux.assembly.v1', instances=[dict(name='L', design=design, origin=[0, 0],
                                                 orientation='R0', pgs_riser=dict(to=[0, 160], layer='M2', width=width))]), tech)
@@ -38,7 +38,7 @@ class WidthTests(unittest.TestCase):
             return [q['width'] for q in out['geometry']['polygons'] if q.get('feature') == 'pgs_riser']
         self.assertEqual(lead(9.0), [9.0])
         wide, = lead(18.5)
-        self.assertTrue(11.9 < wide < 12, wide)
+        self.assertTrue(13.9 < wide < 14, wide)
 
 
 class GdsCheckTests(Work):

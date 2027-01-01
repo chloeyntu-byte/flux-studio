@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v1.5.1 — 2027-01-01
 
-- Installing a structure pack refuses irregular file names.
+- **Security:** a structure pack zip with irregular file names is refused, and every file is checked to land inside the folder of its pack. Earlier versions accepted such names; in our tests their files stayed inside the pack folder. We recommend updating.
 - A frequency list that ends below the highest harmonic of the band is reported before anything is drawn (`em_band_not_covered`). The message names the frequency that is needed, where the list ends and what to change.
+- The example technology has other invented width and spacing rules (`examples/generic_technology.json`).
+- `scripts/run_tests.py` runs every test module in a process of its own; the checks on GitHub use it.
 
 ## v1.5.0 — 2026-12-31
 
